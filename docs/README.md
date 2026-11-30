@@ -1,0 +1,49 @@
+# cflag backend design
+
+Design notes for a Flagship-compatible, local-first experiment system on Workers Paid. Production flag evaluation stays in the application Worker. Local development can exercise flag evaluation, collection, and reporting with local bindings. This design assumes a same-account Cloudflare deployment and a D1-free starting point. Product behavior and upstream source were reviewed on 2026-11-30.
+
+## Decisions
+
+- **Delivery** uses Flagship's native binding for fixed A/B/n. A private controller owns experiment revisions, approval, rollout state, and publication through Flagship's management API.
+- **Application data** lives in SQLite in one Durable Object per project and environment. It holds the experiment catalog and publishes, including the desired revision of each run. Authentication comes from the HTTP entry point's identity provider.
+- **Experiment facts** live in one SQLite Durable Object per experiment run initially. Raw exposures and outcomes remain available for diagnostics and reanalysis. First exposure and metric inputs are derived views or tables.
+- **Analytics and inference** run in a separate job Worker. A single job contract accepts scheduled and on-demand runs. Read APIs serve completed snapshots. The statistics implementation receives typed aggregates from the runner.
+- **Shared SQL** is an optional adapter. Start with run-local SQLite. Add a shared store when the product needs recurring joins across experiments, reusable customer history, or scans that exceed the ingestion budget.
+- **Operations telemetry** can use Workers logs, traces, and Analytics Engine. Keep experiment records on an acknowledged, deduplicated path.
+
+~~~mermaid
+flowchart LR
+    U[Admin client] --> HTTP[Public HTTPS API]
+    HTTP --> OP[Private control RPC]
+    OP --> CAT[Project catalog DO]
+    OP -->|Publish| FS[Flagship management API]
+    FS -->|Propagated rules| FW[Application Worker]
+    FW -->|Batched events| ED[Experiment DO]
+    HTTP -->|Request refresh| JOB[Private analysis Worker]
+    CRON[Cron] --> JOB
+    JOB -->|Read facts| ED
+    ED -. Optional export .-> WH[Shared SQL store]
+    JOB -. Optional queries .-> WH
+    JOB --> ST[Statistics engine]
+    ST --> SNAP[Versioned result snapshot]
+    HTTP -->|Read completed results| SNAP
+~~~
+
+## Design notes
+
+| Note | Scope |
+|---|---|
+| [Implementation spec](implementation-spec.md) | First slice for Flagship A/B, SQLite event capture, and on-demand and Cron reporting |
+| [GrowthBook parity inventory](parity/README.md) | Per-feature feasibility, dependency graph, estimates, phases, frontend, Workers, and data impact |
+| [GrowthBook backend reference](growthbook-reference.md) | Express surfaces, MongoDB records, query-runner seams and counts, Python runtime |
+| [Worker boundaries](workers.md) | HTTP and RPC, operators, bindings, jobs, authority and failure handling |
+| [Stores and schemas](data.md) | Storage alternatives, warehouse decision, capacity model, facts, application records, cache |
+| [Collection](capabilities/collection.md) | Worker SDK equivalent, event contract, why each field is needed |
+| [Experiments and steering](capabilities/experiments-steering.md) | API, revisions, fixed and adaptive routing, holdouts, interleaving, offline modes |
+| [Analytics and statistics](capabilities/analytics-statistics.md) | Query interface, job flow, engines, Wasm tradeoffs, and estimator input requirements |
+
+## Initial delivery slice
+
+A project can configure a fixed split, publish it to a development Flagship app, and record eligible exposures and one outcome using a stable unit ID. A repeated publish reconciles to the same revision. A retry of an event preserves one delivery record, and a later exposure to another arm stays visible. Both a scheduled refresh and an explicit refresh produce the same result for the same fact watermark and analysis configuration. A browser can read the latest complete snapshot and its data-quality checks.
+
+Representative traffic and row widths should determine when to enable shared SQL. Statistical reference fixtures should determine when an alternate engine is ready to serve results.
