@@ -1,0 +1,7 @@
+# Python statistics engine
+
+There is **one Python package/service boundary, with at least two main inference engines**. Bayesian and frequentist inference share parts of the metric inputs and effect estimates, then calculate different outputs. Quantiles, regression adjustment, cluster methods, power calculations, and bandit policy calculations introduce additional algorithms. They run behind the same package and service boundary.
+
+The Express backend invokes the local pool of child Python processes over a line-oriented protocol, or calls an external `/stats` endpoint when configured. The reviewed local pool defaults to a maximum of four processes. That is a concurrency setting. The `gbstats` package manifest includes NumPy, SciPy, pandas, Pydantic, and notebook-format support. For cflag this suggests a small stable request/result boundary, with freedom to use TypeScript, Wasm, or native Python behind it. [Statistics service](https://github.com/growthbook/growthbook/blob/main/packages/back-end/src/services/stats.ts) · [Python process adapter](https://github.com/growthbook/growthbook/blob/main/packages/back-end/src/services/python.ts) · [gbstats manifest](https://github.com/growthbook/growthbook/blob/main/packages/stats/pyproject.toml) · [Model details](https://docs.growthbook.io/statistics/details)
+
+See the [backend architecture](architecture.md) for the end-to-end flow. See the [cflag statistics runtime options](../../src/capabilities/analytics-statistics.md#would-wasm-fit).
