@@ -123,7 +123,7 @@ export async function handleAdmin(request: Request, env: AdminEnv, ctx: Executio
   if (!["GET", "HEAD", "OPTIONS"].includes(request.method)) {
     const origin = request.headers.get("Origin");
     const cookies = request.headers.get("Cookie");
-    if ((origin && origin !== new URL(request.url).origin) || (cookies && !origin)) return reply({ error: "forbidden" }, 403);
+    if ((origin && origin !== new URL(request.url).origin) || (cookies && !origin && !actor.startsWith("service:"))) return reply({ error: "forbidden" }, 403);
   }
 
   const path = new URL(request.url).pathname;
