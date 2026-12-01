@@ -27,3 +27,13 @@ export class ReportRunner extends WorkerEntrypoint<Env> {
     };
   }
 }
+
+// Local topology evidence. Durable report scheduling is implemented separately.
+export default {
+  async scheduled(controller: ScheduledController, env: Env): Promise<void> {
+    await env.CATALOG.getByName(catalogName).writeMarker(JSON.stringify({
+      cron: controller.cron,
+      scheduledTime: controller.scheduledTime,
+    }));
+  },
+} satisfies ExportedHandler<Env>;

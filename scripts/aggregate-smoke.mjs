@@ -50,7 +50,10 @@ try {
   const empty = await aggregate(cutoff, 0);
   assert.deepEqual(empty.aggregate, { schemaVersion: 1, control: { assigned: 0, mature: 0, converted: 0 }, treatment: { assigned: 0, mature: 0, converted: 0 }, crossoverSubjects: 0 });
   const events = [exposure("c1", "control-user", "control", base), exposure("c2", "control-user", "control", base + 1), exposure("t1", "treatment-user", "treatment", base), outcome("t2", "treatment-user", base + 1), outcome("t3", "treatment-user", base + 2), outcome("c3", "control-user", base + day)];
-  assert.deepEqual(await capture("poc-full", events), { ok: true, inserted: 6, duplicates: 0 });
+  const receipt = await capture("poc-full", events);
+  assert.equal(receipt.inserted, 6);
+  assert.equal(receipt.duplicates, 0);
+  assert.equal(receipt.receipts.length, 6);
   const pinned = await aggregate(cutoff, 6);
   assert.deepEqual(pinned.aggregate, { schemaVersion: 1, control: { assigned: 1, mature: 1, converted: 0 }, treatment: { assigned: 1, mature: 1, converted: 1 }, crossoverSubjects: 0 });
   assert.deepEqual(await aggregate(cutoff, 6), pinned);

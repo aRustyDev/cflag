@@ -8,7 +8,7 @@ import { setTimeout as delay } from "node:timers/promises";
 const state = await mkdtemp(join(tmpdir(), "cflag-capture-"));
 const origin = "http://127.0.0.1:18790";
 const explorer = `${origin}/cdn-cgi/local/explorer/api/workers/durable_objects/namespaces`;
-const env = { ...process.env, CFLAG_STATE_DIR: state };
+const env = { ...process.env, CFLAG_STATE_DIR: state, CFLAG_TEST_FAULTS: "1" };
 for (const key of Object.keys(env)) if (key.startsWith("CLOUDFLARE_") || key.startsWith("CF_API_")) delete env[key];
 let server;
 let output = "";
@@ -30,10 +30,10 @@ async function stop() {
   await exited;
   server = undefined;
 }
-async function capture(runId, events, expectedStatus = 200) {
-  const response = await fetch(`${origin}/__poc/capture`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ runId, events }) });
+async function capture(runId, events, expectedStatus = 200, fault) {
+  const response = await fetch(`${origin}/__poc/capture`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ runId, events, fault }) });
   assert.equal(response.status, expectedStatus, await response.clone().text());
-  return response.json();
+  return expectedStatus === 503 ? null : response.json();
 }
 async function objects() {
   const response = await fetch(`${explorer}/cflag-api-ExperimentFacts/objects`);
@@ -50,7 +50,22 @@ const exposure = { schemaVersion: 1, eventId: "exposure-1", occurredAtMs: eventT
 const outcome = { schemaVersion: 1, eventId: "outcome-1", occurredAtMs: eventTime + 1, kind: "outcome", subjectKey: "synthetic-subject", policyRevision: 1, conversionEvent: "converted" };
 try {
   await start();
-  assert.deepEqual(await capture("poc-full", [exposure, outcome]), { ok: true, inserted: 2, duplicates: 0 });
+  await capture("poc-full", [exposure], 503, "before_commit");
+  assert.deepEqual(await rows("poc-full"), []);
+  await capture("poc-full", [exposure], 503, "lost_reply");
+  const firstRetry = await capture("poc-full", [exposure]);
+  const secondRetry = await capture("poc-full", [exposure]);
+  assert.deepEqual(firstRetry, secondRetry);
+  assert.equal((await rows("poc-full")).length, 1);
+  assert.deepEqual(firstRetry, { ok: true, inserted: 0, duplicates: 1, receipts: [{ producerId: "cflag-fixture", eventId: "exposure-1", sequence: 1 }] });
+  const aggregate = async () => (await fetch(`${origin}/__poc/aggregate`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ runId: "poc-full", asOfMs: eventTime + 86400000, maxSequence: 1 }) })).json();
+  const pinned = await aggregate();
+  await capture("poc-full", [exposure]);
+  assert.deepEqual(await aggregate(), pinned);
+  console.log("PASS interruption rollback, lost reply, stable receipt and fixed aggregate");
+  const appended = await capture("poc-full", [exposure, outcome]);
+  assert.equal(appended.inserted, 1);
+  assert.equal(appended.duplicates, 1);
   const initial = await rows("poc-full");
   assert.deepEqual(initial, [[1, "cflag-fixture", "exposure-1", "exposure", "synthetic-subject", 1, "control", null], [2, "cflag-fixture", "outcome-1", "outcome", "synthetic-subject", 1, null, "converted"]]);
   console.log("PASS exposure and outcome persist with acknowledged counts");
@@ -58,12 +73,12 @@ try {
   await start();
   assert.deepEqual(await rows("poc-full"), initial);
   console.log("PASS committed rows survive restart");
-  assert.deepEqual(await capture("poc-full", [exposure]), { ok: true, inserted: 0, duplicates: 1 });
+  assert.deepEqual(await capture("poc-full", [exposure]), firstRetry);
   assert.deepEqual(await rows("poc-full"), initial);
   await capture("poc-full", [{ ...exposure, eventId: "new-event" }, { ...exposure, arm: "treatment" }], 409);
   assert.deepEqual(await rows("poc-full"), initial);
   console.log("PASS duplicate replay and atomic conflict rollback");
-  assert.deepEqual(await capture("poc-partial", [exposure]), { ok: true, inserted: 1, duplicates: 0 });
+  assert.deepEqual(await capture("poc-partial", [exposure]), { ok: true, inserted: 1, duplicates: 0, receipts: firstRetry.receipts });
   assert.deepEqual(await rows("poc-partial"), [initial[0]]);
   assert.deepEqual(await rows("poc-full"), initial);
   const before = await objects();

@@ -94,6 +94,24 @@ try {
   assert.equal(mismatch.experience, "baseline");
   assert.equal(mismatch.enrollment, null);
   console.log("PASS mismatched revision falls back without enrollment");
+  await stop();
+  for (const variant of Object.values(flag.variations)) variant.policyRevision = run.policyRevision;
+  flag.variations.control.arm = "treatment";
+  command(["flagship", "apps", "flags", "update", run.flagKey, "--app-id", appId, "--body", JSON.stringify({ key: flag.key, enabled: flag.enabled, default_variation: flag.default_variation, variations: flag.variations, rules: flag.rules })]);
+  await start();
+  const controlIndex = results[100].findIndex((decision) => decision.experience === "control");
+  const wrongArm = await evaluate(`user-${controlIndex}`, 100);
+  assert.equal(wrongArm.experience, "baseline");
+  assert.equal(wrongArm.enrollment, null);
+  await stop();
+  flag.variations.control.arm = "control";
+  command(["flagship", "apps", "flags", "update", run.flagKey, "--app-id", appId, "--body", JSON.stringify({ key: flag.key, enabled: false, default_variation: flag.default_variation, variations: flag.variations, rules: flag.rules })]);
+  await start();
+  const disabled = await evaluate("user-0", 100);
+  assert.equal(disabled.experience, "baseline");
+  assert.equal(disabled.enrollment, null);
+  assert.notEqual(disabled.reason, "SPLIT");
+  console.log("PASS mismatched variant and unsupported non-SPLIT evaluation fall back");
 } catch (error) {
   console.error(output);
   throw error;
