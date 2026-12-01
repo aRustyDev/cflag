@@ -111,6 +111,8 @@ try {
   const serviceClaims = { type: "app", common_name: "fixture-operator" };
   const serviceToken = await sign(serviceClaims, "");
   const serviceInput = { ...input, flagKey: "service-draft" };
+  const serviceCookie = await fetch(base + "/v1/runs", { method: "POST", headers: { "Cf-Access-Jwt-Assertion": serviceToken, "Idempotency-Key": "service-cookie", "content-type": "application/json", "Cookie": "CF_Authorization=example" }, body: JSON.stringify({ ...input, flagKey: "service-cookie-draft" }) });
+  assert.equal(serviceCookie.status, 201);
   const service = await req("/v1/runs", "POST", serviceInput, "draft-key", serviceToken);
   assert.equal(service.status, 201, await service.clone().text());
   const serviceRun = await service.json();
