@@ -32,3 +32,5 @@ Run `npm run smoke:publication` to test Flagship publication against the local f
 Run `npm run smoke:managed-aggregate` to verify fixed-cutoff aggregation against a scoped run and its configured conversion metric.
 
 Run `npm run smoke:managed-sdk` to verify managed Flagship evaluation and acknowledged capture through the application fixture. The fixture receives its expected run through `CFLAG_MANAGED_RUN` and uses the `CFLAG_SUBJECT_SECRET` Worker secret for scoped HMAC identifiers. The smoke test supplies a synthetic key and enables fault injection locally.
+
+Run `npm run smoke:report-jobs` to verify durable manual and scheduled report submissions, pinned inputs, receipt gates, lease fencing, and retry recovery in the local runtime. Report jobs currently retain their aggregates internally; snapshot and latest-report reads are tracked in Issue #18.

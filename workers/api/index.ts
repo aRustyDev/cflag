@@ -1,3 +1,5 @@
+import { Jobs } from "./jobs";
+import type { BinaryAggregateV1 } from "./facts";
 import { handleAdmin, type AdminEnv, type DraftRun } from "./admin";
 import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
 import { catalogName, factsName } from "../names";
@@ -46,8 +48,15 @@ export class ExperimentCatalog extends SmokeStore {
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS api_idempotency (actor TEXT NOT NULL, action TEXT NOT NULL, request_key TEXT NOT NULL, digest TEXT NOT NULL, response TEXT NOT NULL, PRIMARY KEY(actor, action, request_key))");
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS publish_intents (run_id TEXT PRIMARY KEY, definition TEXT NOT NULL, digest TEXT NOT NULL, app_id TEXT NOT NULL, lease_token TEXT, lease_until INTEGER NOT NULL DEFAULT 0, failure TEXT)");
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS publish_audit (id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL, actor TEXT NOT NULL, request_key TEXT NOT NULL, revision INTEGER NOT NULL, state TEXT NOT NULL, at_ms INTEGER NOT NULL)");
+    ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS report_jobs (id TEXT PRIMARY KEY, dedupe_key TEXT UNIQUE, record TEXT NOT NULL)");
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS fixture_operations (operation_id TEXT PRIMARY KEY, input_digest TEXT NOT NULL, record TEXT NOT NULL, completed INTEGER NOT NULL DEFAULT 0)");
   }
+  async submitReport(runId: string, actor: string, key: string) { const result = new Jobs(this.ctx.storage).submit(runId, actor, key); await this.ctx.storage.sync(); return result; }
+  async reportJob(id: string) { return new Jobs(this.ctx.storage).get(id); }
+  async enqueueReports(time: number) { new Jobs(this.ctx.storage).enqueueCron(time); await this.ctx.storage.sync(); }
+  async eligibleReports(limit: number) { return new Jobs(this.ctx.storage).eligible(limit); }
+  async claimReport(id: string) { const job = new Jobs(this.ctx.storage).claim(id); await this.ctx.storage.sync(); return job; }
+  async updateReport(id: string, token: string, action: "watermark" | "complete" | "failure", value: number | BinaryAggregateV1 | null) { const result = new Jobs(this.ctx.storage).update(id, token, action, value); await this.ctx.storage.sync(); return result; }
   async createDraft(actor: string, key: string, digest: string, run: DraftRun): Promise<{ status: number; run?: DraftRun }> {
     const result = this.ctx.storage.transactionSync(() => {
       const sql = this.ctx.storage.sql;
@@ -185,6 +194,16 @@ export class Capture extends WorkerEntrypoint<Env, { producerId: string }> {
     const events = await hashFacts(facts);
     return await this.env.FACTS.getByName(`facts/${run.project}/${run.environment}/${run.runId}`).append(run, events, this.env.CFLAG_TEST_FAULTS && interruptBeforeCommit, producerId, !!fixture, this.env.CFLAG_TEST_FAULTS ? testReceiptTime : undefined);
 
+  }
+
+  async testReport(action: string, id: string, token = "", value = 0) {
+    if (!this.env.CFLAG_TEST_FAULTS) throw new Error("Test fixtures disabled");
+    const catalog = this.env.CATALOG.getByName(`catalog/${this.env.CFLAG_PROJECT}/${this.env.CFLAG_ENVIRONMENT}`);
+    if (action === "claim") return catalog.claimReport(id);
+    if (action === "watermark") return catalog.updateReport(id, token, "watermark", value);
+    if (action === "failure") return catalog.updateReport(id, token, "failure", null);
+    if (action === "complete") return catalog.updateReport(id, token, "complete", { schemaVersion: 1, control: { assigned: 0, mature: 0, converted: 0 }, treatment: { assigned: 0, mature: 0, converted: 0 }, crossoverSubjects: 0 });
+    throw new Error("Invalid action");
   }
 
   async setupFixture(runId: string): Promise<void> {

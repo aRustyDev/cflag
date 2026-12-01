@@ -1,4 +1,4 @@
-import { bindings, defineConfig, defineWorker, exports } from "cf/config";
+import { bindings, defineConfig, defineWorker, exports, triggers } from "cf/config";
 
 const compatibilityDate = "2026-11-30";
 const catalog = bindings.durableObject({ worker: "cflag-api", exportName: "ExperimentCatalog" });
@@ -37,6 +37,7 @@ export const apiWorker = defineWorker({
 
 export const reportWorker = defineWorker({
   name: "cflag-report",
+  triggers: [triggers.scheduled({ schedule: "*/15 * * * *" })],
   entrypoint: "./workers/report/index.ts",
   compatibilityDate,
   workersDev: false,

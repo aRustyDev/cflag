@@ -17,7 +17,8 @@
     "smoke:ledger": "node scripts/ledger-smoke.mjs",
     "smoke:publication": "node scripts/publication-smoke.mjs",
     "smoke:managed-aggregate": "node scripts/managed-aggregate-smoke.mjs",
-    "smoke:managed-sdk": "node scripts/managed-sdk-smoke.mjs"
+    "smoke:managed-sdk": "node scripts/managed-sdk-smoke.mjs",
+    "smoke:report-jobs": "node scripts/report-jobs-smoke.mjs"
   },
   "devDependencies": {
     "@cloudflare/vite-plugin": "2.0.0-rc.7",

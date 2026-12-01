@@ -114,6 +114,15 @@ export class ExperimentFacts extends DurableObject {
       treatment: { assigned: row.treatment_assigned, mature: row.treatment_mature, converted: row.treatment_converted },
       crossoverSubjects: row.crossovers };
   }
+  async watermark(final: boolean): Promise<number> {
+    return this.ctx.storage.transactionSync(() => {
+      const row = this.ctx.storage.sql.exec<{ contract: string }>("SELECT contract FROM run_contract WHERE id = 1").toArray()[0];
+      if (!row) throw new Error("Missing contract");
+      const run = JSON.parse(row.contract) as Run;
+      if (final && Date.now() < run.endsAtMs + run.attributionMs + run.deliveryGraceMs) throw new Error("Receipt gate open");
+      return this.ctx.storage.sql.exec<{ seq: number }>("SELECT COALESCE(MAX(seq), 0) AS seq FROM facts").one().seq;
+    });
+  }
   async initialize(run: Run): Promise<boolean> {
     const contract = JSON.stringify(run);
     const result = this.ctx.storage.transactionSync(() => {

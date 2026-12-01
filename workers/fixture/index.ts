@@ -20,6 +20,10 @@ interface Env {
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
+    if (env.CFLAG_TEST_FAULTS && url.pathname === "/__poc/report-test" && request.method === "POST") {
+      const body = await request.json() as { action: string; id: string; token?: string; value?: number };
+      return Response.json(await env.CFLAG_CAPTURE.testReport(body.action, body.id, body.token, body.value));
+    }
     if (env.CFLAG_TEST_FAULTS && url.pathname === "/__poc/setup-ledger" && request.method === "POST") {
       const body = await request.json() as { runId: string };
       await env.CFLAG_CAPTURE.setupFixture(body.runId);

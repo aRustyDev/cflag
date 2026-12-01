@@ -2,6 +2,7 @@ import { createRemoteJWKSet, createLocalJWKSet, jwtVerify, type JSONWebKeySet } 
 import { factContract, type ExperimentCatalog } from "./index";
 import type { ExperimentFacts } from "./facts";
 import { publish } from "./publish";
+import type { ReportRunner } from "../report";
 
 export interface AdminEnv {
   CATALOG: DurableObjectNamespace<ExperimentCatalog>;
@@ -14,6 +15,7 @@ export interface AdminEnv {
   CFLAG_ENVIRONMENT: string;
   ACCESS_ISSUER: string;
   ACCESS_AUDIENCE: string;
+  REPORT_RUNNER: Service<ReportRunner>;
   CFLAG_TEST_FAULTS: boolean;
   CFLAG_TEST_JWKS: JSONWebKeySet | null;
 }
@@ -69,7 +71,7 @@ function reply(data: unknown, status: number): Response {
   return Response.json(data, { status, headers: { "Cache-Control": "no-store" } });
 }
 
-export async function handleAdmin(request: Request, env: AdminEnv): Promise<Response> {
+export async function handleAdmin(request: Request, env: AdminEnv, ctx: ExecutionContext): Promise<Response> {
   let actor: string;
   try {
     if (!env.ACCESS_ISSUER || !env.ACCESS_AUDIENCE || !env.CFLAG_PROJECT || !env.CFLAG_ENVIRONMENT) throw new Error("Missing configuration");
@@ -96,6 +98,27 @@ export async function handleAdmin(request: Request, env: AdminEnv): Promise<Resp
     const run: DraftRun = { ...input, runId: crypto.randomUUID(), revision: 1, project: env.CFLAG_PROJECT, environment: env.CFLAG_ENVIRONMENT, outcomesEndAtMs, finalizeAtMs: outcomesEndAtMs + input.deliveryGraceMs, publicationState: "draft", desiredPolicy: null, confirmedPolicy: null };
     const result = await catalog.createDraft(actor, key, digest, run);
     return result.run ? reply(result.run, result.status) : reply({ error: "conflict" }, result.status);
+  }
+  const reportMatch = /^\/v1\/runs\/([^/]+)\/report-jobs$/.exec(path);
+  if (request.method === "POST" && reportMatch) {
+    const key = request.headers.get("Idempotency-Key");
+    if (!key || key.length > 255) return reply({ error: "invalid_idempotency_key" }, 400);
+    const text = await request.text();
+    try {
+      const body: unknown = text.trim() ? JSON.parse(text) : {};
+      if (!body || typeof body !== "object" || Array.isArray(body) || Object.keys(body).length) return reply({ error: "invalid_request" }, 400);
+    } catch { return reply({ error: "invalid_request" }, 400); }
+    const result = await catalog.submitReport(reportMatch[1], actor, key);
+    if (!result.job) return reply({ error: result.status === 404 ? "not_found" : "conflict" }, result.status);
+    if (!(env.CFLAG_TEST_FAULTS && request.headers.get("X-Cflag-Test-Fault") === "lost-kickoff")) {
+      ctx.waitUntil(env.REPORT_RUNNER.run(result.job.jobId).catch(() => console.log(JSON.stringify({ event: "report_dispatch_failed" }))));
+    }
+    return reply({ jobId: result.job.jobId, statusUrl: `/v1/report-jobs/${result.job.jobId}` }, 202);
+  }
+  const jobMatch = /^\/v1\/report-jobs\/([^/]+)$/.exec(path);
+  if (request.method === "GET" && jobMatch) {
+    const job = await catalog.reportJob(jobMatch[1]);
+    return job ? reply({ jobId: job.jobId, runId: job.runId, state: job.state, attempts: job.attempts, error: job.error }, 200) : reply({ error: "not_found" }, 404);
   }
   const publishMatch = /^\/v1\/runs\/([^/]+)\/publish$/.exec(path);
   if (request.method === "POST" && publishMatch) {
