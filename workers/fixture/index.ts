@@ -4,6 +4,7 @@ import { fixtureAction } from "./actions";
 
 interface Env {
   FLAGS: Flagship;
+  CFLAG_TEST_FAULTS: boolean;
   CFLAG_CAPTURE: Service<Capture>;
 }
 
@@ -23,9 +24,15 @@ export default {
       let input: unknown;
       try { input = await request.json(); } catch { return new Response("Invalid JSON", { status: 400 }); }
       if (typeof input !== "object" || input === null || !("runId" in input) || typeof input.runId !== "string" || !("events" in input)) return new Response("Invalid request", { status: 400 });
-      const result = await env.CFLAG_CAPTURE.append(input.runId, input.events);
-      const status = result.ok ? 200 : result.error === "unknown_run" ? 404 : result.error === "conflict" ? 409 : 400;
-      return Response.json(result, { status });
+      const fault = "fault" in input && env.CFLAG_TEST_FAULTS ? input.fault : undefined;
+      try {
+        const result = await env.CFLAG_CAPTURE.append(input.runId, input.events, fault === "before_commit");
+        if (fault === "lost_reply") return new Response("Injected lost reply", { status: 503 });
+        const status = result.ok ? 200 : result.error === "unknown_run" ? 404 : result.error === "conflict" ? 409 : 400;
+        return Response.json(result, { status });
+      } catch {
+        return new Response("Capture failed", { status: 503 });
+      }
     }
     if (url.pathname === "/__poc/assignment" && request.method === "POST") {
       const input: unknown = await request.json();

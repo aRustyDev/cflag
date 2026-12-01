@@ -13,10 +13,11 @@ for (const key of Object.keys(env)) {
 }
 let server;
 let output = "";
+let launch = 0;
 async function start(state, seeded = true) {
   const args = seeded ? ["scripts/dev.mjs", "--port", "18787"] : ["node_modules/cf/bin/cf", "dev", "--", "--port", "18787"];
   server = spawn(process.execPath, args, {
-    env: { ...env, CFLAG_STATE_DIR: state }, stdio: ["ignore", "pipe", "pipe"], detached: true,
+    env: { ...env, CFLAG_STATE_DIR: state, CLOUDFLARE_DEV_REGISTRY_PATH: join(root, `registry-${launch++}`) }, stdio: ["ignore", "pipe", "pipe"], detached: true,
   });
   server.stdout.on("data", (data) => { output += data; });
   server.stderr.on("data", (data) => { output += data; });
@@ -75,13 +76,24 @@ try {
   assert.equal(result.flag.variant, "seeded");
   console.log("PASS fresh startup and local Flagship seed");
   checkStorage(result, null);
-  console.log("PASS scoped DO bindings and fixture isolation");
+  const normalCapture = await fetch("http://127.0.0.1:18787/__poc/capture", {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ runId: "poc-full", fault: "before_commit", events: [{ schemaVersion: 1, eventId: "fault-disabled", occurredAtMs: Date.now(), kind: "exposure", subjectKey: "synthetic", policyRevision: 1, arm: "control" }] }),
+  });
+  assert.equal(normalCapture.status, 200);
+  assert.equal((await normalCapture.json()).inserted, 1);
+  console.log("PASS scoped DO bindings, fixture isolation and disabled fault injection");
   const scheduledTime = 1800000000000;
   const cron = "*/15 * * * *";
-  const invocation = await fetch("http://127.0.0.1:18787/cdn-cgi/local/explorer/api/local/scheduled?worker=cflag-report", {
-    method: "POST", headers: { "content-type": "application/json" },
-    body: JSON.stringify({ cron, scheduled_time: scheduledTime }),
-  });
+  let invocation;
+  for (let attempt = 0; attempt < 20; attempt++) {
+    invocation = await fetch("http://127.0.0.1:18787/cdn-cgi/local/explorer/api/local/scheduled?worker=cflag-report", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ cron, scheduled_time: scheduledTime }),
+    });
+    if (invocation.status !== 502) break;
+    await delay(250);
+  }
   assert.equal(invocation.status, 200, await invocation.clone().text());
   const dispatch = await invocation.json();
   assert.equal(dispatch.result.outcome, "ok");

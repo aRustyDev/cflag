@@ -9,6 +9,7 @@ type Reservation = { ok: true; record: string; completed: boolean } | { ok: fals
 type StoredOperation = { record: string; completed: number };
 
 interface Env {
+  CFLAG_TEST_FAULTS: boolean;
   CATALOG: DurableObjectNamespace<ExperimentCatalog>;
   FACTS: DurableObjectNamespace<ExperimentFacts>;
   REPORT_RUNNER: Service<ReportRunner>;
@@ -54,13 +55,13 @@ export class ExperimentCatalog extends SmokeStore {
 }
 
 export class Capture extends WorkerEntrypoint<Env> {
-  async append(runId: string, input: unknown): Promise<CaptureResult> {
+  async append(runId: string, input: unknown, interruptBeforeCommit = false): Promise<CaptureResult> {
     const run = fixtureRuns.find((candidate) => candidate.runId === runId);
     if (!run) return { ok: false as const, error: "unknown_run" as const };
     const facts = normalizeFacts(input);
     if (!facts) return { ok: false as const, error: "invalid" as const };
     const events = await hashFacts(facts);
-    return await this.env.FACTS.getByName(`facts/${run.project}/${run.environment}/${run.runId}`).append(run, events);
+    return await this.env.FACTS.getByName(`facts/${run.project}/${run.environment}/${run.runId}`).append(run, events, this.env.CFLAG_TEST_FAULTS && interruptBeforeCommit);
   }
 
   async reserveFixtureOperation(operationId: string, inputDigest: string, record: string): Promise<Reservation> {
