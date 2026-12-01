@@ -15,7 +15,8 @@
     "smoke:e2e": "node scripts/e2e-smoke.mjs",
     "smoke:catalog": "node scripts/catalog-smoke.mjs",
     "smoke:ledger": "node scripts/ledger-smoke.mjs",
-    "smoke:publication": "node scripts/publication-smoke.mjs"
+    "smoke:publication": "node scripts/publication-smoke.mjs",
+    "smoke:managed-aggregate": "node scripts/managed-aggregate-smoke.mjs"
   },
   "devDependencies": {
     "@cloudflare/vite-plugin": "2.0.0-rc.7",

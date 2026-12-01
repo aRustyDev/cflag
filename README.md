@@ -28,3 +28,5 @@ Run `npm run smoke:catalog` to verify authenticated draft creation, idempotency,
 Run `npm run smoke:ledger` to check scoped capture, producer receipts, batch limits, atomic failures, and event and receipt windows. This test uses a test-gated confirmation fixture pending the publication implementation. Configure producer IDs through `CFLAG_PRODUCERS` and service binding properties.
 
 Run `npm run smoke:publication` to test Flagship publication against the local flag store, including lost replies, conflicts, fencing and launch warnings. Hosted publication requires `FLAGSHIP_ACCOUNT_ID`, `FLAGSHIP_APP_ID` and the `FLAGSHIP_API_TOKEN` Worker secret.
+
+Run `npm run smoke:managed-aggregate` to verify fixed-cutoff aggregation against a scoped run and its configured conversion metric.

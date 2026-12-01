@@ -41,7 +41,12 @@ export const reportWorker = defineWorker({
   workersDev: false,
   previewUrls: false,
   exports: { ReportRunner: exports.worker() },
-  env: { CATALOG: catalog, FACTS: facts },
+  env: {
+    CATALOG: catalog, FACTS: facts,
+    CFLAG_PROJECT: bindings.text(process.env.CFLAG_PROJECT ?? "cflag"),
+    CFLAG_ENVIRONMENT: bindings.text(process.env.CFLAG_ENVIRONMENT ?? "local"),
+    CFLAG_POC_FIXTURES: bindings.json(process.env.CFLAG_POC_FIXTURES === "1"),
+  },
 });
 
 export default defineConfig({

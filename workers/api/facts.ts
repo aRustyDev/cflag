@@ -81,7 +81,9 @@ export class ExperimentFacts extends DurableObject {
   async aggregate(asOfMs: number, maxSequence: number): Promise<BinaryAggregateV1> {
     if (!Number.isSafeInteger(asOfMs) || asOfMs < 0 || !Number.isSafeInteger(maxSequence) || maxSequence < 0) throw new Error("Invalid aggregate inputs");
     const stored = this.ctx.storage.sql.exec<{ contract: string }>("SELECT contract FROM run_contract WHERE id = 1").toArray()[0];
-    const attributionMs = stored ? (JSON.parse(stored.contract) as Run).attributionMs : 86400000;
+    const contract = stored ? JSON.parse(stored.contract) as Run : null;
+    const attributionMs = contract?.attributionMs ?? 86400000;
+    const conversionEvent = contract?.conversionEvent ?? "converted";
     const row = this.ctx.storage.sql.exec<{
       control_assigned: number; control_mature: number; control_converted: number;
       treatment_assigned: number; treatment_mature: number; treatment_converted: number; crossovers: number;
@@ -95,7 +97,7 @@ export class ExperimentFacts extends DurableObject {
       SELECT r.subject_key, r.arm, r.occurred_at_ms,
         CASE WHEN r.occurred_at_ms + ?3 <= ?2 THEN 1 ELSE 0 END AS mature,
         CASE WHEN EXISTS (SELECT 1 FROM visible o WHERE o.kind = 'outcome'
-          AND o.subject_key = r.subject_key AND o.conversion_event = 'converted'
+          AND o.subject_key = r.subject_key AND o.conversion_event = ?4
           AND o.occurred_at_ms >= r.occurred_at_ms AND o.occurred_at_ms < r.occurred_at_ms + ?3) THEN 1 ELSE 0 END AS converted,
         CASE WHEN EXISTS (SELECT 1 FROM ranked other WHERE other.subject_key = r.subject_key AND other.arm <> r.arm) THEN 1 ELSE 0 END AS crossover
       FROM ranked r WHERE r.position = 1
@@ -106,7 +108,7 @@ export class ExperimentFacts extends DurableObject {
       COALESCE(SUM(arm = 'treatment'), 0) AS treatment_assigned,
       COALESCE(SUM((arm = 'treatment') * mature), 0) AS treatment_mature,
       COALESCE(SUM((arm = 'treatment') * mature * converted), 0) AS treatment_converted,
-      COALESCE(SUM(crossover), 0) AS crossovers FROM subjects`, maxSequence, asOfMs, attributionMs).one();
+      COALESCE(SUM(crossover), 0) AS crossovers FROM subjects`, maxSequence, asOfMs, attributionMs, conversionEvent).one();
     return { schemaVersion: 1,
       control: { assigned: row.control_assigned, mature: row.control_mature, converted: row.control_converted },
       treatment: { assigned: row.treatment_assigned, mature: row.treatment_mature, converted: row.treatment_converted },
