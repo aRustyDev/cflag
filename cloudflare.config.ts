@@ -2,6 +2,7 @@ import { bindings, defineConfig, defineWorker, exports } from "cf/config";
 
 const compatibilityDate = "2026-11-30";
 const catalog = bindings.durableObject({ worker: "cflag-api", exportName: "ExperimentCatalog" });
+const fixtureOperations = bindings.durableObject({ worker: "cflag-fixture", exportName: "FixtureOperations" });
 const facts = bindings.durableObject({ worker: "cflag-api", exportName: "ExperimentFacts" });
 
 export const apiWorker = defineWorker({
@@ -54,10 +55,14 @@ export default defineConfig({
     name: "cflag-fixture",
     entrypoint: "./workers/fixture/index.ts",
     compatibilityDate,
+    exports: { FixtureOperations: exports.durableObject<undefined>({ storage: "sqlite" }) },
     workersDev: false,
     previewUrls: false,
     env: {
       CFLAG_TEST_FAULTS: bindings.json(process.env.CFLAG_TEST_FAULTS === "1"),
+      CFLAG_MANAGED_RUN: bindings.json(process.env.CFLAG_MANAGED_RUN ? JSON.parse(process.env.CFLAG_MANAGED_RUN) : null),
+      CFLAG_SUBJECT_SECRET: process.env.CFLAG_TEST_FAULTS === "1" ? bindings.text(process.env.CFLAG_SUBJECT_SECRET ?? "cflag-local-fixture-key") : bindings.secret(),
+      FIXTURE_OPERATIONS: fixtureOperations,
       FLAGS: bindings.flagship({ id: "0000000000000000000000000000cf10" }),
       CFLAG_ADMIN_TEST: bindings.worker({ worker: "cflag-api" }),
       CFLAG_CAPTURE_SECOND: bindings.worker({ worker: "cflag-api", exportName: "Capture", props: { producerId: "fixture-second" } }),

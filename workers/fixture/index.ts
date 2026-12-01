@@ -1,9 +1,15 @@
 import type { Capture } from "../api";
 import { assign } from "./assignment";
 import { fixtureAction } from "./actions";
+import { managedAction, FixtureOperations } from "./managed";
+import { evaluate, type RunConfig } from "../../packages/sdk";
+export { FixtureOperations };
 
 interface Env {
   FLAGS: Flagship;
+  FIXTURE_OPERATIONS: DurableObjectNamespace<FixtureOperations>;
+  CFLAG_MANAGED_RUN: RunConfig | null;
+  CFLAG_SUBJECT_SECRET: string;
   CFLAG_ADMIN_TEST: Fetcher;
   CFLAG_CAPTURE_SECOND: Service<Capture>;
   CFLAG_CAPTURE_UNAUTHORIZED: Service<Capture>;
@@ -32,6 +38,12 @@ export default {
       if (request.headers.get("X-Cflag-Test-Fault") === "lost-reply" && response.status === 201) return new Response("Injected lost reply", { status: 503 });
       return response;
     }
+    if (env.CFLAG_TEST_FAULTS && request.method === "POST" && url.pathname === "/__managed/evaluate" && env.CFLAG_MANAGED_RUN) {
+      const body = await request.json() as { userId?: string };
+      return Response.json(await evaluate(env.FLAGS, env.CFLAG_MANAGED_RUN, env.CFLAG_SUBJECT_SECRET, body.userId));
+    }
+    if (request.method === "POST" && url.pathname === "/__managed/experience") return managedAction(request, env, "experience");
+    if (request.method === "POST" && url.pathname === "/__managed/conversion") return managedAction(request, env, "conversion");
     if (request.method === "POST" && url.pathname === "/__poc/experience") return fixtureAction(request, env, "experience");
     if (request.method === "POST" && url.pathname === "/__poc/conversion") return fixtureAction(request, env, "conversion");
     if (url.pathname === "/__poc/aggregate" && request.method === "POST") {

@@ -50,7 +50,8 @@ try {
   const fixtureConfig = config.slice(config.indexOf("export default defineConfig"));
   assert.match(fixtureConfig, /FLAGS: bindings\.flagship/);
   assert.match(fixtureConfig, /CFLAG_CAPTURE: bindings\.worker/);
-  assert.doesNotMatch(fixtureConfig, /durableObject|CATALOG|FACTS/);
+  assert.doesNotMatch(fixtureConfig, /CATALOG|FACTS/);
+  assert.match(fixtureConfig, /FixtureOperations: exports\.durableObject/);
   assert.match(config, /name: "cflag-report"[\s\S]*?workersDev: false[\s\S]*?previewUrls: false/);
   const { apiWorker, reportWorker } = await import("../cloudflare.config.ts");
   for (const worker of [apiWorker, reportWorker]) {

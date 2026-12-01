@@ -30,3 +30,5 @@ Run `npm run smoke:ledger` to check scoped capture, producer receipts, batch lim
 Run `npm run smoke:publication` to test Flagship publication against the local flag store, including lost replies, conflicts, fencing and launch warnings. Hosted publication requires `FLAGSHIP_ACCOUNT_ID`, `FLAGSHIP_APP_ID` and the `FLAGSHIP_API_TOKEN` Worker secret.
 
 Run `npm run smoke:managed-aggregate` to verify fixed-cutoff aggregation against a scoped run and its configured conversion metric.
+
+Run `npm run smoke:managed-sdk` to verify managed Flagship evaluation and acknowledged capture through the application fixture. The fixture receives its expected run through `CFLAG_MANAGED_RUN` and uses the `CFLAG_SUBJECT_SECRET` Worker secret for scoped HMAC identifiers. The smoke test supplies a synthetic key and enables fault injection locally.
