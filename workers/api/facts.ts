@@ -1,0 +1,134 @@
+import { DurableObject } from "cloudflare:workers";
+import runs from "../fixture/runs.json";
+
+export type Fact = {
+  schemaVersion: 1;
+  eventId: string;
+  occurredAtMs: number;
+  subjectKey: string;
+  policyRevision: number;
+} & ({ kind: "exposure"; arm: "control" | "treatment" } | { kind: "outcome"; conversionEvent: "converted" });
+
+export type CaptureResult = { ok: true; inserted: number; duplicates: number } | { ok: false; error: "invalid" | "unknown_run" | "conflict" };
+export const fixtureRuns = Object.values(runs).map((run) => ({
+  ...run, project: "cflag", environment: "local", conversionEvent: "converted",
+  attributionMs: 86400000, deliveryGraceMs: 3600000,
+}));
+type Run = (typeof fixtureRuns)[number];
+type HashedFact = { fact: Fact; digest: string };
+
+export function normalizeFacts(input: unknown): Fact[] | null {
+  if (!Array.isArray(input) || input.length < 1 || input.length > 50 || new TextEncoder().encode(JSON.stringify(input)).byteLength > 65536) return null;
+  const normalized: Fact[] = [];
+  for (const value of input) {
+    if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
+    const event = value as Record<string, unknown>;
+    if (event.schemaVersion !== 1 || typeof event.eventId !== "string" || !event.eventId || typeof event.subjectKey !== "string" || !event.subjectKey || !Number.isSafeInteger(event.occurredAtMs) || !Number.isSafeInteger(event.policyRevision)) return null;
+    const common = { schemaVersion: 1 as const, eventId: event.eventId, occurredAtMs: event.occurredAtMs as number, subjectKey: event.subjectKey, policyRevision: event.policyRevision as number };
+    if (event.kind === "exposure" && (event.arm === "control" || event.arm === "treatment") && Object.keys(event).length === 7) normalized.push({ ...common, kind: "exposure", arm: event.arm });
+    else if (event.kind === "outcome" && event.conversionEvent === "converted" && Object.keys(event).length === 7) normalized.push({ ...common, kind: "outcome", conversionEvent: "converted" });
+    else return null;
+  }
+  return normalized;
+}
+
+export async function hashFacts(facts: Fact[]): Promise<HashedFact[]> {
+  return Promise.all(facts.map(async (fact) => {
+    const bytes = new TextEncoder().encode(JSON.stringify(fact));
+    const hash = await crypto.subtle.digest("SHA-256", bytes);
+    const digest = Array.from(new Uint8Array(hash), (byte) => byte.toString(16).padStart(2, "0")).join("");
+    return { fact, digest };
+  }));
+}
+
+export interface BinaryAggregateV1 {
+  schemaVersion: 1;
+  control: { assigned: number; mature: number; converted: number };
+  treatment: { assigned: number; mature: number; converted: number };
+  crossoverSubjects: number;
+}
+
+export class ExperimentFacts extends DurableObject {
+  constructor(ctx: DurableObjectState, env: Cloudflare.Env) {
+    super(ctx, env);
+    ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS topology_smoke (id INTEGER PRIMARY KEY, marker TEXT NOT NULL)");
+    ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS run_contract (id INTEGER PRIMARY KEY CHECK(id = 1), contract TEXT NOT NULL)");
+    ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS facts (
+      seq INTEGER PRIMARY KEY AUTOINCREMENT, producer_id TEXT NOT NULL, event_id TEXT NOT NULL,
+      schema_version INTEGER NOT NULL, kind TEXT NOT NULL, subject_key TEXT NOT NULL,
+      occurred_at_ms INTEGER NOT NULL, received_at_ms INTEGER NOT NULL, policy_revision INTEGER NOT NULL,
+      arm TEXT, conversion_event TEXT, digest TEXT NOT NULL, UNIQUE(producer_id, event_id))`);
+    ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS facts_attribution ON facts(kind, subject_key, occurred_at_ms, seq)");
+  }
+  async writeMarker(marker: string): Promise<void> {
+    this.ctx.storage.sql.exec("INSERT OR REPLACE INTO topology_smoke (id, marker) VALUES (1, ?)", marker);
+  }
+  async readMarker(): Promise<string | null> {
+    return this.ctx.storage.sql.exec<{ marker: string }>("SELECT marker FROM topology_smoke WHERE id = 1").toArray()[0]?.marker ?? null;
+  }
+  async aggregate(asOfMs: number, maxSequence: number): Promise<BinaryAggregateV1> {
+    if (!Number.isSafeInteger(asOfMs) || asOfMs < 0 || !Number.isSafeInteger(maxSequence) || maxSequence < 0) throw new Error("Invalid aggregate inputs");
+    const stored = this.ctx.storage.sql.exec<{ contract: string }>("SELECT contract FROM run_contract WHERE id = 1").toArray()[0];
+    const attributionMs = stored ? (JSON.parse(stored.contract) as Run).attributionMs : 86400000;
+    const row = this.ctx.storage.sql.exec<{
+      control_assigned: number; control_mature: number; control_converted: number;
+      treatment_assigned: number; treatment_mature: number; treatment_converted: number; crossovers: number;
+    }>(`WITH visible AS (
+      SELECT * FROM facts WHERE seq <= ?1 AND occurred_at_ms <= ?2
+    ), ranked AS (
+      SELECT subject_key, arm, occurred_at_ms,
+        ROW_NUMBER() OVER (PARTITION BY subject_key ORDER BY occurred_at_ms, seq) AS position
+      FROM visible WHERE kind = 'exposure'
+    ), subjects AS (
+      SELECT r.subject_key, r.arm, r.occurred_at_ms,
+        CASE WHEN r.occurred_at_ms + ?3 <= ?2 THEN 1 ELSE 0 END AS mature,
+        CASE WHEN EXISTS (SELECT 1 FROM visible o WHERE o.kind = 'outcome'
+          AND o.subject_key = r.subject_key AND o.conversion_event = 'converted'
+          AND o.occurred_at_ms >= r.occurred_at_ms AND o.occurred_at_ms < r.occurred_at_ms + ?3) THEN 1 ELSE 0 END AS converted,
+        CASE WHEN EXISTS (SELECT 1 FROM ranked other WHERE other.subject_key = r.subject_key AND other.arm <> r.arm) THEN 1 ELSE 0 END AS crossover
+      FROM ranked r WHERE r.position = 1
+    ) SELECT
+      COALESCE(SUM(arm = 'control'), 0) AS control_assigned,
+      COALESCE(SUM((arm = 'control') * mature), 0) AS control_mature,
+      COALESCE(SUM((arm = 'control') * mature * converted), 0) AS control_converted,
+      COALESCE(SUM(arm = 'treatment'), 0) AS treatment_assigned,
+      COALESCE(SUM((arm = 'treatment') * mature), 0) AS treatment_mature,
+      COALESCE(SUM((arm = 'treatment') * mature * converted), 0) AS treatment_converted,
+      COALESCE(SUM(crossover), 0) AS crossovers FROM subjects`, maxSequence, asOfMs, attributionMs).one();
+    return { schemaVersion: 1,
+      control: { assigned: row.control_assigned, mature: row.control_mature, converted: row.control_converted },
+      treatment: { assigned: row.treatment_assigned, mature: row.treatment_mature, converted: row.treatment_converted },
+      crossoverSubjects: row.crossovers };
+  }
+  async append(run: Run, events: HashedFact[]): Promise<CaptureResult> {
+    const contract = JSON.stringify(run);
+    const receiptTime = Date.now();
+    try {
+      const counts = this.ctx.storage.transactionSync(() => {
+        const stored = this.ctx.storage.sql.exec<{ contract: string }>("SELECT contract FROM run_contract WHERE id = 1").toArray()[0];
+        if (stored && stored.contract !== contract) throw new Error("invalid");
+        if (!stored) this.ctx.storage.sql.exec("INSERT INTO run_contract(id, contract) VALUES (1, ?)", contract);
+        let inserted = 0;
+        let duplicates = 0;
+        for (const { fact, digest } of events) {
+          const previous = this.ctx.storage.sql.exec<{ digest: string }>("SELECT digest FROM facts WHERE producer_id = ? AND event_id = ?", "cflag-fixture", fact.eventId).toArray()[0];
+          if (previous) {
+            if (previous.digest !== digest) throw new Error("conflict");
+            duplicates++;
+            continue;
+          }
+          const end = fact.kind === "exposure" ? run.endsAtMs : run.endsAtMs + run.attributionMs;
+          if (fact.policyRevision !== run.policyRevision || fact.occurredAtMs < run.startsAtMs || fact.occurredAtMs >= end || receiptTime >= run.endsAtMs + run.attributionMs + run.deliveryGraceMs) throw new Error("invalid");
+          this.ctx.storage.sql.exec("INSERT INTO facts(producer_id,event_id,schema_version,kind,subject_key,occurred_at_ms,received_at_ms,policy_revision,arm,conversion_event,digest) VALUES(?,?,?,?,?,?,?,?,?,?,?)", "cflag-fixture", fact.eventId, fact.schemaVersion, fact.kind, fact.subjectKey, fact.occurredAtMs, receiptTime, fact.policyRevision, fact.kind === "exposure" ? fact.arm : null, fact.kind === "outcome" ? fact.conversionEvent : null, digest);
+          inserted++;
+        }
+        return { inserted, duplicates };
+      });
+      await this.ctx.storage.sync();
+      return { ok: true, ...counts };
+    } catch (error) {
+      if (error instanceof Error && (error.message === "conflict" || error.message === "invalid")) return { ok: false, error: error.message };
+      throw error;
+    }
+  }
+}
