@@ -4,6 +4,12 @@ The pilot uses the Woven Cloudflare account, `cflag/staging`, the dedicated Flag
 
 The administrator is an Access service token allowed by the staging policy and by `CFLAG_ADMIN_ACTORS`. The service credential and the fixture subject key are in the 1Password Work vault. The API's Flagship credential is scoped to the staging app. Supply the service token to the qualification scripts through `CFLAG_STAGE_ACCESS_CLIENT_ID` and `CFLAG_STAGE_ACCESS_CLIENT_SECRET`. Treat all generated identities and facts as synthetic.
 
+## Reproducing the workload
+
+Use a new confirmed staging run with an enrollment window long enough for the measurement and a separate conversion metric. The recorded run used 100% coverage, a 60-second attribution window and a 60-second delivery grace. Before building the staging Workers, set `CFLAG_BENCHMARK_RUN_ID` to that run, `CFLAG_BENCHMARK_AUDIENCE` to the fixture Access application's audience, and `CFLAG_BENCHMARK_ACTOR` to the permitted service token's client ID. Add `cflag-benchmark` alongside `cflag-fixture` in the JSON `CFLAG_PRODUCERS` list. Deploy the staging API and fixture with their existing secrets and Access protection. This temporarily enables a run-scoped, authenticated benchmark endpoint.
+
+Set `CFLAG_STAGE_ACCESS_CLIENT_ID` and `CFLAG_STAGE_ACCESS_CLIENT_SECRET` in the process environment, `CFLAG_PILOT_METRIC` to the run's conversion event, and `CFLAG_PILOT_OCCURRED_AT_MS` to a fixed timestamp within its enrollment window. Keep the same timestamp for a replay. Run `npm run smoke:staging-capacity` and retain its redacted JSON output. It generates 100,000 deterministic synthetic facts, deliberately replays batches, and overlaps reports with part of the workload. Use a fresh run for a fresh measurement. Afterward, rebuild and deploy the API and fixture without the benchmark variables or producer, and verify that the authenticated `/__pilot/stats` endpoint returns 404. Do not use real subjects or production resources.
+
 ## Checking a run
 
 Use the run read endpoint to confirm the project, environment, revision, confirmed policy, schedule and finalization time. A publish failure stays in `publishing` for a retry or records `conflict` when the existing flag differs. Hold the pilot if the observed Flagship revision does not match the catalog, or if capture returns errors for an eligible action.
