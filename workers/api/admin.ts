@@ -118,7 +118,14 @@ export async function handleAdmin(request: Request, env: AdminEnv, ctx: Executio
   const jobMatch = /^\/v1\/report-jobs\/([^/]+)$/.exec(path);
   if (request.method === "GET" && jobMatch) {
     const job = await catalog.reportJob(jobMatch[1]);
-    return job ? reply({ jobId: job.jobId, runId: job.runId, state: job.state, attempts: job.attempts, error: job.error }, 200) : reply({ error: "not_found" }, 404);
+    return job ? reply({ jobId: job.jobId, runId: job.runId, state: job.state, attempts: job.attempts, error: job.error, ...(job.state === "complete" && job.snapshotId ? { snapshotId: job.snapshotId } : {}) }, 200) : reply({ error: "not_found" }, 404);
+  }
+  const latestMatch = /^\/v1\/runs\/([^/]+)\/reports\/latest$/.exec(path);
+  if (request.method === "GET" && latestMatch) {
+    const run = await catalog.getDraft(latestMatch[1]);
+    if (!run) return reply({ error: "not_found" }, 404);
+    const snapshot = await catalog.latestReport(run.runId);
+    return snapshot ? reply(snapshot, 200) : reply({ error: "report_not_ready" }, 404);
   }
   const publishMatch = /^\/v1\/runs\/([^/]+)\/publish$/.exec(path);
   if (request.method === "POST" && publishMatch) {

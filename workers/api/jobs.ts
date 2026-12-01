@@ -1,5 +1,6 @@
 import type { DraftRun } from "./admin";
 import type { BinaryAggregateV1 } from "./facts";
+import { ENGINE_VERSION, makeSnapshot, type ReportSnapshot } from "../report/results";
 
 export interface ReportJob {
   jobId: string;
@@ -17,6 +18,7 @@ export interface ReportJob {
   retryAtMs: number;
   error: string | null;
   aggregate: BinaryAggregateV1 | null;
+  snapshotId?: string;
 }
 
 function createJob(run: DraftRun, trigger: ReportJob["trigger"], time: number): ReportJob {
@@ -35,6 +37,43 @@ export class Jobs {
   }
   private save(job: ReportJob) { this.sql.exec("UPDATE report_jobs SET record = ? WHERE id = ?", JSON.stringify(job), job.jobId); }
   get(id: string) { return this.read(id); }
+  latest(runId: string): ReportSnapshot | null {
+    const row = this.sql.exec<{ record: string }>(
+      "SELECT s.record FROM report_latest l JOIN report_snapshots s ON s.id = l.snapshot_id WHERE l.run_id = ?", runId
+    ).toArray()[0];
+    return row ? JSON.parse(row.record) as ReportSnapshot : null;
+  }
+  private saveSnapshot(job: ReportJob, aggregate: BinaryAggregateV1): string {
+    if (job.watermark === null) throw new Error("Missing report watermark");
+    const row = this.sql.exec<{ record: string }>("SELECT record FROM runs WHERE id = ?", job.runId).one();
+    const run = JSON.parse(row.record) as DraftRun;
+    if (run.revision !== job.revision) throw new Error("Report policy revision mismatch");
+    const identity = JSON.stringify([job.runId, job.revision, ENGINE_VERSION, job.phase, job.asOfMs, job.watermark]);
+    const prior = this.sql.exec<{ id: string; record: string }>("SELECT id, record FROM report_snapshots WHERE identity = ?", identity).toArray()[0];
+    const snapshot = makeSnapshot(job, run, aggregate, prior?.id ?? crypto.randomUUID());
+    if (prior && JSON.stringify(JSON.parse(prior.record)) !== JSON.stringify(snapshot)) throw new Error("Conflicting snapshot inputs");
+    if (!prior) this.sql.exec("INSERT INTO report_snapshots(id, identity, record) VALUES (?, ?, ?)", snapshot.snapshotId, identity, JSON.stringify(snapshot));
+    const current = this.latest(job.runId);
+    if (!current || (snapshot.phase === "final" && current.phase !== "final") ||
+      (snapshot.phase === current.phase && (snapshot.asOfMs > current.asOfMs ||
+        (snapshot.asOfMs === current.asOfMs && snapshot.factWatermark > current.factWatermark)))) {
+      this.sql.exec("INSERT INTO report_latest(run_id, snapshot_id) VALUES (?, ?) ON CONFLICT(run_id) DO UPDATE SET snapshot_id = excluded.snapshot_id", job.runId, snapshot.snapshotId);
+    }
+    return snapshot.snapshotId;
+  }
+  migrateLegacy(): void {
+    this.storage.transactionSync(() => {
+      if (this.sql.exec("SELECT name FROM report_migrations WHERE name = 'snapshots-v1'").toArray().length) return;
+      const rows = this.sql.exec<{ record: string }>("SELECT record FROM report_jobs").toArray();
+      for (const row of rows) {
+        const job = JSON.parse(row.record) as ReportJob;
+        if (job.state !== "complete" || !job.aggregate || job.watermark === null || job.snapshotId) continue;
+        job.snapshotId = this.saveSnapshot(job, job.aggregate);
+        this.save(job);
+      }
+      this.sql.exec("INSERT INTO report_migrations(name) VALUES ('snapshots-v1')");
+    });
+  }
   submit(runId: string, actor: string, key: string) {
     return this.storage.transactionSync(() => {
       const digest = JSON.stringify([runId, {}]);
@@ -93,6 +132,7 @@ export class Jobs {
         job.watermark = value;
       } else if (action === "complete") {
         if (job.watermark === null || !value || typeof value === "number") return false;
+        job.snapshotId = this.saveSnapshot(job, value);
         job.aggregate = value;
         job.state = "complete";
         job.leaseToken = null;

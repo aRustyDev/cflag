@@ -49,10 +49,15 @@ export class ExperimentCatalog extends SmokeStore {
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS publish_intents (run_id TEXT PRIMARY KEY, definition TEXT NOT NULL, digest TEXT NOT NULL, app_id TEXT NOT NULL, lease_token TEXT, lease_until INTEGER NOT NULL DEFAULT 0, failure TEXT)");
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS publish_audit (id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL, actor TEXT NOT NULL, request_key TEXT NOT NULL, revision INTEGER NOT NULL, state TEXT NOT NULL, at_ms INTEGER NOT NULL)");
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS report_jobs (id TEXT PRIMARY KEY, dedupe_key TEXT UNIQUE, record TEXT NOT NULL)");
+    ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS report_snapshots (id TEXT PRIMARY KEY, identity TEXT NOT NULL UNIQUE, record TEXT NOT NULL)");
+    ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS report_latest (run_id TEXT PRIMARY KEY, snapshot_id TEXT NOT NULL)");
+    ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS report_migrations (name TEXT PRIMARY KEY)");
+    new Jobs(ctx.storage).migrateLegacy();
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS fixture_operations (operation_id TEXT PRIMARY KEY, input_digest TEXT NOT NULL, record TEXT NOT NULL, completed INTEGER NOT NULL DEFAULT 0)");
   }
   async submitReport(runId: string, actor: string, key: string) { const result = new Jobs(this.ctx.storage).submit(runId, actor, key); await this.ctx.storage.sync(); return result; }
   async reportJob(id: string) { return new Jobs(this.ctx.storage).get(id); }
+  async latestReport(runId: string) { return new Jobs(this.ctx.storage).latest(runId); }
   async enqueueReports(time: number) { new Jobs(this.ctx.storage).enqueueCron(time); await this.ctx.storage.sync(); }
   async eligibleReports(limit: number) { return new Jobs(this.ctx.storage).eligible(limit); }
   async claimReport(id: string) { const job = new Jobs(this.ctx.storage).claim(id); await this.ctx.storage.sync(); return job; }
