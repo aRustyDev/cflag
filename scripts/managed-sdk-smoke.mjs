@@ -18,7 +18,9 @@ const base = "http://127.0.0.1:18794";
 const env = { ...process.env, CFLAG_TEST_FAULTS: "1", CFLAG_POC_FIXTURES: "0", FLAGSHIP_APP_ID: "0000000000000000000000000000cf10", FLAGSHIP_TEST_ORIGIN: "http://127.0.0.1:18795", CFLAG_STATE_DIR: join(root, "state"), CLOUDFLARE_DEV_REGISTRY_PATH: join(root, "registry"), CFLAG_SUBJECT_SECRET: "synthetic-secret", CFLAG_PROJECT: "cflag", CFLAG_ENVIRONMENT: "local", ACCESS_ISSUER: issuer, ACCESS_AUDIENCE: audience, CFLAG_TEST_JWKS: JSON.stringify({ keys: [jwk] }) };
 let server;
 let output = "";
+let launch = 0;
 async function start() {
+  env.CLOUDFLARE_DEV_REGISTRY_PATH = join(root, `registry-${launch++}`);
   server = spawn(process.execPath, ["scripts/dev.mjs", "--port", "18794"], { env, stdio: ["ignore", "pipe", "pipe"], detached: true });
   server.stdout.on("data", (chunk) => output += chunk);
   server.stderr.on("data", (chunk) => output += chunk);
@@ -91,7 +93,7 @@ const proxy = createServer(async (incoming, outgoing) => {
 });
 await new Promise((resolve) => proxy.listen(18795, "127.0.0.1", resolve));
 async function draft(flagKey, startsAtMs = Date.now() + 600000) {
-  const response = await req("/v1/runs", "POST", { flagKey, startsAtMs, endsAtMs: startsAtMs + 600000, conversionEvent: "purchase" }, `draft-${flagKey}`);
+  const response = await req("/v1/runs", "POST", { flagKey, startsAtMs, endsAtMs: startsAtMs + 3600000, attributionMs: 60000, conversionEvent: "purchase" }, `draft-${flagKey}`);
   assert.equal(response.status, 201, await response.clone().text());
   return response.json();
 }
@@ -110,6 +112,42 @@ async function action(path, body, fault) {
 async function json(response, status = 200) {
   assert.equal(response.status, status, await response.clone().text());
   return status === 200 ? response.json() : null;
+}
+const catalogQuery = (sql) => query("cflag-api-ExperimentCatalog", "catalog/cflag/local", sql);
+async function reportTest(action, id, extra = {}) {
+  return json(await fetch(`${base}/__poc/report-test`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ action, id, ...extra }) }));
+}
+async function capture(runId, events) {
+  return fetch(`${base}/__poc/capture`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ runId, events }) });
+}
+async function schedule(time) {
+  let response;
+  for (let attempt = 0; attempt < 20; attempt++) {
+    response = await fetch(`${explorer}/local/scheduled?worker=cflag-report`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ cron: "*/15 * * * *", scheduled_time: time }) });
+    if (response.status !== 502) break;
+    await delay(250);
+  }
+  assert.equal(response.status, 200, await response.clone().text());
+  assert.equal((await response.json()).result.outcome, "ok");
+}
+async function reportJob(id) {
+  const rows = await catalogQuery(`SELECT record FROM report_jobs WHERE id = '${id}'`);
+  assert.equal(rows.length, 1);
+  return JSON.parse(rows[0][0]);
+}
+async function waitComplete(id) {
+  for (let attempt = 0; attempt < 80; attempt++) {
+    const job = await reportJob(id);
+    if (job.state === "complete") return job;
+    assert.notEqual(job.state, "failed");
+    await delay(100);
+  }
+  throw new Error(`Report job ${id} did not complete`);
+}
+async function submitReport(runId, key, lostKickoff = false) {
+  const response = await fetch(`${base}/v1/runs/${runId}/report-jobs`, { method: "POST", headers: { "content-type": "application/json", "Cf-Access-Jwt-Assertion": token, "Idempotency-Key": key, ...(lostKickoff ? { "X-Cflag-Test-Fault": "lost-kickoff" } : {}) }, body: "{}" });
+  assert.equal(response.status, 202, await response.clone().text());
+  return response.json();
 }
 try {
   await start();
@@ -154,15 +192,80 @@ try {
   const before = await facts();
   const outcomeId = JSON.stringify(["purchase", run.runId, "outcome"]);
   assert.equal(before.filter(row => row[0] === outcomeId).length, 1);
+  const committedOutcome = await query("cflag-api-ExperimentFacts", `facts/cflag/local/${run.runId}`, "SELECT seq, event_id FROM facts WHERE kind = 'outcome'");
+  assert.equal(committedOutcome.length, 1);
   await stop();
   await start();
   const retried = await json(await action("conversion", conversion));
   assert.equal(retried.receipt.duplicates, 1);
+  assert.equal(retried.receipt.receipts[0].sequence, committedOutcome[0][0]);
+  assert.equal(retried.receipt.receipts[0].eventId, committedOutcome[0][1]);
   assert.equal(retried.record.occurredAtMs, before.find(row => row[0] === outcomeId)[2]);
   assert.equal(before.find(row => row[0] === outcomeId)[4], "purchase");
   assert.equal(before.find(row => row[0] === outcomeId)[3], before.find(row => row[0] === JSON.stringify(["lost-treatment", run.runId, "exposure"]))[3]);
   assert.equal((await action("experience", { operationId: "lost-treatment", userId: "other" })).status, 409);
   assert.deepEqual(await facts(), before);
+  const at = Date.now();
+  const syntheticSubject = "synthetic-out-of-order";
+  const outcome = { schemaVersion: 1, eventId: "early-outcome", kind: "outcome", subjectKey: syntheticSubject, policyRevision: run.revision, occurredAtMs: at - 100, conversionEvent: "purchase" };
+  const exposure = { schemaVersion: 1, eventId: "late-exposure", kind: "exposure", subjectKey: syntheticSubject, policyRevision: run.revision, occurredAtMs: at - 200, arm: "control" };
+  const outReceipt = await json(await capture(run.runId, [outcome]));
+  const exposureReceipt = await json(await capture(run.runId, [exposure]));
+  assert(outReceipt.receipts[0].sequence < exposureReceipt.receipts[0].sequence);
+  assert.equal((await capture(run.runId, [{ ...exposure, eventId: "wrong-revision", policyRevision: run.revision + 1 }])).status, 400);
+  const watermark = exposureReceipt.receipts[0].sequence;
+  const slot = Math.ceil((Date.now() + 120000) / 900000) * 900000;
+  assert(slot < run.finalizeAtMs && slot > at + run.attributionMs);
+  const cutoff = Math.min(slot, run.outcomesEndAtMs);
+  const manual = await submitReport(run.runId, "workflow-report", true);
+  await catalogQuery(`UPDATE report_jobs SET record = json_set(record, '$.asOfMs', ${cutoff}) WHERE id = '${manual.jobId}'`);
+  const firstClaim = await reportTest("claim", manual.jobId);
+  assert.equal(firstClaim.phase, "interim");
+  assert.equal(await reportTest("watermark", manual.jobId, { token: firstClaim.leaseToken, value: watermark }), true);
+  await catalogQuery(`UPDATE report_jobs SET record = json_set(record, '$.leaseUntilMs', 0) WHERE id = '${manual.jobId}'`);
+  assert.equal(await reportTest("complete", manual.jobId, { token: firstClaim.leaseToken }), false);
+  assert.equal((await catalogQuery("SELECT id FROM report_snapshots")).length, 0);
+  assert.deepEqual(await submitReport(run.runId, "workflow-report"), manual);
+  const manualDone = await waitComplete(manual.jobId);
+  assert.equal(manualDone.attempts, 2);
+  await schedule(slot);
+  const cronRows = await catalogQuery(`SELECT record FROM report_jobs WHERE dedupe_key = 'slot/${run.runId}/${run.revision}/${slot}'`);
+  assert.equal(cronRows.length, 1);
+  const cronDone = JSON.parse(cronRows[0][0]);
+  assert.equal(cronDone.state, "complete");
+  assert.notEqual(cronDone.jobId, manualDone.jobId);
+  assert.equal(cronDone.phase, manualDone.phase);
+  assert.equal(cronDone.asOfMs, manualDone.asOfMs);
+  assert.equal(cronDone.watermark, manualDone.watermark);
+  assert.deepEqual(cronDone.aggregate, manualDone.aggregate);
+  assert.equal(cronDone.snapshotId, manualDone.snapshotId);
+  assert.deepEqual(manualDone.aggregate, { schemaVersion: 1, control: { assigned: 2, mature: 2, converted: 1 }, treatment: { assigned: 1, mature: 1, converted: 1 }, crossoverSubjects: 0 });
+  const snapshot = await json(await req(`/v1/runs/${run.runId}/reports/latest`));
+  assert.equal(snapshot.control.rate, 0.5);
+  assert.equal(snapshot.treatment.rate, 1);
+  assert.equal(snapshot.absoluteLiftPercentagePoints, 50);
+  assert.equal(snapshot.runId, run.runId);
+  assert.equal(snapshot.policyRevision, run.revision);
+  assert.equal(snapshot.factWatermark, watermark);
+  assert.equal(snapshot.engineVersion, "descriptive-v1");
+  const contractRows = await query("cflag-api-ExperimentFacts", `facts/cflag/local/${run.runId}`, "SELECT contract FROM run_contract");
+  const contract = JSON.parse(contractRows[0][0]);
+  assert.equal(contract.project, run.project);
+  assert.equal(contract.environment, run.environment);
+  assert.equal(contract.policyRevision, run.revision);
+  const preservedFacts = await facts();
+  assert.equal(preservedFacts.length, before.length + 2);
+  assert.deepEqual(await submitReport(run.runId, "workflow-report"), manual);
+  await schedule(slot);
+  assert.equal((await reportJob(manual.jobId)).attempts, 2);
+  assert.equal((await reportJob(cronDone.jobId)).attempts, 1);
+  assert.equal((await catalogQuery(`SELECT id FROM report_jobs WHERE dedupe_key = 'slot/${run.runId}/${run.revision}/${slot}'`)).length, 1);
+  assert.deepEqual(await json(await req(`/v1/runs/${run.runId}/reports/latest`)), snapshot);
+  assert.equal((await catalogQuery(`SELECT id FROM report_snapshots WHERE id = '${snapshot.snapshotId}'`)).length, 1);
+  await stop(); await start();
+  assert.deepEqual(await json(await req(`/v1/runs/${run.runId}/reports/latest`)), snapshot);
+  assert.deepEqual(await facts(), preservedFacts);
+  assert.deepEqual(await query("cflag-api-ExperimentFacts", `facts/cflag/local/${run.runId}`, "SELECT contract FROM run_contract"), contractRows);
   const baseline = await json(await action("experience", { operationId: "missing" }));
   assert.equal(baseline.record.decision.reason, "missing_identity");
   await stop();
@@ -190,7 +293,19 @@ try {
   const ineligible = await json(await action("experience", { operationId: "excluded", userId: excluded }));
   assert.equal(ineligible.record.decision.reason, "ineligible");
   assert.equal(ineligible.receipt, null);
-  console.log("PASS managed SDK exposure, failures, retries, conversion and baseline");
+  const crossAt = Date.now();
+  const crossover = [
+    { schemaVersion: 1, eventId: "cross-first", kind: "exposure", subjectKey: "cross-subject", policyRevision: partial.revision, occurredAtMs: crossAt - 100, arm: "control" },
+    { schemaVersion: 1, eventId: "cross-second", kind: "exposure", subjectKey: "cross-subject", policyRevision: partial.revision, occurredAtMs: crossAt, arm: "treatment" },
+  ];
+  assert.equal((await capture(partial.runId, crossover)).status, 200);
+  const crossJob = await submitReport(partial.runId, "crossover-report");
+  const crossDone = await waitComplete(crossJob.jobId);
+  assert.equal(crossDone.aggregate.control.assigned, 1);
+  assert.equal(crossDone.aggregate.treatment.assigned, 0);
+  assert.equal(crossDone.aggregate.crossoverSubjects, 1);
+  assert.deepEqual(await json(await req(`/v1/runs/${run.runId}/reports/latest`)), snapshot);
+  console.log("PASS published managed workflow, manual and cron reports, replay, lineage and crossover");
 } catch (error) {
   console.error(output);
   throw error;
