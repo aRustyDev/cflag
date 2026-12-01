@@ -12,7 +12,13 @@
     "smoke:assignment": "node scripts/assignment-smoke.mjs",
     "smoke:capture": "node scripts/capture-smoke.mjs",
     "smoke:aggregate": "node scripts/aggregate-smoke.mjs",
-    "smoke:e2e": "node scripts/e2e-smoke.mjs"
+    "smoke:e2e": "node scripts/e2e-smoke.mjs",
+    "smoke:catalog": "node scripts/catalog-smoke.mjs",
+    "smoke:ledger": "node scripts/ledger-smoke.mjs",
+    "smoke:publication": "node scripts/publication-smoke.mjs",
+    "smoke:managed-aggregate": "node scripts/managed-aggregate-smoke.mjs",
+    "smoke:managed-sdk": "node scripts/managed-sdk-smoke.mjs",
+    "smoke:report-jobs": "node scripts/report-jobs-smoke.mjs"
   },
   "devDependencies": {
     "@cloudflare/vite-plugin": "2.0.0-rc.7",
@@ -21,5 +27,8 @@
     "cf": "1.0.0-rc.7",
     "typescript": "5.9.3",
     "vite": "8.4.0"
+  },
+  "dependencies": {
+    "jose": "^6.2.19"
   }
 }

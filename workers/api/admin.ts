@@ -1,0 +1,188 @@
+import { createRemoteJWKSet, createLocalJWKSet, customFetch, errors, jwtVerify, type JSONWebKeySet } from "jose";
+import { factContract, type ExperimentCatalog } from "./index";
+import type { ExperimentFacts } from "./facts";
+import { publish } from "./publish";
+import type { ReportRunner } from "../report";
+import { scopedCatalogName } from "../names";
+
+export interface AdminEnv {
+  CATALOG: DurableObjectNamespace<ExperimentCatalog>;
+  FACTS: DurableObjectNamespace<ExperimentFacts>;
+  FLAGSHIP_ACCOUNT_ID: string;
+  FLAGSHIP_APP_ID: string;
+  FLAGSHIP_API_TOKEN: string;
+  FLAGSHIP_TEST_ORIGIN: string;
+  CFLAG_PROJECT: string;
+  CFLAG_ENVIRONMENT: string;
+  ACCESS_ISSUER: string;
+  ACCESS_AUDIENCE: string;
+  REPORT_RUNNER: Service<ReportRunner>;
+  CFLAG_TEST_FAULTS: boolean;
+  CFLAG_TEST_JWKS: JSONWebKeySet | null;
+}
+
+interface DraftInput {
+  flagKey: string;
+  startsAtMs: number;
+  endsAtMs: number;
+  coveragePct: number;
+  conversionEvent: string;
+  attributionMs: number;
+  deliveryGraceMs: number;
+  minMaturePerArm: number;
+}
+export interface DraftRun extends DraftInput {
+  runId: string;
+  revision: number;
+  project: string;
+  environment: string;
+  outcomesEndAtMs: number;
+  finalizeAtMs: number;
+  publicationState: "draft" | "publishing" | "confirmed" | "conflict";
+  desiredPolicy: { digest: string; appId: string } | null;
+  confirmedPolicy: { digest: string; appId: string } | null;
+  launchWarning?: boolean;
+  ledgerInitialized?: boolean;
+}
+
+function normalize(value: unknown): DraftInput | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const body = value as Record<string, unknown>;
+  const allowed = ["flagKey", "startsAtMs", "endsAtMs", "coveragePct", "conversionEvent", "attributionMs", "deliveryGraceMs", "minMaturePerArm"];
+  if (Object.keys(body).some((key) => !allowed.includes(key))) return null;
+  const input = {
+    flagKey: body.flagKey,
+    startsAtMs: body.startsAtMs,
+    endsAtMs: body.endsAtMs,
+    coveragePct: body.coveragePct ?? 100,
+    conversionEvent: body.conversionEvent,
+    attributionMs: body.attributionMs ?? 86400000,
+    deliveryGraceMs: body.deliveryGraceMs ?? 3600000,
+    minMaturePerArm: body.minMaturePerArm ?? 100,
+  };
+  if (typeof input.flagKey !== "string" || !input.flagKey || input.flagKey.length > 64 || /[^A-Za-z0-9_-]/.test(input.flagKey)) return null;
+  if (typeof input.conversionEvent !== "string" || !input.conversionEvent.trim()) return null;
+  if (![input.startsAtMs, input.endsAtMs, input.coveragePct, input.attributionMs, input.deliveryGraceMs, input.minMaturePerArm].every(Number.isSafeInteger)) return null;
+  const run = input as DraftInput;
+  if (run.startsAtMs < 0 || run.endsAtMs <= run.startsAtMs || run.attributionMs <= 0 || run.deliveryGraceMs <= 0 || run.minMaturePerArm <= 0 || run.coveragePct < 2 || run.coveragePct > 100 || run.coveragePct % 2 !== 0) return null;
+  if (!Number.isSafeInteger(run.endsAtMs + run.attributionMs + run.deliveryGraceMs)) return null;
+  return run;
+}
+
+function reply(data: unknown, status: number): Response {
+  return Response.json(data, { status, headers: { "Cache-Control": "no-store" } });
+}
+
+const issuerKeys = new Map<string, ReturnType<typeof createRemoteJWKSet>>();
+
+class SigningKeysUnavailable extends Error {}
+
+function accessKeys(issuer: string) {
+  let resolver = issuerKeys.get(issuer);
+  if (!resolver) {
+    resolver = createRemoteJWKSet(new URL("/cdn-cgi/access/certs", issuer), {
+      [customFetch]: async (url, options) => {
+        try {
+          const response = await fetch(url, options);
+          if (response.status !== 200) throw new Error("Signing key endpoint unavailable");
+          return response;
+        } catch (cause) {
+          throw new SigningKeysUnavailable("Could not fetch Access signing keys", { cause });
+        }
+      },
+    });
+    issuerKeys.set(issuer, resolver);
+  }
+  return resolver;
+}
+
+export async function handleAdmin(request: Request, env: AdminEnv, ctx: ExecutionContext): Promise<Response> {
+  let actor: string;
+  const localKeys = env.CFLAG_TEST_FAULTS && env.CFLAG_TEST_JWKS;
+  try {
+    if (!env.ACCESS_ISSUER || !env.ACCESS_AUDIENCE || !env.CFLAG_PROJECT || !env.CFLAG_ENVIRONMENT) throw new Error("Missing configuration");
+    const token = request.headers.get("Cf-Access-Jwt-Assertion");
+    if (!token) throw new Error("Missing assertion");
+    const keys = localKeys ? createLocalJWKSet(localKeys) : accessKeys(env.ACCESS_ISSUER);
+    const verified = await jwtVerify(token, keys, { issuer: env.ACCESS_ISSUER, audience: env.ACCESS_AUDIENCE, algorithms: ["RS256"], requiredClaims: ["sub", "exp"] });
+    const { sub, common_name: clientId, type } = verified.payload;
+    // Preserve existing user idempotency keys and reserve a separate namespace for services.
+    if (sub && !sub.startsWith("service:")) actor = sub;
+    else if (sub === "" && type === "app" && typeof clientId === "string" && clientId.trim()) actor = "service:" + clientId;
+    else return reply({ error: "unauthorized" }, 401);
+  } catch (error) {
+    if (!localKeys && (error instanceof SigningKeysUnavailable || error instanceof errors.JWKSTimeout ||
+      error instanceof errors.JWKSInvalid || (error instanceof errors.JOSEError && error.code === "ERR_JOSE_GENERIC"))) {
+      return reply({ error: "access_keys_unavailable" }, 503);
+    }
+    return reply({ error: "unauthorized" }, 401);
+  }
+
+  const path = new URL(request.url).pathname;
+  const catalog = env.CATALOG.getByName(scopedCatalogName(env.CFLAG_PROJECT, env.CFLAG_ENVIRONMENT));
+  if (request.method === "POST" && path === "/v1/runs") {
+    const key = request.headers.get("Idempotency-Key");
+    if (!key || key.length > 255) return reply({ error: "invalid_idempotency_key" }, 400);
+    let body: unknown;
+    try { body = await request.json(); } catch { return reply({ error: "invalid_request" }, 400); }
+    const input = normalize(body);
+    if (!input) return reply({ error: "invalid_request" }, 400);
+    const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(input)));
+    const digest = Array.from(new Uint8Array(bytes), (byte) => byte.toString(16).padStart(2, "0")).join("");
+    const outcomesEndAtMs = input.endsAtMs + input.attributionMs;
+    const run: DraftRun = { ...input, runId: crypto.randomUUID(), revision: 1, project: env.CFLAG_PROJECT, environment: env.CFLAG_ENVIRONMENT, outcomesEndAtMs, finalizeAtMs: outcomesEndAtMs + input.deliveryGraceMs, publicationState: "draft", desiredPolicy: null, confirmedPolicy: null };
+    const result = await catalog.createDraft(actor, key, digest, run);
+    return result.run ? reply(result.run, result.status) : reply({ error: "conflict" }, result.status);
+  }
+  const reportMatch = /^\/v1\/runs\/([^/]+)\/report-jobs$/.exec(path);
+  if (request.method === "POST" && reportMatch) {
+    const key = request.headers.get("Idempotency-Key");
+    if (!key || key.length > 255) return reply({ error: "invalid_idempotency_key" }, 400);
+    const text = await request.text();
+    try {
+      const body: unknown = text.trim() ? JSON.parse(text) : {};
+      if (!body || typeof body !== "object" || Array.isArray(body) || Object.keys(body).length) return reply({ error: "invalid_request" }, 400);
+    } catch { return reply({ error: "invalid_request" }, 400); }
+    const result = await catalog.submitReport(reportMatch[1], actor, key);
+    if (!result.job) return reply({ error: result.status === 404 ? "not_found" : "conflict" }, result.status);
+    if (!(env.CFLAG_TEST_FAULTS && request.headers.get("X-Cflag-Test-Fault") === "lost-kickoff")) {
+      ctx.waitUntil(env.REPORT_RUNNER.run(result.job.jobId).catch(() => console.log(JSON.stringify({ event: "report_dispatch_failed" }))));
+    }
+    return reply({ jobId: result.job.jobId, statusUrl: `/v1/report-jobs/${result.job.jobId}` }, 202);
+  }
+  const jobMatch = /^\/v1\/report-jobs\/([^/]+)$/.exec(path);
+  if (request.method === "GET" && jobMatch) {
+    const job = await catalog.reportJob(jobMatch[1]);
+    return job ? reply({ jobId: job.jobId, runId: job.runId, state: job.state, attempts: job.attempts, error: job.error, ...(job.state === "complete" && job.snapshotId ? { snapshotId: job.snapshotId } : {}) }, 200) : reply({ error: "not_found" }, 404);
+  }
+  const latestMatch = /^\/v1\/runs\/([^/]+)\/reports\/latest$/.exec(path);
+  if (request.method === "GET" && latestMatch) {
+    const run = await catalog.getDraft(latestMatch[1]);
+    if (!run) return reply({ error: "not_found" }, 404);
+    const result = await catalog.latestReport(run.runId);
+    if (result.migrating) return reply({ error: "report_migrating" }, 503);
+    return result.snapshot ? reply(result.snapshot, 200) : reply({ error: "report_not_ready" }, 404);
+  }
+  const publishMatch = /^\/v1\/runs\/([^/]+)\/publish$/.exec(path);
+  if (request.method === "POST" && publishMatch) {
+    const key = request.headers.get("Idempotency-Key");
+    if (!key || key.length > 255) return reply({ error: "invalid_idempotency_key" }, 400);
+    let body: unknown;
+    try { body = await request.json(); } catch { return reply({ error: "invalid_request" }, 400); }
+    if (!body || typeof body !== "object" || Array.isArray(body) || Object.keys(body).length !== 1 || !("expectedRevision" in body) || !Number.isSafeInteger(body.expectedRevision)) return reply({ error: "invalid_request" }, 400);
+    const runId = publishMatch[1];
+    const run = await catalog.getDraft(runId);
+    if (!run) return reply({ error: "not_found" }, 404);
+    const testTimeHeader = env.CFLAG_TEST_FAULTS ? request.headers.get("X-Cflag-Test-Confirmed-At") : null;
+    const testTime = testTimeHeader === null ? undefined : Number(testTimeHeader);
+    if (testTime !== undefined && !Number.isSafeInteger(testTime)) return reply({ error: "invalid_request" }, 400);
+    const result = await publish(env, catalog, run, actor, key, body.expectedRevision as number, factContract, testTime);
+    return "run" in result && result.run ? reply(result.run, result.status) : reply({ error: result.status === 409 ? "conflict" : "publish_unavailable" }, result.status);
+  }
+  const match = /^\/v1\/runs\/([^/]+)$/.exec(path);
+  if (request.method === "GET" && match) {
+    const run = await catalog.getDraft(match[1]);
+    return run ? reply(run, 200) : reply({ error: "not_found" }, 404);
+  }
+  return reply({ error: "not_found" }, 404);
+}

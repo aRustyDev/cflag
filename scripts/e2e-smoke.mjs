@@ -8,7 +8,7 @@ import { setTimeout as delay } from "node:timers/promises";
 const state = await mkdtemp(join(tmpdir(), "cflag-e2e-"));
 const origin = "http://127.0.0.1:18792";
 const explorer = `${origin}/cdn-cgi/local/explorer/api/workers/durable_objects/namespaces`;
-const env = { ...process.env, CFLAG_STATE_DIR: state };
+const env = { ...process.env, CFLAG_STATE_DIR: state, CFLAG_TEST_FAULTS: "1" };
 for (const key of Object.keys(env)) if (key.startsWith("CLOUDFLARE_") || key.startsWith("CF_API_")) delete env[key];
 let server;
 let output = "";
