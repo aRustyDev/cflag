@@ -36,3 +36,13 @@ Run `npm run smoke:managed-sdk` to verify managed Flagship evaluation and acknow
 Run `npm run smoke:report-jobs` to verify durable manual and scheduled report submissions, pinned inputs, receipt gates, lease fencing, and retry recovery in the local runtime. Completed jobs persist immutable descriptive snapshots. Authenticated clients can read status and the latest report. During a historical snapshot migration, the latest report endpoint returns a retryable 503 until the catalog has scanned its history. Final snapshots include binary inference and quality checks. Run `npm run smoke:inference` to compare SRM and confidence intervals against independent reference vectors.
 
 Hosted staging uses `CFLAG_ENVIRONMENT=staging` and a distinct hosted `FLAGSHIP_APP_ID`. This selects separate `cflag-staging-api`, `cflag-staging-report`, and `cflag-staging-fixture` Workers and their Durable Object namespaces. Staging rejects the synthetic local Flagship app and local fault-injection settings. Hosted routes, Access policies, operator identities, and credentials must be configured for the selected staging account before qualification.
+
+### Scoped operator authority
+
+Hosted environments enable catalog-backed authority. Before the first request, set `CFLAG_AUTHORITY_BOOTSTRAP` to an Access user subject ID. The first catalog initialization grants that human administrator authority and records the bootstrap. Existing catalog data remains in place. Resolve any in-flight legacy publication before switching the hosted configuration.
+
+An administrator sends `PUT /v1/authority/grants` with an `Idempotency-Key` and `{"actor":"<Access subject>","roles":["operator"]}`. Roles are `admin`, `operator`, and `approver`. Service actors use `service:<Access client ID>` and may not receive the approver role. An empty role list revokes a grant. Every successful grant change increments its version, invalidating prior approvals. The last administrator cannot be removed.
+
+An operator creates a draft. A separate human approver sends `POST /v1/runs/<runId>/approvals` with an `Idempotency-Key` and `{"expectedRevision":1}`. The operator submits `POST /v1/runs/<runId>/publish` with the returned `approvalId`, the expected revision, and a stable idempotency key. The approval is bound to the run revision and Flagship policy digest. Grant, approval, and execution records are retained in catalog SQLite. An admitted publish finishes under its publication lease even if authority changes during the external Flagship request.
+
+Run `npm run smoke:authority` to exercise scoped grants, revocation, approval and publication retries with synthetic Access assertions. The legacy local workflow remains available unless `CFLAG_AUTHORITY_ENABLED=1` is set.
