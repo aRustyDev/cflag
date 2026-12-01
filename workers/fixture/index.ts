@@ -2,6 +2,7 @@ import type { Capture } from "../api";
 import { assign } from "./assignment";
 import { fixtureAction } from "./actions";
 import { managedAction, FixtureOperations } from "./managed";
+import { pilotRequest } from "./pilot";
 import { evaluate, type RunConfig } from "../../packages/sdk";
 export { FixtureOperations };
 
@@ -16,11 +17,17 @@ interface Env {
   CFLAG_CAPTURE_UNAUTHORIZED: Service<Capture>;
   CFLAG_TEST_FAULTS: boolean;
   CFLAG_CAPTURE: Service<Capture>;
+  CFLAG_BENCHMARK?: Service<Capture>;
+  CFLAG_BENCHMARK_RUN_ID: string;
+  CFLAG_BENCHMARK_ISSUER: string;
+  CFLAG_BENCHMARK_AUDIENCE: string;
+  CFLAG_BENCHMARK_ACTOR: string;
 }
 
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
+    if (url.pathname.startsWith("/__pilot/")) return pilotRequest(request, env);
     if (env.CFLAG_TEST_FAULTS && url.pathname === "/__poc/report-test" && request.method === "POST") {
       const body = await request.json() as { action: string; id: string; token?: string; value?: number };
       return Response.json(await env.CFLAG_CAPTURE.testReport(body.action, body.id, body.token, body.value));

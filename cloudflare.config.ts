@@ -12,6 +12,7 @@ if (staging && (!flagshipAppId || flagshipAppId === localFlagshipAppId)) {
 if (staging && (process.env.CFLAG_TEST_FAULTS === "1" || process.env.CFLAG_POC_FIXTURES === "1" || process.env.FLAGSHIP_TEST_ORIGIN)) {
   throw new Error("Staging cannot enable local fixtures or test endpoints");
 }
+const benchmarkRunId = staging ? process.env.CFLAG_BENCHMARK_RUN_ID ?? "" : "";
 const apiName = staging ? "cflag-staging-api" : "cflag-api";
 const reportName = staging ? "cflag-staging-report" : "cflag-report";
 const fixtureName = staging ? "cflag-staging-fixture" : "cflag-fixture";
@@ -47,6 +48,7 @@ export const apiWorker = defineWorker({
     ACCESS_AUDIENCE: bindings.text(process.env.ACCESS_AUDIENCE ?? ""),
     CFLAG_TEST_JWKS: bindings.json(process.env.CFLAG_TEST_JWKS ? JSON.parse(process.env.CFLAG_TEST_JWKS) : null),
     CFLAG_POC_FIXTURES: bindings.json(process.env.CFLAG_POC_FIXTURES === "1"),
+    CFLAG_BENCHMARK_RUN_ID: bindings.text(benchmarkRunId),
     CFLAG_ADMIN_ACTORS: bindings.json(process.env.CFLAG_ADMIN_ACTORS ? JSON.parse(process.env.CFLAG_ADMIN_ACTORS) : []),
     CFLAG_PRODUCERS: bindings.json(process.env.CFLAG_PRODUCERS ? JSON.parse(process.env.CFLAG_PRODUCERS) : ["cflag-fixture"]),
     CFLAG_TEST_FAULTS: bindings.json(process.env.CFLAG_TEST_FAULTS === "1"),
@@ -83,6 +85,11 @@ export default defineConfig({
     previewUrls: false,
     env: {
       CFLAG_TEST_FAULTS: bindings.json(process.env.CFLAG_TEST_FAULTS === "1"),
+      CFLAG_BENCHMARK_RUN_ID: bindings.text(benchmarkRunId),
+      CFLAG_BENCHMARK_ISSUER: bindings.text(staging ? process.env.ACCESS_ISSUER ?? "" : ""),
+      CFLAG_BENCHMARK_AUDIENCE: bindings.text(staging ? process.env.CFLAG_BENCHMARK_AUDIENCE ?? "" : ""),
+      CFLAG_BENCHMARK_ACTOR: bindings.text(staging ? process.env.CFLAG_BENCHMARK_ACTOR ?? "" : ""),
+      ...(benchmarkRunId ? { CFLAG_BENCHMARK: bindings.worker({ worker: apiName, exportName: "Capture", props: { producerId: "cflag-benchmark" } }) } : {}),
       CFLAG_MANAGED_RUN: bindings.json(process.env.CFLAG_MANAGED_RUN ? JSON.parse(process.env.CFLAG_MANAGED_RUN) : null),
       CFLAG_SUBJECT_SECRET: process.env.CFLAG_TEST_FAULTS === "1" ? bindings.text(process.env.CFLAG_SUBJECT_SECRET ?? "cflag-local-fixture-key") : bindings.secret(),
       FIXTURE_OPERATIONS: fixtureOperations,

@@ -24,6 +24,7 @@ interface Env extends AdminEnv {
   REPORT_RUNNER: Service<ReportRunner>;
   CFLAG_POC_FIXTURES: boolean;
   CFLAG_PRODUCERS: string[];
+  CFLAG_BENCHMARK_RUN_ID: string;
 }
 
 class SmokeStore extends DurableObject {
@@ -233,6 +234,13 @@ export class Capture extends WorkerEntrypoint<Env, { producerId: string }> {
     const events = await hashFacts(facts);
     return await this.env.FACTS.getByName(scopedFactsName(run.project, run.environment, run.runId)).append(run, events, this.env.CFLAG_TEST_FAULTS && interruptBeforeCommit, producerId, !!fixture, this.env.CFLAG_TEST_FAULTS ? testReceiptTime : undefined);
 
+  }
+
+  async benchmarkStats(runId: string) {
+    if (!this.env.CFLAG_BENCHMARK_RUN_ID || runId !== this.env.CFLAG_BENCHMARK_RUN_ID || this.ctx.props?.producerId !== "cflag-benchmark" || !this.env.CFLAG_PRODUCERS.includes("cflag-benchmark")) throw new Error("Unavailable");
+    const run = await this.confirmedDraft(runId);
+    if (!run) throw new Error("Unknown run");
+    return await this.env.FACTS.getByName(scopedFactsName(run.project, run.environment, run.runId)).benchmarkStats();
   }
 
   async testReport(action: string, id: string, token = "", value = 0) {

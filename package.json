@@ -19,7 +19,11 @@
     "smoke:managed-aggregate": "node scripts/managed-aggregate-smoke.mjs",
     "smoke:managed-sdk": "node scripts/managed-sdk-smoke.mjs",
     "smoke:report-jobs": "node scripts/report-jobs-smoke.mjs",
-    "smoke:inference": "node scripts/inference-smoke.mjs"
+    "smoke:inference": "node scripts/inference-smoke.mjs",
+    "smoke:staging-capacity": "node scripts/staging-capacity.mjs",
+    "smoke:pilot": "node scripts/pilot-smoke.mjs",
+    "smoke:capacity-harness": "node scripts/staging-capacity-smoke.mjs",
+    "smoke:staging": "node scripts/staging-qualification.mjs"
   },
   "devDependencies": {
     "@cloudflare/vite-plugin": "2.0.0-rc.7",
