@@ -12,7 +12,21 @@ Submit a report with an idempotency key and check its returned status URL. `pend
 
 A complete snapshot with zero assigned units does not establish successful capture. Compare application receipts with the assigned counts and watermark. An interim result is descriptive. A final result exposes `interval95PercentagePoints` only when its checks pass; otherwise `checks.suppressionReasons` identifies insufficient maturity, launch warning, sample-ratio mismatch, or crossover. A completed job with a suppressed interval is different from an unfinished job.
 
-Review Worker Logs and traces for `capture_failure`, `outcome_skipped`, `report_dispatch_failed`, and `aggregate_completed`. The aggregate event contains duration and SQLite row accounting without event bodies or subject identities. Logs can be sampled. Reconcile exact counts from acknowledged receipts and the fact owner rather than estimating them from telemetry. Alert when capture failures or report dispatch failures occur, when a report stays pending beyond the tested budget, or when latest does not advance after an expected schedule. Stop enrollment and hold interpretation while these conditions remain unresolved.
+Review Worker Logs and traces for `capture_failure`, `outcome_skipped`, `report_dispatch_failed`, `report_failed`, `report_completed`, and `aggregate_completed`. The aggregate event contains SQLite row accounting without event bodies or subject identities. The report completion event records elapsed job time. Logs can be sampled. Reconcile exact counts from acknowledged receipts and the fact owner rather than estimating them from telemetry. Alert when capture failures or report dispatch failures occur, when a report stays pending beyond the tested budget, or when latest does not advance after an expected schedule. Stop enrollment and hold interpretation while these conditions remain unresolved.
+
+## Testable alert queries
+
+Workers Logs exposes structured `event`, `runId`, and `durationMs` attributes. In the Cloudflare SQL query tool, set the time range to the previous 15 minutes and the scope to the Woven account. For example, a threshold above zero for this query identifies failed report attempts:
+
+```sql
+SELECT COUNT(*) AS value
+FROM logs.workersLogs
+WHERE accountTag = '4d90c2d31b480584f8f878d2f62848ab'
+  AND scriptName = 'cflag-staging-report'
+  AND attributes['event'] = 'report_failed'
+```
+
+Use the same filter with `report_completed` to test the query against known successful scheduled and manual jobs. For the application, filter `scriptName = 'cflag-staging-fixture'` and `attributes['event'] = 'capture_failure'`. The enabled `cflag staging capture and report failures` monitor evaluates these events every 15 minutes and sends to `asmith@wovensolutions.com`. Cloudflare accepted a test notification and recorded it as sent. The qualification failure query scanned about 2.49 GB across a 15-minute account window. Check the query scope and expected cost before scheduling it. Staging query results are sampled telemetry, so a zero count does not establish complete capture or exact event accounting. Check receipts and report state separately.
 
 ## Retention and manual cleanup
 
@@ -20,9 +34,9 @@ Retain pilot facts and their report dependencies for seven days after final veri
 
 For an expired run, pause the staging scheduler and application ingress, wait for active requests and report leases to settle, then inspect the run's catalog jobs and snapshots. Retire the catalog run and its dependent report records together with the corresponding run-local facts and deduplication history. Perform the operation only against the identified staging scope and run. Check that no job can be retried against deleted facts, that adjacent runs remain readable, and that a post-boundary retry follows the recorded retention policy. Resume the scheduler and ingress after reconciliation. Cloudflare Data Studio can inspect the SQLite-backed objects by their scoped names. Record the exact executed queries and results in the cleanup record.
 
-The workload limits, capture and report timings, database size, and retry classes are recorded from the staged measurement before pilot approval.
+The measured workload, capture and report timings, database size, and retry classes are recorded in [hosted staging evidence](staging-evidence.md). Treat the observed single-event and 50-event p99 latencies and the 2.11-second full-size report as measured staging baselines. Hold the pilot when sustained capture latency exceeds the measured p99 or a report fails or exceeds the existing 10-second runner budget, and investigate before resuming.
 
-For a manual cleanup, use Data Studio with the catalog object `catalog/cflag/staging` and the facts object `facts/cflag/staging/<runId>`. Disable the staging report Cron trigger and Access policies for both staging hosts first, and wait at least one full 120-second report lease after the last in-flight request. In the catalog, inspect `report_jobs` for the run and hold cleanup while any job is pending or running. Export the redacted evidence and record the run ID, revision, last snapshot and watermark. Confirm that the retention window and dependent review have ended.
+For a manual cleanup, use Data Studio with the catalog object `catalog/cflag/staging` and the facts object `facts/cflag/staging/<runId>`. Disable the staging report Cron trigger and Access policies for both staging hosts first, and wait at least one full 120-second report lease after the last in-flight request. In the catalog, inspect `report_jobs` for the run and hold cleanup while any job is pending or running. Also resolve any incomplete publication or empty publish idempotency response before cleanup, since an empty response cannot be associated with a run by its JSON contents. Export the redacted evidence and record the run ID, revision, last snapshot and watermark. Confirm that the retention window and dependent review have ended. This is a future manual procedure and has not been executed against the retained staging runs.
 
 In the catalog object, use the selected run ID for each step. Remove matching `api_idempotency` rows for draft and publish responses whose JSON `runId` matches the run, and report-job responses whose JSON string equals a job ID selected from `report_jobs` for that run. Then remove the matching `report_latest`, `report_snapshots`, `report_jobs`, `publish_intents`, `publish_audit`, `admin_audit`, and `runs` rows. Select rows by the run ID and check the affected counts at each step. `report_jobs` and `report_snapshots` store their run IDs in the JSON `record` column. Preserve unrelated rows and migrations.
 

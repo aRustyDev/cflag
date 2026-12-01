@@ -85,7 +85,6 @@ export class ExperimentFacts extends DurableObject {
     const contract = stored ? JSON.parse(stored.contract) as Run : null;
     const attributionMs = contract?.attributionMs ?? 86400000;
     const conversionEvent = contract?.conversionEvent ?? "converted";
-    const queryStarted = Date.now();
     const cursor = this.ctx.storage.sql.exec<{
       control_assigned: number; control_mature: number; control_converted: number;
       treatment_assigned: number; treatment_mature: number; treatment_converted: number; crossovers: number;
@@ -112,7 +111,7 @@ export class ExperimentFacts extends DurableObject {
       COALESCE(SUM((arm = 'treatment') * mature * converted), 0) AS treatment_converted,
       COALESCE(SUM(crossover), 0) AS crossovers FROM subjects`, maxSequence, asOfMs, attributionMs, conversionEvent);
     const row = cursor.one();
-    console.log(JSON.stringify({ event: "aggregate_completed", runId: contract?.runId, rowsRead: cursor.rowsRead, rowsWritten: cursor.rowsWritten, durationMs: Date.now() - queryStarted }));
+    console.log(JSON.stringify({ event: "aggregate_completed", runId: contract?.runId, rowsRead: cursor.rowsRead, rowsWritten: cursor.rowsWritten }));
     return { schemaVersion: 1,
       control: { assigned: row.control_assigned, mature: row.control_mature, converted: row.control_converted },
       treatment: { assigned: row.treatment_assigned, mature: row.treatment_mature, converted: row.treatment_converted },

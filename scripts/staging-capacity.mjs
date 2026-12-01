@@ -38,6 +38,7 @@ const latency = { single: [], baseline: [], concurrent: [] };
 const reports = [];
 let baselineStats;
 const started = performance.now();
+const initialStats = await request(fixture, "/__pilot/stats");
 for (let batch = 0; batch < 2000; batch++) {
   const phase = batch < 800 ? "baseline" : "concurrent";
   if (batch === 800) baselineStats = await request(fixture, "/__pilot/stats");
@@ -69,6 +70,7 @@ for (let batch = 0; batch < 2000; batch++) {
     for (const receipt of result.receipts) { assert(!sequences.has(receipt.sequence)); sequences.add(receipt.sequence); batchReceipts.push(receipt); }
   }
   if (batch % 100 === 0) {
+    console.error(`Progress ${batch * 50}/100000 acknowledged facts (${phase})`);
     const retry = await request(fixture, "/__pilot/capture", "POST", events);
     assert.equal(retry.duplicates, 50);
     assert.deepEqual(retry.receipts, batchReceipts);
@@ -81,5 +83,5 @@ assert.equal(stats.total, 100000);
 assert.equal(stats.exposures, 50000);
 assert.equal(stats.outcomes, 50000);
 assert.equal(stats.watermark, 100000);
-const summary = { runId, events: sequences.size, counts, baselineStats, stats, elapsedMs: performance.now() - started, capture: Object.fromEntries(Object.entries(latency).map(([phase, values]) => [phase, { requests: values.length, p50Ms: percentile(values, 0.5), p95Ms: percentile(values, 0.95), p99Ms: percentile(values, 0.99) }])), reports: reportResults, errors };
+const summary = { runId, events: sequences.size, counts, initialStats, baselineStats, stats, elapsedMs: performance.now() - started, capture: Object.fromEntries(Object.entries(latency).map(([phase, values]) => [phase, { requests: values.length, totalRequestMs: values.reduce((total, value) => total + value, 0), p50Ms: percentile(values, 0.5), p95Ms: percentile(values, 0.95), p99Ms: percentile(values, 0.99) }])), reports: reportResults, errors };
 console.log(JSON.stringify(summary, null, 2));
