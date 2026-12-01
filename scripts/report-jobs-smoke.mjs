@@ -137,12 +137,16 @@ try {
   assert.equal((await (await req(latestPath)).json()).snapshotId, greaterCutoff);
   const finalResponse = await submit(run.runId, "snapshot-final");
   const finalJob = await finalResponse.json();
-  await patch(finalJob.jobId, { asOfMs: firstClaim.asOfMs, phase: "final" });
+  await patch(finalJob.jobId, { asOfMs: firstClaim.asOfMs + 1, phase: "final" });
   const finalClaim = await test("claim", finalJob.jobId);
   assert.equal(await test("watermark", finalJob.jobId, { token: finalClaim.leaseToken, value: 0 }), true);
   assert.equal(await test("complete", finalJob.jobId, { token: finalClaim.leaseToken }), true);
   const originalFinal = await (await req(latestPath)).json();
   assert.equal(originalFinal.phase, "final");
+  assert.notEqual(originalFinal.snapshotId, greaterCutoff);
+  assert.equal(originalFinal.asOfMs, firstClaim.asOfMs + 1);
+  assert.equal(originalFinal.factWatermark, 0);
+  assert.equal((await query("SELECT id FROM report_snapshots WHERE id = '" + greaterCutoff + "'")).length, 1);
   // Simulate snapshots from previous and future deployments at identical final inputs.
   const oldEngineId = originalFinal.snapshotId;
   await query("UPDATE report_snapshots SET identity = json_set(identity, '$[2]', 'descriptive-v1'), record = json_set(record, '$.engineVersion', 'descriptive-v1') WHERE id = '" + oldEngineId + "'");

@@ -92,6 +92,11 @@ try {
   assert.equal((await capture(run.runId, [out("out-end", input.endsAtMs + input.attributionMs)])).error, "invalid");
   assert.equal((await capture(run.runId, [{ ...out("wrong"), conversionEvent: "bad" }])).error, "invalid");
   const finalizeAt = input.endsAtMs + input.attributionMs + input.deliveryGraceMs;
+  const graceExposure = { ...exp("grace-exposure"), subjectKey: "grace-subject" };
+  const graceOutcome = { ...out("grace-outcome", now + 500), subjectKey: "grace-subject" };
+  const accepted = await capture(run.runId, [graceExposure]);
+  assert.equal(accepted.inserted, 1);
+  assert.equal((await capture(run.runId, [graceOutcome], false, finalizeAt - 1)).inserted, 1);
   assert.equal((await capture(run.runId, [exp("before-close")], false, finalizeAt - 1)).inserted, 1);
   assert.equal((await capture(run.runId, [exp("at-close")], false, finalizeAt)).error, "invalid");
   assert.equal((await capture(run.runId, [exp("same")], false, finalizeAt)).duplicates, 1);
@@ -100,6 +105,33 @@ try {
   const retry = await capture(run.runId, [exp("same")]);
   assert.equal(retry.duplicates, 1);
   assert.deepEqual(retry.receipts, one.receipts);
+  const submit = await req(`/v1/runs/${run.runId}/report-jobs`, "POST", {}, "final-report");
+  assert.equal(submit.status, 202);
+  const job = await submit.json();
+  let status;
+  for (let attempt = 0; attempt < 40; attempt++) {
+    status = await (await req(job.statusUrl)).json();
+    if (status.state === "complete") break;
+    await delay(250);
+  }
+  assert.equal(status.state, "complete");
+  const final = await (await req(`/v1/runs/${run.runId}/reports/latest`)).json();
+  assert.equal(final.phase, "final");
+  assert.equal(final.control.converted, 2);
+  assert.equal((await capture(run.runId, [exp("after-fence")], false, finalizeAt - 1)).reason, "delivery_closed");
+  const replay = await capture(run.runId, [graceExposure], false, finalizeAt - 1);
+  assert.deepEqual(replay.receipts, accepted.receipts);
+  const secondSubmit = await req(`/v1/runs/${run.runId}/report-jobs`, "POST", {}, "final-report-retry");
+  const secondJob = await secondSubmit.json();
+  let secondStatus;
+  for (let attempt = 0; attempt < 40; attempt++) {
+    secondStatus = await (await req(secondJob.statusUrl)).json();
+    if (secondStatus.state === "complete") break;
+    await delay(250);
+  }
+  assert.equal(secondStatus.state, "complete");
+  assert.equal(secondStatus.snapshotId, status.snapshotId);
+  assert.equal((await (await req(`/v1/runs/${run.runId}/reports/latest`)).json()).factWatermark, final.factWatermark);
   await stop();
   env.CFLAG_ENVIRONMENT = "foreign";
   await start();
