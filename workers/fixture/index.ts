@@ -1,5 +1,6 @@
 import type { Capture } from "../api";
 import { assign } from "./assignment";
+import { fixtureAction } from "./actions";
 
 interface Env {
   FLAGS: Flagship;
@@ -9,6 +10,8 @@ interface Env {
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
+    if (request.method === "POST" && url.pathname === "/__poc/experience") return fixtureAction(request, env, "experience");
+    if (request.method === "POST" && url.pathname === "/__poc/conversion") return fixtureAction(request, env, "conversion");
     if (url.pathname === "/__poc/aggregate" && request.method === "POST") {
       let input: unknown;
       try { input = await request.json(); } catch { return new Response("Invalid JSON", { status: 400 }); }

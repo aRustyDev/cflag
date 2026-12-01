@@ -11,7 +11,8 @@
     "smoke:topology": "node scripts/smoke.mjs",
     "smoke:assignment": "node scripts/assignment-smoke.mjs",
     "smoke:capture": "node scripts/capture-smoke.mjs",
-    "smoke:aggregate": "node scripts/aggregate-smoke.mjs"
+    "smoke:aggregate": "node scripts/aggregate-smoke.mjs",
+    "smoke:e2e": "node scripts/e2e-smoke.mjs"
   },
   "devDependencies": {
     "@cloudflare/vite-plugin": "2.0.0-rc.7",

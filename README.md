@@ -18,3 +18,5 @@ Run `npm run smoke:assignment` to verify local Flagship assignment, rollout cove
 Run `npm run smoke:capture` to verify acknowledged fact writes, retry behavior, restart persistence, and isolation.
 
 Run `npm run smoke:aggregate` to verify fixed-cutoff report aggregation and watermarks.
+
+Run `npm run smoke:e2e` to verify Flagship assignment, acknowledged capture, conversion, retry, and reporting together.
