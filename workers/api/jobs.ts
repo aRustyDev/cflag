@@ -126,6 +126,7 @@ export class Jobs {
       if (run.publicationState !== "confirmed" || !run.ledgerInitialized) return { status: 409, job: null };
       const job = createJob(run, "manual", Date.now());
       this.sql.exec("INSERT INTO report_jobs(id, dedupe_key, record) VALUES (?, NULL, ?)", job.jobId, JSON.stringify(job));
+      this.sql.exec("INSERT INTO admin_audit(run_id, actor, request_key, revision, action, at_ms) VALUES (?, ?, ?, ?, ?, ?)", runId, actor, key, run.revision, "report-job", Date.now());
       this.sql.exec("INSERT INTO api_idempotency(actor, action, request_key, digest, response) VALUES (?, 'report-job', ?, ?, ?)", actor, key, digest, JSON.stringify(job.jobId));
       return { status: 202, job };
     });

@@ -12,6 +12,7 @@ interface Env {
   CFLAG_PROJECT: string;
   CFLAG_ENVIRONMENT: string;
   CFLAG_POC_FIXTURES: boolean;
+  CFLAG_TEST_FAULTS: boolean;
 }
 
 async function runJob(env: Env, jobId: string): Promise<void> {
@@ -49,6 +50,7 @@ export class ReportRunner extends WorkerEntrypoint<Env> {
   }
 
   async readSmoke() {
+    if (!this.env.CFLAG_POC_FIXTURES && !this.env.CFLAG_TEST_FAULTS) throw new Error("Fixture disabled");
     return {
       catalog: await this.env.CATALOG.getByName(catalogName).readMarker(),
       facts: await this.env.FACTS.getByName(factsName).readMarker(),

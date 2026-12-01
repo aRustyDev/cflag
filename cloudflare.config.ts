@@ -36,6 +36,7 @@ export const apiWorker = defineWorker({
     ACCESS_AUDIENCE: bindings.text(process.env.ACCESS_AUDIENCE ?? ""),
     CFLAG_TEST_JWKS: bindings.json(process.env.CFLAG_TEST_JWKS ? JSON.parse(process.env.CFLAG_TEST_JWKS) : null),
     CFLAG_POC_FIXTURES: bindings.json(process.env.CFLAG_POC_FIXTURES === "1"),
+    CFLAG_ADMIN_ACTORS: bindings.json(process.env.CFLAG_ADMIN_ACTORS ? JSON.parse(process.env.CFLAG_ADMIN_ACTORS) : []),
     CFLAG_PRODUCERS: bindings.json(process.env.CFLAG_PRODUCERS ? JSON.parse(process.env.CFLAG_PRODUCERS) : ["cflag-fixture"]),
     CFLAG_TEST_FAULTS: bindings.json(process.env.CFLAG_TEST_FAULTS === "1"),
     REPORT_RUNNER: bindings.worker({ worker: "cflag-report", exportName: "ReportRunner" }),
@@ -54,6 +55,7 @@ export const reportWorker = defineWorker({
     CATALOG: catalog, FACTS: facts,
     CFLAG_PROJECT: bindings.text(project),
     CFLAG_ENVIRONMENT: bindings.text(environment),
+    CFLAG_TEST_FAULTS: bindings.json(process.env.CFLAG_TEST_FAULTS === "1"),
     CFLAG_POC_FIXTURES: bindings.json(process.env.CFLAG_POC_FIXTURES === "1"),
   },
 });

@@ -16,6 +16,7 @@ export interface AdminEnv {
   CFLAG_ENVIRONMENT: string;
   ACCESS_ISSUER: string;
   ACCESS_AUDIENCE: string;
+  CFLAG_ADMIN_ACTORS: string[];
   REPORT_RUNNER: Service<ReportRunner>;
   CFLAG_TEST_FAULTS: boolean;
   CFLAG_TEST_JWKS: JSONWebKeySet | null;
@@ -116,6 +117,13 @@ export async function handleAdmin(request: Request, env: AdminEnv, ctx: Executio
       return reply({ error: "access_keys_unavailable" }, 503);
     }
     return reply({ error: "unauthorized" }, 401);
+  }
+
+  if (!Array.isArray(env.CFLAG_ADMIN_ACTORS) || !env.CFLAG_ADMIN_ACTORS.includes(actor)) return reply({ error: "forbidden" }, 403);
+  if (!["GET", "HEAD", "OPTIONS"].includes(request.method)) {
+    const origin = request.headers.get("Origin");
+    const cookies = request.headers.get("Cookie");
+    if ((origin && origin !== new URL(request.url).origin) || (cookies && !origin)) return reply({ error: "forbidden" }, 403);
   }
 
   const path = new URL(request.url).pathname;
