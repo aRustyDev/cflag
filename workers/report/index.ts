@@ -67,6 +67,7 @@ export default {
     const catalog = env.CATALOG.getByName(scopedCatalogName(env.CFLAG_PROJECT, env.CFLAG_ENVIRONMENT));
     await catalog.enqueueReports(controller.scheduledTime);
     for (const jobId of await catalog.eligibleReports(20)) await runJob(env, jobId);
+    if (!env.CFLAG_POC_FIXTURES && !env.CFLAG_TEST_FAULTS) return;
     await env.CATALOG.getByName(catalogName).writeMarker(JSON.stringify({
       cron: controller.cron,
       scheduledTime: controller.scheduledTime,

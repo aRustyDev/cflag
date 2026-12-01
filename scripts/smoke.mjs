@@ -7,7 +7,7 @@ import { setTimeout as delay } from "node:timers/promises";
 
 const root = await mkdtemp(join(tmpdir(), "cflag-topology-"));
 const url = "http://127.0.0.1:18787/__poc/smoke";
-const env = { ...process.env, CFLAG_TEST_FAULTS: "0" };
+const env = { ...process.env, CFLAG_TEST_FAULTS: "0", CFLAG_POC_FIXTURES: "1" };
 for (const key of Object.keys(env)) {
   if (key.startsWith("CLOUDFLARE_") || key.startsWith("CF_API_")) delete env[key];
 }
