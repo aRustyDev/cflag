@@ -105,7 +105,11 @@ try {
   const retry = await capture(run.runId, [exp("same")]);
   assert.equal(retry.duplicates, 1);
   assert.deepEqual(retry.receipts, one.receipts);
-  const submit = await req(`/v1/runs/${run.runId}/report-jobs`, "POST", {}, "final-report");
+  const [submit, boundaryRace] = await Promise.all([
+    req(`/v1/runs/${run.runId}/report-jobs`, "POST", {}, "final-report"),
+    capture(run.runId, [exp("boundary-race")], false, finalizeAt),
+  ]);
+  assert.equal(boundaryRace.reason, "delivery_closed");
   assert.equal(submit.status, 202);
   const job = await submit.json();
   let status;
