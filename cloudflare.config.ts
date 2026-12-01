@@ -1,0 +1,47 @@
+import { bindings, defineConfig, defineWorker, exports } from "cf/config";
+
+const compatibilityDate = "2026-11-30";
+const catalog = bindings.durableObject({ worker: "cflag-api", exportName: "ExperimentCatalog" });
+const facts = bindings.durableObject({ worker: "cflag-api", exportName: "ExperimentFacts" });
+
+export const apiWorker = defineWorker({
+  name: "cflag-api",
+  entrypoint: "./workers/api/index.ts",
+  compatibilityDate,
+  workersDev: false,
+  previewUrls: false,
+  exports: {
+    ExperimentCatalog: exports.durableObject<undefined>({ storage: "sqlite" }),
+    ExperimentFacts: exports.durableObject<undefined>({ storage: "sqlite" }),
+    Capture: exports.worker(),
+  },
+  env: {
+    CATALOG: catalog,
+    FACTS: facts,
+    REPORT_RUNNER: bindings.worker({ worker: "cflag-report", exportName: "ReportRunner" }),
+  },
+});
+
+export const reportWorker = defineWorker({
+  name: "cflag-report",
+  entrypoint: "./workers/report/index.ts",
+  compatibilityDate,
+  workersDev: false,
+  previewUrls: false,
+  exports: { ReportRunner: exports.worker() },
+  env: { CATALOG: catalog, FACTS: facts },
+});
+
+export default defineConfig({
+  worker: {
+    name: "cflag-fixture",
+    entrypoint: "./workers/fixture/index.ts",
+    compatibilityDate,
+    workersDev: false,
+    previewUrls: false,
+    env: {
+      FLAGS: bindings.flagship({ id: "0000000000000000000000000000cf10" }),
+      CFLAG_CAPTURE: bindings.worker({ worker: "cflag-api", exportName: "Capture" }),
+    },
+  },
+});

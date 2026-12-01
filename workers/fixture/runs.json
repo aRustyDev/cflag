@@ -1,0 +1,4 @@
+{
+  "100": { "flagKey": "cflag-poc-full", "runId": "poc-full", "coveragePct": 100, "schemaVersion": 1, "policyRevision": 1, "startsAtMs": 0, "endsAtMs": 4102444800000 },
+  "40": { "flagKey": "cflag-poc-partial", "runId": "poc-partial", "coveragePct": 40, "schemaVersion": 1, "policyRevision": 1, "startsAtMs": 0, "endsAtMs": 4102444800000 }
+}

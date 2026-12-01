@@ -1,0 +1,51 @@
+import type { Capture } from "../api";
+import { assign } from "./assignment";
+import { fixtureAction } from "./actions";
+
+interface Env {
+  FLAGS: Flagship;
+  CFLAG_CAPTURE: Service<Capture>;
+}
+
+export default {
+  async fetch(request: Request, env: Env): Promise<Response> {
+    const url = new URL(request.url);
+    if (request.method === "POST" && url.pathname === "/__poc/experience") return fixtureAction(request, env, "experience");
+    if (request.method === "POST" && url.pathname === "/__poc/conversion") return fixtureAction(request, env, "conversion");
+    if (url.pathname === "/__poc/aggregate" && request.method === "POST") {
+      let input: unknown;
+      try { input = await request.json(); } catch { return new Response("Invalid JSON", { status: 400 }); }
+      if (typeof input !== "object" || input === null || !("runId" in input) || typeof input.runId !== "string" || !("asOfMs" in input) || typeof input.asOfMs !== "number" || !("maxSequence" in input) || typeof input.maxSequence !== "number") return new Response("Invalid request", { status: 400 });
+      const result = await env.CFLAG_CAPTURE.aggregateSmoke(input.runId, input.asOfMs, input.maxSequence);
+      return Response.json(result, { status: result.ok ? 200 : result.error === "unknown_run" ? 404 : 400 });
+    }
+    if (url.pathname === "/__poc/capture" && request.method === "POST") {
+      let input: unknown;
+      try { input = await request.json(); } catch { return new Response("Invalid JSON", { status: 400 }); }
+      if (typeof input !== "object" || input === null || !("runId" in input) || typeof input.runId !== "string" || !("events" in input)) return new Response("Invalid request", { status: 400 });
+      const result = await env.CFLAG_CAPTURE.append(input.runId, input.events);
+      const status = result.ok ? 200 : result.error === "unknown_run" ? 404 : result.error === "conflict" ? 409 : 400;
+      return Response.json(result, { status });
+    }
+    if (url.pathname === "/__poc/assignment" && request.method === "POST") {
+      const input: unknown = await request.json();
+      if (typeof input !== "object" || input === null || !("coveragePct" in input) || (input.coveragePct !== 100 && input.coveragePct !== 40)) {
+        return new Response("Invalid coverage", { status: 400 });
+      }
+      const userId = "userId" in input && typeof input.userId === "string" ? input.userId : undefined;
+      return Response.json(await assign(env.FLAGS, userId, input.coveragePct));
+    }
+    if (url.pathname !== "/__poc/smoke") return new Response("Not found", { status: 404 });
+    if (request.method === "POST") {
+      const body: unknown = await request.json();
+      if (typeof body !== "object" || body === null || !("marker" in body) || typeof body.marker !== "string") {
+        return new Response("Invalid marker", { status: 400 });
+      }
+      await env.CFLAG_CAPTURE.writeSmoke(body.marker);
+      return Response.json({ ok: true });
+    }
+    if (request.method !== "GET") return new Response("Method not allowed", { status: 405 });
+    const flag = await env.FLAGS.getObjectDetails("cflag-bootstrap", { state: "missing" });
+    return Response.json({ flag, storage: await env.CFLAG_CAPTURE.readSmoke() });
+  },
+} satisfies ExportedHandler<Env>;
