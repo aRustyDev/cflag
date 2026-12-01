@@ -34,13 +34,15 @@ flowchart LR
 | Note | Scope |
 |---|---|
 | [Implementation spec](implementation-spec.md) | First slice for Flagship A/B, SQLite event capture, and on-demand and Cron reporting |
-| [GrowthBook parity inventory](parity/README.md) | Per-feature feasibility, dependency graph, estimates, phases, frontend, Workers, and data impact |
-| [GrowthBook backend reference](growthbook-reference.md) | Express surfaces, MongoDB records, query-runner seams and counts, Python runtime |
-| [Worker boundaries](workers.md) | HTTP and RPC, operators, bindings, jobs, authority and failure handling |
-| [Stores and schemas](data.md) | Storage alternatives, warehouse decision, capacity model, facts, application records, cache |
-| [Collection](capabilities/collection.md) | Worker SDK equivalent, event contract, why each field is needed |
-| [Experiments and steering](capabilities/experiments-steering.md) | API, revisions, fixed and adaptive routing, holdouts, interleaving, offline modes |
-| [Analytics and statistics](capabilities/analytics-statistics.md) | Query interface, job flow, engines, Wasm tradeoffs, and estimator input requirements |
+| [cflag features](src/features/README.md) | What the first slice delivers and how to use its contracts |
+| [GrowthBook parity inventory](parity/README.md) | Per-feature feasibility, dependencies, estimates, phases, frontend, Workers, and data impact |
+| [GrowthBook backend architecture](reference/growthbook/architecture.md) | Control and data flow, with walkthroughs of Express, MongoDB, query runners, and the Python statistics engine |
+| [Worker boundaries](src/workers/README.md) | HTTP and RPC, operators, bindings, jobs, authority, and failure handling |
+| [Data stores](src/data/stores.md) and [capacity estimates](src/data/estimates.md) | Storage alternatives, warehouse decision, and sizing model |
+| [Data schemas](src/data/contracts/schemas.md) and [flows](src/data/contracts/flows.md) | Application records, facts, snapshots, sharding, and exports |
+| [Collection](src/capabilities/collection.md) | Worker SDK equivalent, event contract, and why each field is needed |
+| [Experiments and steering](src/capabilities/experiments-steering.md) | API, revisions, fixed and adaptive routing, holdouts, interleaving, and offline modes |
+| [Analytics and statistics](src/capabilities/analytics-statistics.md) | Query interface, job flow, engines, Wasm tradeoffs, and estimator input requirements |
 
 ## Initial delivery slice
 

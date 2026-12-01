@@ -1,0 +1,16 @@
+# What MongoDB holds
+
+It is GrowthBook's application database. A user can manipulate much of its content through the UI or API, and the backend also writes records used for authentication, orchestration, and delivery.
+
+| Category | Representative contents and relationships |
+|---|---|
+| **Organizations, identity, access** | Organizations and their settings, users and memberships, project visibility and roles, credentials and API-key records, SSO connections, OAuth clients/grants/codes/refresh tokens, and audit records. Projects and environments scope configuration and access. |
+| **Flag delivery** | Feature definitions and defaults, environment-specific rules, draft and published revisions, linked experiment references, prerequisites, saved audiences/groups, reusable constants, SDK connections, cached SDK payloads or their metadata, webhooks and their delivery logs, code-reference metadata. |
+| **Experiment design and release** | Tracking key, metadata, hypothesis, owner and tags, project/environment, status and phases, variants and weights, audience and hashing settings, linked flags, settings and goals, templates/checklists, ramp schedules, safe-rollout state, holdouts and adaptive/interleaving configuration. Which records exist depends on the feature set in use. |
+| **Data and metric definitions** | Data-source identity, configuration and encrypted connection parameters, warehouse dialect/settings, assignment queries, identifier types and mapping queries, fact table definitions, metrics and metric groups, dimensions and segments, saved queries, and pipeline settings. These are definitions and references to datasets. |
+| **Analysis execution** | Experiment snapshots and settings, snapshot analysis chunks, warehouse query texts, status and external query ID, cached query outputs as applicable, result summaries and errors, metric trends/time series, population estimates, ad hoc reports, and refresh schedules. Snapshots can have separate result chunks for larger analyses. |
+| **Operational and collaboration records** | Audit/effect logs, webhook configurations and delivery history, comments/discussions, dashboards, reports, notifications, and event-forwarder configuration. |
+
+The warehouse stores experiment exposure and product outcome facts. Its records can come from external instrumentation, a GrowthBook Cloud managed warehouse, or an event forwarder. A MongoDB snapshot can contain query output or cached statistics without being the warehouse of record. GrowthBook's self-host documentation also describes FerretDB as a MongoDB-compatible alternative. [Self-hosting](https://docs.growthbook.io/self-host) · [Model directory](https://github.com/growthbook/growthbook/tree/main/packages/back-end/src/models) · [Data-source model](https://github.com/growthbook/growthbook/blob/main/packages/back-end/src/models/DataSourceModel.ts) · [Snapshot model](https://github.com/growthbook/growthbook/blob/main/packages/back-end/src/models/ExperimentSnapshotModel.ts) · [Cloud ingestion and data-source options](https://www.growthbook.io/product-updates/data-onboarding-redesign)
+
+See the [backend architecture](architecture.md) for the end-to-end flow. See [cflag data stores](../../src/data/stores.md#application-store) for the catalog and its Cloudflare alternatives.

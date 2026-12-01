@@ -18,7 +18,7 @@ The operator interface is the HTTP API. The application fixture exercises both v
 
 ## Feature List traceability
 
-The [GrowthBook Feature List](parity/README.md) describes the complete parity target. Each row below defines the portion of its feature IDs required by this spec. Phase acceptance uses the dependency interfaces in the table. The broader capabilities remain in the inventory until separately implemented and verified.
+The [cflag feature guides](src/features/README.md) describe this slice. The [GrowthBook Feature List](parity/README.md) describes the complete parity target. Each row below defines the portion of its feature IDs required by this spec. Phase acceptance uses the dependency interfaces in the table. The broader capabilities remain in the inventory until separately implemented and verified.
 
 | Feature IDs | Required MVP behavior | Prerequisite slice |
 |---|---|---|
@@ -129,7 +129,7 @@ Run a bounded number of jobs per Cron invocation and keep a short, tested budget
 
 ### Query store boundary
 
-The fact DO is the MVP query store. The report Worker consumes versioned aggregate inputs. This seam gives a future shared query-store adapter a place to return equivalent inputs without changing the statistics functions. Use parity D08 and D10 when a workload needs cross-run joins, pre-exposure covariates, historical reports, or repeated large distribution scans. Preserve identity grain, schema lineage, and cutoff semantics when adding that adapter. Evaluate a Wasm kernel only when a later statistics workload warrants it. [Storage and warehouse design](data.md) · [Collection and data-source Feature List](parity/data.md)
+The fact DO is the MVP query store. The report Worker consumes versioned aggregate inputs. This seam gives a future shared query-store adapter a place to return equivalent inputs without changing the statistics functions. Use parity D08 and D10 when a workload needs cross-run joins, pre-exposure covariates, historical reports, or repeated large distribution scans. Preserve identity grain, schema lineage, and cutoff semantics when adding that adapter. Evaluate a Wasm kernel only when a later statistics workload warrants it. [Storage and warehouse design](src/data/stores.md) · [Collection and data-source Feature List](parity/data.md)
 
 ## Attribution and output
 
@@ -150,4 +150,4 @@ The fact DO is the MVP query store. The report Worker consumes versioned aggrega
 | **MVP** | Measure an acknowledged capture workload with up to 100,000 retained facts in one pilot run (P18). Record object size, capture latency with and without reporting, job duration, and read/write accounting. Document the tested traffic and retention envelope and the failure/retry counters used during rollout. |
 | **Production expansion** | Extend permissions, audit and recovery drills, and automated privacy/retention controls (P03, P07, P18, P19). Expand lifecycle and policy operations (E03, F07, F08) and variation mismatch reporting (S14). Add generalized metrics and inference inputs (D11, D16, S02) and shared storage (D08, D10) as their workloads enter scope. |
 
-[Local Flagship store](https://developers.cloudflare.com/changelog/post/2026-11-02-local-flag-store/) · [Local Explorer Cron testing](https://developers.cloudflare.com/workers/local-development/local-explorer/) · [Broader Worker design](workers.md) · [Data model](data.md)
+[Local Flagship store](https://developers.cloudflare.com/changelog/post/2026-11-02-local-flag-store/) · [Local Explorer Cron testing](https://developers.cloudflare.com/workers/local-development/local-explorer/) · [Broader Worker design](src/workers/README.md) · [Data model](src/data/contracts/schemas.md)

@@ -1,0 +1,21 @@
+# Worker boundaries and API surfaces
+
+The first slice deploys `cflag-api` for admin, control, and capture, and `cflag-report` for analysis. The application Worker integrates through the native Flagship binding and private capture RPC. See the [deployment and binding contract](../../implementation-spec.md#deployables-and-binding-contract).
+
+## Roles and deployment boundaries
+
+| Role | Authority and representative methods | Suggested initial placement |
+|---|---|---|
+| [API gateway](api-gateway.md) | Authenticate, enforce request scope, validate bodies, serve or proxy experiment reads, job status, and completed report snapshots | Public Worker default HTTP entry point |
+| [Experiment Operator](experiment-operator.md) | `createDraft`, `get`, `list`, `updateDraft`, `archive`, `validate`, `submitForApproval`, `start`, `pause`, `resume`, `stop`, `rollback`, and `requestAnalysis`. Owns user-facing experiment and analysis-plan semantics. | Named RPC or module in the control Worker with access to the catalog |
+| [Flag Operator](flag-operator.md) | List and read managed Flagship apps/flags, transition enablement, validate variants and rules, preview the compiled change, publish a permitted revision, and reconcile observed state | Private control module or named RPC. This role alone receives the Flagship management credential. Give it app-scoped credentials where possible. |
+| [Experiment Controller](experiment-controller.md) | Coordinate feature prerequisites, holdouts and namespaces, rollout schedules, approvals, durable assignment policy, and active revision. Records desired and observed publishes and reconciles a failed or interrupted publish. Provides policy for a composed response or sticky assignment when the app needs it. | Same control Worker initially. Use the catalog DO for durable publication state. Serve decisions from the app's locally evaluated policy where possible. |
+| [Collection](collection.md) | Validates typed Worker events, scopes writes to a set of allowed projects/environments, acknowledges durable batches, and exposes accepted/duplicate/rejected counts | Private ingest entry point or direct call to an owning DO from a trusted app. External HTTP ingestion is an optional adapter. |
+| [Query Runner / job Worker](query-runner.md) | Accept both scheduled and explicit job requests, read facts, emit typed aggregates, run inference, and commit a snapshot. Acquires a durable lease and tracks watermarks, attempts, and cancellation. | Separate private Worker for resource isolation. Expose a narrowly scoped submission method and a scheduled entry point. |
+| [Data Quality Check Operator](data-quality-check-operator.md) | CRUD and version DQC configurations, validate parameters, preview, run now, and explain findings. Persist alert state and link every finding to its input snapshot and rule revision. | Implement checks as a testable library in the analysis job and manage definitions through the Experiment Operator. A KV read-through copy can accelerate immutable config reads. The catalog owns the authoritative revision and write path. |
+| [Bandit Trainer / reward processing](bandit-trainer.md) | Attribute versioned rewards, join features and actions, fit a policy, store diagnostics and proposed policy, and ask the controller to publish. The controller owns approval, reconciliation, and rollback. | A job kind in the analysis Worker until compute or deployment isolation justifies a separate Worker or Container. Reward capture uses the collection contract. |
+| [Application Worker](application-worker.md) | Evaluate Flagship, serve the selected experience, and capture exposure and outcome events. | Product application Worker with the cflag SDK. |
+
+An operator is a permission and ownership boundary. Several operators can share a deployment while keeping different method contracts. Keep feature rendering, ranker calls, and interleaving in the application Worker. The Flagship binding serves selection and settings. Giving every decision a controller or DO hop would reintroduce a network dependency on the assignment path.
+
+The [API gateway](api-gateway.md#public-https-and-private-rpc) describes the authorization boundary. Follow the [data flows](../data/contracts/flows.md) for how publication, capture, and reporting connect.
