@@ -52,8 +52,8 @@ try {
   assert.match(fixtureConfig, /CFLAG_CAPTURE: bindings\.worker/);
   assert.doesNotMatch(fixtureConfig, /CATALOG|FACTS/);
   assert.match(fixtureConfig, /FixtureOperations: exports\.durableObject/);
-  assert.match(config, /name: "cflag-report"[\s\S]*?workersDev: false[\s\S]*?previewUrls: false/);
   const { apiWorker, reportWorker } = await import("../cloudflare.config.ts");
+  assert.equal(reportWorker.name, "cflag-report");
   for (const worker of [apiWorker, reportWorker]) {
     assert.equal(worker.workersDev, false);
     assert.equal(worker.previewUrls, false);

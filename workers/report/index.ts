@@ -20,6 +20,7 @@ async function runJob(env: Env, jobId: string): Promise<void> {
   const job = await catalog.claimReport(jobId);
   if (!job || !job.leaseToken) return;
   const token = job.leaseToken;
+  const startedAt = Date.now();
   try {
     const execute = async () => {
       let watermark = job.watermark;
@@ -28,13 +29,15 @@ async function runJob(env: Env, jobId: string): Promise<void> {
         if (!await catalog.updateReport(jobId, token, "watermark", watermark)) return;
       }
       const aggregate = await env.FACTS.getByName(scopedFactsName(env.CFLAG_PROJECT, env.CFLAG_ENVIRONMENT, job.runId)).aggregate(job.asOfMs, watermark);
-      await catalog.updateReport(jobId, token, "complete", aggregate);
+      const completed = await catalog.updateReport(jobId, token, "complete", aggregate);
+      if (completed) console.log(JSON.stringify({ event: "report_completed", runId: job.runId, jobId, trigger: job.trigger, phase: job.phase, durationMs: Date.now() - startedAt, watermark }));
     };
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       await Promise.race([execute(), new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("Report budget exceeded")), 10000); })]);
     } finally { if (timer !== undefined) clearTimeout(timer); }
   } catch {
+    console.log(JSON.stringify({ event: "report_failed", runId: job.runId, jobId, trigger: job.trigger, attempt: job.attempts, durationMs: Date.now() - startedAt }));
     await catalog.updateReport(jobId, token, "failure", null);
   }
 }

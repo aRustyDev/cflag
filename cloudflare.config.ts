@@ -2,22 +2,34 @@ import { bindings, defineConfig, defineWorker, exports, triggers } from "cf/conf
 import { localFlagshipAppId } from "./local-settings.ts";
 
 const compatibilityDate = "2026-11-30";
-const flagshipAppId = process.env.FLAGSHIP_APP_ID ?? localFlagshipAppId;
 const project = process.env.CFLAG_PROJECT ?? "cflag";
 const environment = process.env.CFLAG_ENVIRONMENT ?? "local";
+const staging = environment === "staging";
+const flagshipAppId = process.env.FLAGSHIP_APP_ID ?? (staging ? "" : localFlagshipAppId);
+if (staging && (!flagshipAppId || flagshipAppId === localFlagshipAppId)) {
+  throw new Error("Staging requires a distinct hosted FLAGSHIP_APP_ID");
+}
+if (staging && (process.env.CFLAG_TEST_FAULTS === "1" || process.env.CFLAG_POC_FIXTURES === "1" || process.env.FLAGSHIP_TEST_ORIGIN || process.env.CFLAG_LOCAL_ADMIN === "1")) {
+  throw new Error("Staging cannot enable local fixtures or test endpoints");
+}
+const benchmarkRunId = staging ? process.env.CFLAG_BENCHMARK_RUN_ID ?? "" : "";
+const apiName = staging ? "cflag-staging-api" : "cflag-api";
+const reportName = staging ? "cflag-staging-report" : "cflag-report";
+const fixtureName = staging ? "cflag-staging-fixture" : "cflag-fixture";
 if ([project, environment].some(value => !value || value.includes("/"))) {
   throw new Error("CFLAG_PROJECT and CFLAG_ENVIRONMENT must be nonempty and cannot contain '/'");
 }
-const catalog = bindings.durableObject({ worker: "cflag-api", exportName: "ExperimentCatalog" });
-const fixtureOperations = bindings.durableObject({ worker: "cflag-fixture", exportName: "FixtureOperations" });
-const facts = bindings.durableObject({ worker: "cflag-api", exportName: "ExperimentFacts" });
+const catalog = bindings.durableObject({ worker: apiName, exportName: "ExperimentCatalog" });
+const fixtureOperations = bindings.durableObject({ worker: fixtureName, exportName: "FixtureOperations" });
+const facts = bindings.durableObject({ worker: apiName, exportName: "ExperimentFacts" });
 
 export const apiWorker = defineWorker({
-  name: "cflag-api",
+  name: apiName,
   entrypoint: "./workers/api/index.ts",
   compatibilityDate,
   workersDev: false,
   previewUrls: false,
+  ...(staging ? { domains: ["cflag-stage-api.sow.foo"], observability: { enabled: true, traces: { enabled: true } } } : {}),
   exports: {
     ExperimentCatalog: exports.durableObject<undefined>({ storage: "sqlite" }),
     ExperimentFacts: exports.durableObject<undefined>({ storage: "sqlite" }),
@@ -36,15 +48,17 @@ export const apiWorker = defineWorker({
     ACCESS_AUDIENCE: bindings.text(process.env.ACCESS_AUDIENCE ?? ""),
     CFLAG_TEST_JWKS: bindings.json(process.env.CFLAG_TEST_JWKS ? JSON.parse(process.env.CFLAG_TEST_JWKS) : null),
     CFLAG_POC_FIXTURES: bindings.json(process.env.CFLAG_POC_FIXTURES === "1"),
+    CFLAG_BENCHMARK_RUN_ID: bindings.text(benchmarkRunId),
     CFLAG_ADMIN_ACTORS: bindings.json(process.env.CFLAG_ADMIN_ACTORS ? JSON.parse(process.env.CFLAG_ADMIN_ACTORS) : []),
     CFLAG_PRODUCERS: bindings.json(process.env.CFLAG_PRODUCERS ? JSON.parse(process.env.CFLAG_PRODUCERS) : ["cflag-fixture"]),
     CFLAG_TEST_FAULTS: bindings.json(process.env.CFLAG_TEST_FAULTS === "1"),
-    REPORT_RUNNER: bindings.worker({ worker: "cflag-report", exportName: "ReportRunner" }),
+    REPORT_RUNNER: bindings.worker({ worker: reportName, exportName: "ReportRunner" }),
   },
 });
 
 export const reportWorker = defineWorker({
-  name: "cflag-report",
+  name: reportName,
+  ...(staging ? { observability: { enabled: true, traces: { enabled: true } } } : {}),
   triggers: [triggers.scheduled({ schedule: "*/15 * * * *" })],
   entrypoint: "./workers/report/index.ts",
   compatibilityDate,
@@ -62,7 +76,8 @@ export const reportWorker = defineWorker({
 
 export default defineConfig({
   worker: {
-    name: "cflag-fixture",
+    name: fixtureName,
+    ...(staging ? { domains: ["cflag-stage-app.sow.foo"], observability: { enabled: true, traces: { enabled: true } } } : {}),
     entrypoint: "./workers/fixture/index.ts",
     compatibilityDate,
     exports: { FixtureOperations: exports.durableObject<undefined>({ storage: "sqlite" }) },
@@ -70,15 +85,21 @@ export default defineConfig({
     previewUrls: false,
     env: {
       CFLAG_TEST_FAULTS: bindings.json(process.env.CFLAG_TEST_FAULTS === "1"),
+      CFLAG_BENCHMARK_RUN_ID: bindings.text(benchmarkRunId),
+      CFLAG_BENCHMARK_ISSUER: bindings.text(staging ? process.env.ACCESS_ISSUER ?? "" : ""),
+      CFLAG_BENCHMARK_AUDIENCE: bindings.text(staging ? process.env.CFLAG_BENCHMARK_AUDIENCE ?? "" : ""),
+      CFLAG_BENCHMARK_ACTOR: bindings.text(staging ? process.env.CFLAG_BENCHMARK_ACTOR ?? "" : ""),
+      ...(benchmarkRunId ? { CFLAG_BENCHMARK: bindings.worker({ worker: apiName, exportName: "Capture", props: { producerId: "cflag-benchmark" } }) } : {}),
       CFLAG_MANAGED_RUN: bindings.json(process.env.CFLAG_MANAGED_RUN ? JSON.parse(process.env.CFLAG_MANAGED_RUN) : null),
       CFLAG_SUBJECT_SECRET: process.env.CFLAG_TEST_FAULTS === "1" ? bindings.text(process.env.CFLAG_SUBJECT_SECRET ?? "cflag-local-fixture-key") : bindings.secret(),
       FIXTURE_OPERATIONS: fixtureOperations,
       FLAGS: bindings.flagship({ id: flagshipAppId }),
+      CFLAG_POC_FIXTURES: bindings.json(process.env.CFLAG_POC_FIXTURES === "1"),
       CFLAG_LOCAL_ADMIN: bindings.json(process.env.CFLAG_LOCAL_ADMIN === "1"),
-      CFLAG_ADMIN: bindings.worker({ worker: "cflag-api" }),
-      CFLAG_CAPTURE_SECOND: bindings.worker({ worker: "cflag-api", exportName: "Capture", props: { producerId: "fixture-second" } }),
-      CFLAG_CAPTURE_UNAUTHORIZED: bindings.worker({ worker: "cflag-api", exportName: "Capture", props: { producerId: "unconfigured" } }),
-      CFLAG_CAPTURE: bindings.worker({ worker: "cflag-api", exportName: "Capture", props: { producerId: "cflag-fixture" } }),
+      CFLAG_ADMIN: bindings.worker({ worker: apiName }),
+      CFLAG_CAPTURE_SECOND: bindings.worker({ worker: apiName, exportName: "Capture", props: { producerId: "fixture-second" } }),
+      CFLAG_CAPTURE_UNAUTHORIZED: bindings.worker({ worker: apiName, exportName: "Capture", props: { producerId: "unconfigured" } }),
+      CFLAG_CAPTURE: bindings.worker({ worker: apiName, exportName: "Capture", props: { producerId: "cflag-fixture" } }),
     },
   },
 });

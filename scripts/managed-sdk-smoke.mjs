@@ -378,6 +378,8 @@ try {
   env.CFLAG_TEST_FAULTS = "0";
   await start();
   for (const [path, body] of [
+    ["assignment", { coveragePct: 100 }],
+    ["smoke", { marker: "unused" }],
     ["capture", { runId: partial.runId, events: crossover }],
     ["aggregate", { runId: partial.runId, asOfMs: Date.now(), maxSequence: 100 }],
     ["managed-aggregate", { runId: partial.runId, asOfMs: Date.now(), maxSequence: 100 }],

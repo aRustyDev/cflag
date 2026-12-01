@@ -10,7 +10,7 @@ export type Fact = {
 } & ({ kind: "exposure"; arm: "control" | "treatment" } | { kind: "outcome"; conversionEvent: string });
 
 export type CommitReceipt = { producerId: string; eventId: string; sequence: number };
-export type CaptureResult = { ok: true; inserted: number; duplicates: number; receipts: CommitReceipt[] } | { ok: false; error: "invalid" | "unknown_run" | "conflict"; reason?: "outside_outcome_window" | "delivery_closed" };
+export type CaptureResult = { ok: true; inserted: number; duplicates: number; receipts: CommitReceipt[]; accounting?: { rowsRead: number; rowsWritten: number } } | { ok: false; error: "invalid" | "unknown_run" | "conflict"; reason?: "outside_outcome_window" | "delivery_closed" };
 export const fixtureRuns = Object.values(runs).map((run) => ({
   ...run, project: "cflag", environment: "local", conversionEvent: "converted",
   attributionMs: 86400000, deliveryGraceMs: 3600000,
@@ -85,7 +85,7 @@ export class ExperimentFacts extends DurableObject {
     const contract = stored ? JSON.parse(stored.contract) as Run : null;
     const attributionMs = contract?.attributionMs ?? 86400000;
     const conversionEvent = contract?.conversionEvent ?? "converted";
-    const row = this.ctx.storage.sql.exec<{
+    const cursor = this.ctx.storage.sql.exec<{
       control_assigned: number; control_mature: number; control_converted: number;
       treatment_assigned: number; treatment_mature: number; treatment_converted: number; crossovers: number;
     }>(`WITH visible AS (
@@ -109,12 +109,22 @@ export class ExperimentFacts extends DurableObject {
       COALESCE(SUM(arm = 'treatment'), 0) AS treatment_assigned,
       COALESCE(SUM((arm = 'treatment') * mature), 0) AS treatment_mature,
       COALESCE(SUM((arm = 'treatment') * mature * converted), 0) AS treatment_converted,
-      COALESCE(SUM(crossover), 0) AS crossovers FROM subjects`, maxSequence, asOfMs, attributionMs, conversionEvent).one();
+      COALESCE(SUM(crossover), 0) AS crossovers FROM subjects`, maxSequence, asOfMs, attributionMs, conversionEvent);
+    const row = cursor.one();
+    console.log(JSON.stringify({ event: "aggregate_completed", runId: contract?.runId, rowsRead: cursor.rowsRead, rowsWritten: cursor.rowsWritten }));
     return { schemaVersion: 1,
       control: { assigned: row.control_assigned, mature: row.control_mature, converted: row.control_converted },
       treatment: { assigned: row.treatment_assigned, mature: row.treatment_mature, converted: row.treatment_converted },
       crossoverSubjects: row.crossovers };
   }
+  async benchmarkStats() {
+    const cursor = this.ctx.storage.sql.exec<{ total: number; exposures: number; outcomes: number; watermark: number }>(
+      "SELECT COUNT(*) AS total, COALESCE(SUM(kind = 'exposure'), 0) AS exposures, COALESCE(SUM(kind = 'outcome'), 0) AS outcomes, COALESCE(MAX(seq), 0) AS watermark FROM facts"
+    );
+    const counts = cursor.one();
+    return { ...counts, databaseBytes: this.ctx.storage.sql.databaseSize, rowsRead: cursor.rowsRead };
+  }
+
   async watermark(final: boolean): Promise<number> {
     return this.ctx.storage.transactionSync(() => {
       const row = this.ctx.storage.sql.exec<{ contract: string }>("SELECT contract FROM run_contract WHERE id = 1").toArray()[0];
@@ -153,9 +163,13 @@ export class ExperimentFacts extends DurableObject {
         const closed = this.ctx.storage.sql.exec("SELECT id FROM final_receipt_gate WHERE id = 1").toArray().length > 0;
         let inserted = 0;
         let duplicates = 0;
+        let rowsRead = 0;
+        let rowsWritten = 0;
         const receipts: CommitReceipt[] = [];
         for (const { fact, digest } of events) {
-          const previous = this.ctx.storage.sql.exec<{ digest: string; seq: number }>("SELECT digest, seq FROM facts WHERE producer_id = ? AND event_id = ?", producerId, fact.eventId).toArray()[0];
+          const lookup = this.ctx.storage.sql.exec<{ digest: string; seq: number }>("SELECT digest, seq FROM facts WHERE producer_id = ? AND event_id = ?", producerId, fact.eventId);
+          const previous = lookup.toArray()[0];
+          rowsRead += lookup.rowsRead;
           if (previous) {
             if (previous.digest !== digest) throw new Error("conflict");
             duplicates++;
@@ -166,13 +180,14 @@ export class ExperimentFacts extends DurableObject {
           if (fact.kind === "outcome" && fact.occurredAtMs >= end) throw new Error("outside_outcome_window");
           if (closed || receiptTime >= run.endsAtMs + run.attributionMs + run.deliveryGraceMs) throw new Error("delivery_closed");
           if (fact.policyRevision !== run.policyRevision || fact.occurredAtMs < run.startsAtMs || fact.occurredAtMs >= end || (fact.kind === "outcome" && fact.conversionEvent !== run.conversionEvent)) throw new Error("invalid");
-          this.ctx.storage.sql.exec("INSERT INTO facts(producer_id,event_id,schema_version,kind,subject_key,occurred_at_ms,received_at_ms,policy_revision,arm,conversion_event,digest) VALUES(?,?,?,?,?,?,?,?,?,?,?)", producerId, fact.eventId, fact.schemaVersion, fact.kind, fact.subjectKey, fact.occurredAtMs, receiptTime, fact.policyRevision, fact.kind === "exposure" ? fact.arm : null, fact.kind === "outcome" ? fact.conversionEvent : null, digest);
+          const write = this.ctx.storage.sql.exec("INSERT INTO facts(producer_id,event_id,schema_version,kind,subject_key,occurred_at_ms,received_at_ms,policy_revision,arm,conversion_event,digest) VALUES(?,?,?,?,?,?,?,?,?,?,?)", producerId, fact.eventId, fact.schemaVersion, fact.kind, fact.subjectKey, fact.occurredAtMs, receiptTime, fact.policyRevision, fact.kind === "exposure" ? fact.arm : null, fact.kind === "outcome" ? fact.conversionEvent : null, digest);
+          rowsWritten += write.rowsWritten;
           inserted++;
           const sequence = this.ctx.storage.sql.exec<{ seq: number }>("SELECT last_insert_rowid() AS seq").one().seq;
           receipts.push({ producerId, eventId: fact.eventId, sequence });
           if (interruptBeforeCommit) throw new Error("injected interruption");
         }
-        return { inserted, duplicates, receipts };
+        return { inserted, duplicates, receipts, ...(producerId === "cflag-benchmark" ? { accounting: { rowsRead, rowsWritten } } : {}) };
       });
       await this.ctx.storage.sync();
       return { ok: true, ...counts };
