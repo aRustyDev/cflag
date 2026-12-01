@@ -251,7 +251,11 @@ try {
   assert.equal(snapshot.runId, run.runId);
   assert.equal(snapshot.policyRevision, run.revision);
   assert.equal(snapshot.factWatermark, watermark);
-  assert.equal(snapshot.engineVersion, "descriptive-v1");
+  assert.equal(snapshot.engineVersion, "binary-inference-v1");
+  assert.equal(snapshot.interval95PercentagePoints, null);
+  assert(snapshot.checks.suppressionReasons.includes("interim"));
+  assert(snapshot.checks.suppressionReasons.includes("insufficient_maturity"));
+  assert.equal(snapshot.checks.srmPValue, 1);
   const contractRows = await query("cflag-api-ExperimentFacts", `facts/cflag/local/${run.runId}`, "SELECT contract FROM run_contract");
   const contract = JSON.parse(contractRows[0][0]);
   assert.equal(contract.project, run.project);

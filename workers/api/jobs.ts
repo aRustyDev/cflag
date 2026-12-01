@@ -1,6 +1,6 @@
 import type { DraftRun } from "./admin";
 import type { BinaryAggregateV1 } from "./facts";
-import { ENGINE_VERSION, engineVersionOrder, makeSnapshot, type ReportSnapshot } from "../report/results";
+import { ENGINE_VERSION, LEGACY_ENGINE_VERSION, engineVersionOrder, makeSnapshot, type ReportSnapshot } from "../report/results";
 
 export interface ReportJob {
   jobId: string;
@@ -60,14 +60,14 @@ export class Jobs {
     ).toArray()[0];
     return row ? JSON.parse(row.record) as ReportSnapshot : null;
   }
-  private saveSnapshot(job: ReportJob, aggregate: BinaryAggregateV1): string {
+  private saveSnapshot(job: ReportJob, aggregate: BinaryAggregateV1, engineVersion = ENGINE_VERSION): string {
     if (job.watermark === null) throw new Error("Missing report watermark");
     const row = this.sql.exec<{ record: string }>("SELECT record FROM runs WHERE id = ?", job.runId).one();
     const run = JSON.parse(row.record) as DraftRun;
     if (run.revision !== job.revision) throw new Error("Report policy revision mismatch");
-    const identity = JSON.stringify([job.runId, job.revision, ENGINE_VERSION, job.phase, job.asOfMs, job.watermark]);
+    const identity = JSON.stringify([job.runId, job.revision, engineVersion, job.phase, job.asOfMs, job.watermark]);
     const prior = this.sql.exec<{ id: string; record: string }>("SELECT id, record FROM report_snapshots WHERE identity = ?", identity).toArray()[0];
-    const snapshot = makeSnapshot(job, run, aggregate, prior?.id ?? crypto.randomUUID());
+    const snapshot = makeSnapshot(job, run, aggregate, prior?.id ?? crypto.randomUUID(), engineVersion);
     if (prior && JSON.stringify(JSON.parse(prior.record)) !== JSON.stringify(snapshot)) throw new Error("Conflicting snapshot inputs");
     if (!prior) this.sql.exec("INSERT INTO report_snapshots(id, identity, record) VALUES (?, ?, ?)", snapshot.snapshotId, identity, JSON.stringify(snapshot));
     if (shouldAdvance(snapshot, this.latest(job.runId))) {
@@ -77,7 +77,7 @@ export class Jobs {
   }
   private backfillSnapshot(job: ReportJob) {
     if (job.state !== "complete" || !job.aggregate || job.watermark === null || job.snapshotId) return;
-    job.snapshotId = this.saveSnapshot(job, job.aggregate);
+    job.snapshotId = this.saveSnapshot(job, job.aggregate, LEGACY_ENGINE_VERSION);
     this.save(job);
   }
   migrationPending(): boolean {

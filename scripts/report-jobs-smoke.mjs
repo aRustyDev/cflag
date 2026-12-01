@@ -145,14 +145,14 @@ try {
   assert.equal(originalFinal.phase, "final");
   // Simulate snapshots from previous and future deployments at identical final inputs.
   const oldEngineId = originalFinal.snapshotId;
-  await query("UPDATE report_snapshots SET identity = json_set(identity, '$[2]', 'descriptive-v0'), record = json_set(record, '$.engineVersion', 'descriptive-v0') WHERE id = '" + oldEngineId + "'");
+  await query("UPDATE report_snapshots SET identity = json_set(identity, '$[2]', 'descriptive-v1'), record = json_set(record, '$.engineVersion', 'descriptive-v1') WHERE id = '" + oldEngineId + "'");
   const refreshedId = await makeOrdered("engine-refresh", originalFinal.asOfMs, originalFinal.factWatermark, "final");
   assert.notEqual(refreshedId, oldEngineId);
   const refreshed = await (await req(latestPath)).json();
-  assert.equal(refreshed.engineVersion, "descriptive-v1");
+  assert.equal(refreshed.engineVersion, "binary-inference-v1");
   assert.equal(refreshed.snapshotId, refreshedId);
   assert.equal((await query("SELECT id FROM report_snapshots WHERE id = '" + oldEngineId + "'")).length, 1);
-  await query("INSERT INTO report_snapshots(id, identity, record) SELECT 'future-engine', json_set(identity, '$[2]', 'descriptive-v2'), json_set(record, '$.engineVersion', 'descriptive-v2', '$.snapshotId', 'future-engine') FROM report_snapshots WHERE id = '" + refreshedId + "'");
+  await query("INSERT INTO report_snapshots(id, identity, record) SELECT 'future-engine', json_set(identity, '$[2]', 'binary-inference-v2'), json_set(record, '$.engineVersion', 'binary-inference-v2', '$.snapshotId', 'future-engine') FROM report_snapshots WHERE id = '" + refreshedId + "'");
   await query("UPDATE report_latest SET snapshot_id = 'future-engine' WHERE run_id = '" + run.runId + "'");
   assert.equal(await makeOrdered("engine-rollback", originalFinal.asOfMs, originalFinal.factWatermark, "final"), refreshedId);
   assert.equal((await (await req(latestPath)).json()).snapshotId, "future-engine");
