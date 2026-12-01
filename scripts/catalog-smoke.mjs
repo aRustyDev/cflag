@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import { createServer } from "node:http";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -9,12 +10,21 @@ import { generateKeyPair, exportJWK, SignJWT } from "jose";
 const root = await mkdtemp(join(tmpdir(), "cflag-catalog-"));
 const { publicKey, privateKey } = await generateKeyPair("RS256", { extractable: true });
 const jwk = { ...await exportJWK(publicKey), kid: "fixture-key", alg: "RS256", use: "sig" };
-const issuer = "https://fixture.cloudflareaccess.com";
+let keyFetches = 0;
+let keyEndpointAvailable = false;
+const certs = createServer((request, response) => {
+  if (request.url !== "/cdn-cgi/access/certs") return response.writeHead(404).end();
+  keyFetches++;
+  if (!keyEndpointAvailable) return response.writeHead(503).end();
+  response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ keys: [jwk] }));
+});
+await new Promise(resolve => certs.listen(0, "127.0.0.1", resolve));
+const issuer = "http://127.0.0.1:" + certs.address().port;
 const audience = "fixture-audience";
-const sign = async (claims = {}) => new SignJWT(claims).setProtectedHeader({ alg: "RS256", kid: "fixture-key" }).setIssuer(issuer).setAudience(audience).setSubject("fixture-operator").setExpirationTime("1h").sign(privateKey);
+const sign = async (claims = {}, subject = "fixture-operator", aud = audience) => new SignJWT(claims).setProtectedHeader({ alg: "RS256", kid: "fixture-key" }).setIssuer(issuer).setAudience(aud).setSubject(subject).setExpirationTime("1h").sign(privateKey);
 const token = await sign();
 const base = "http://127.0.0.1:18788";
-const env = { ...process.env, CFLAG_TEST_FAULTS: "1", CFLAG_STATE_DIR: join(root, "state"), CLOUDFLARE_DEV_REGISTRY_PATH: join(root, "registry"), CFLAG_PROJECT: "cflag", CFLAG_ENVIRONMENT: "local", ACCESS_ISSUER: issuer, ACCESS_AUDIENCE: audience, CFLAG_TEST_JWKS: JSON.stringify({ keys: [jwk] }) };
+const env = { ...process.env, CFLAG_TEST_FAULTS: "0", CFLAG_STATE_DIR: join(root, "state"), CLOUDFLARE_DEV_REGISTRY_PATH: join(root, "registry"), CFLAG_PROJECT: "cflag", CFLAG_ENVIRONMENT: "local", ACCESS_ISSUER: issuer, ACCESS_AUDIENCE: audience, CFLAG_TEST_JWKS: JSON.stringify({ keys: [jwk] }) };
 let server;
 let output = "";
 async function start() {
@@ -41,6 +51,11 @@ async function req(path, method = "GET", body, key = "draft-key", assertion = to
 try {
   await start();
   const input = { flagKey: "catalog-fixture", startsAtMs: 1900000000000, endsAtMs: 1900003600000, conversionEvent: "purchase" };
+  const unavailable = await req("/v1/runs", "POST", input);
+  assert.equal(unavailable.status, 503, await unavailable.clone().text());
+  assert.deepEqual(await unavailable.json(), { error: "access_keys_unavailable" });
+  assert.equal(keyFetches, 1);
+  keyEndpointAvailable = true;
   const initial = await req("/v1/runs", "POST", input);
   assert.equal(initial.status, 201, await initial.clone().text());
   assert.equal(initial.headers.get("cache-control"), "no-store");
@@ -55,6 +70,41 @@ try {
   assert.equal(run.publicationState, "draft");
   assert.equal(run.confirmedPolicy, null);
   assert.deepEqual(await (await req(`/v1/runs/${run.runId}`)).json(), run);
+  assert.equal(keyFetches, 2);
+  keyEndpointAvailable = false;
+  assert.deepEqual(await (await req("/v1/runs/" + run.runId)).json(), run);
+  assert.equal(keyFetches, 2, "warm isolate reused the remote signing-key cache");
+  assert.equal((await req("/v1/runs/" + run.runId, "GET", undefined, "x", "bad.token.here")).status, 401);
+  assert.equal((await fetch(base + "/__poc/capture", { method: "POST" })).status, 404);
+
+  const maxKey = "X0-_" + "a".repeat(60);
+  const acceptedKey = await req("/v1/runs", "POST", { ...input, flagKey: maxKey }, "flag-key-limit");
+  assert.equal(acceptedKey.status, 201);
+  assert.equal((await acceptedKey.json()).flagKey, maxKey);
+  for (const flagKey of [maxKey + "a", "bad.key", "bad\n", ""]) {
+    assert.equal((await req("/v1/runs", "POST", { ...input, flagKey }, "rejected-key")).status, 400, JSON.stringify(flagKey));
+  }
+  const serviceClaims = { type: "app", common_name: "fixture-operator" };
+  const serviceToken = await sign(serviceClaims, "");
+  const serviceInput = { ...input, flagKey: "service-draft" };
+  const service = await req("/v1/runs", "POST", serviceInput, "draft-key", serviceToken);
+  assert.equal(service.status, 201, await service.clone().text());
+  const serviceRun = await service.json();
+  assert.deepEqual(await (await req("/v1/runs", "POST", serviceInput, "draft-key", serviceToken)).json(), serviceRun);
+  assert.deepEqual(await (await req("/v1/runs", "POST", input)).json(), run);
+  assert.equal((await req("/v1/runs/" + run.runId, "GET", undefined, "x", await sign({}, ""))).status, 401);
+  assert.equal((await req("/v1/runs/" + run.runId, "GET", undefined, "x", await sign(serviceClaims, "", "wrong-app"))).status, 401);
+  for (const [project, environment] of [["one/two", "three"], ["one", "two/three"]]) {
+    const invalid = spawnSync(process.execPath, ["--input-type=module", "-e", 'await import("./cloudflare.config.ts")'], {
+      env: { ...env, CFLAG_PROJECT: project, CFLAG_ENVIRONMENT: environment }, encoding: "utf8",
+    });
+    assert.notEqual(invalid.status, 0);
+    assert.match(invalid.stderr, /cannot contain '\/'/);
+  }
+
+  await stop();
+  env.CFLAG_TEST_FAULTS = "1";
+  await start();
   const lost = await fetch(base + "/v1/runs", { method: "POST", headers: { "Cf-Access-Jwt-Assertion": token, "Idempotency-Key": "lost-key", "content-type": "application/json", "X-Cflag-Test-Fault": "lost-reply" }, body: JSON.stringify({ ...input, flagKey: "lost-reply-fixture" }) });
   assert.equal(lost.status, 503);
   await stop();
@@ -99,11 +149,12 @@ try {
   await start();
   assert.equal((await req(`/v1/runs/${foreignRun.runId}`)).status, 404);
   assert.deepEqual(await (await req(`/v1/runs/${run.runId}`)).json(), run);
-  console.log("PASS persisted draft, default schedule, signed authentication, replay, conflict, restart and scope isolation");
+  console.log("PASS normal admin ingress, remote signing keys and failure handling, service actors, flag validation, and durable scope isolation");
 } catch (error) {
   console.error(output);
   throw error;
 } finally {
   await stop();
+  await new Promise(resolve => certs.close(resolve));
   await rm(root, { recursive: true, force: true });
 }

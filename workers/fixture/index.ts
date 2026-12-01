@@ -10,7 +10,8 @@ interface Env {
   FIXTURE_OPERATIONS: DurableObjectNamespace<FixtureOperations>;
   CFLAG_MANAGED_RUN: RunConfig | null;
   CFLAG_SUBJECT_SECRET: string;
-  CFLAG_ADMIN_TEST: Fetcher;
+  CFLAG_LOCAL_ADMIN: boolean;
+  CFLAG_ADMIN: Fetcher;
   CFLAG_CAPTURE_SECOND: Service<Capture>;
   CFLAG_CAPTURE_UNAUTHORIZED: Service<Capture>;
   CFLAG_TEST_FAULTS: boolean;
@@ -37,9 +38,9 @@ export default {
       const body = await request.json() as { runId: string; events: unknown };
       return Response.json(await env.CFLAG_CAPTURE_UNAUTHORIZED.append(body.runId, body.events));
     }
-    if (env.CFLAG_TEST_FAULTS && url.pathname.startsWith("/v1/")) {
-      const response = await env.CFLAG_ADMIN_TEST.fetch(request);
-      if (request.headers.get("X-Cflag-Test-Fault") === "lost-reply" && response.status === 201) return new Response("Injected lost reply", { status: 503 });
+    if (env.CFLAG_LOCAL_ADMIN && url.pathname.startsWith("/v1/")) {
+      const response = await env.CFLAG_ADMIN.fetch(request);
+      if (env.CFLAG_TEST_FAULTS && request.headers.get("X-Cflag-Test-Fault") === "lost-reply" && response.status === 201) return new Response("Injected lost reply", { status: 503 });
       return response;
     }
     if (env.CFLAG_TEST_FAULTS && request.method === "POST" && url.pathname === "/__managed/evaluate" && env.CFLAG_MANAGED_RUN) {
@@ -50,20 +51,23 @@ export default {
     if (request.method === "POST" && url.pathname === "/__managed/conversion") return managedAction(request, env, "conversion");
     if (request.method === "POST" && url.pathname === "/__poc/experience") return fixtureAction(request, env, "experience");
     if (request.method === "POST" && url.pathname === "/__poc/conversion") return fixtureAction(request, env, "conversion");
-    if (url.pathname === "/__poc/aggregate" && request.method === "POST") {
+    const managedAggregate = env.CFLAG_TEST_FAULTS && url.pathname === "/__poc/managed-aggregate";
+    if ((url.pathname === "/__poc/aggregate" || managedAggregate) && request.method === "POST") {
       let input: unknown;
       try { input = await request.json(); } catch { return new Response("Invalid JSON", { status: 400 }); }
       if (typeof input !== "object" || input === null || !("runId" in input) || typeof input.runId !== "string" || !("asOfMs" in input) || typeof input.asOfMs !== "number" || !("maxSequence" in input) || typeof input.maxSequence !== "number") return new Response("Invalid request", { status: 400 });
-      const result = await env.CFLAG_CAPTURE.aggregateSmoke(input.runId, input.asOfMs, input.maxSequence);
+      const result = await (managedAggregate
+        ? env.CFLAG_CAPTURE.testManagedAggregate(input.runId, input.asOfMs, input.maxSequence)
+        : env.CFLAG_CAPTURE.aggregateSmoke(input.runId, input.asOfMs, input.maxSequence));
       return Response.json(result, { status: result.ok ? 200 : result.error === "unknown_run" ? 404 : 400 });
     }
-    if (url.pathname === "/__poc/capture" && request.method === "POST") {
+    if (env.CFLAG_TEST_FAULTS && url.pathname === "/__poc/capture" && request.method === "POST") {
       let input: unknown;
       try { input = await request.json(); } catch { return new Response("Invalid JSON", { status: 400 }); }
       if (typeof input !== "object" || input === null || !("runId" in input) || typeof input.runId !== "string" || !("events" in input)) return new Response("Invalid request", { status: 400 });
-      const fault = "fault" in input && env.CFLAG_TEST_FAULTS ? input.fault : undefined;
+      const fault = "fault" in input ? input.fault : undefined;
       try {
-        const testTime = env.CFLAG_TEST_FAULTS && "testReceiptTime" in input && typeof input.testReceiptTime === "number" ? input.testReceiptTime : undefined;
+        const testTime = "testReceiptTime" in input && typeof input.testReceiptTime === "number" ? input.testReceiptTime : undefined;
         const result = await env.CFLAG_CAPTURE.append(input.runId, input.events, fault === "before_commit", testTime);
         if (fault === "lost_reply") return new Response("Injected lost reply", { status: 503 });
         const status = result.ok ? 200 : result.error === "unknown_run" ? 404 : result.error === "conflict" ? 409 : 400;

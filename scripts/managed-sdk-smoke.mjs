@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { createServer } from "node:http";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
@@ -15,7 +16,7 @@ const audience = "fixture-audience";
 const sign = async (claims = {}) => new SignJWT(claims).setProtectedHeader({ alg: "RS256", kid: "fixture-key" }).setIssuer(issuer).setAudience(audience).setSubject("fixture-operator").setExpirationTime("1h").sign(privateKey);
 const token = await sign();
 const base = "http://127.0.0.1:18794";
-const env = { ...process.env, CFLAG_TEST_FAULTS: "1", CFLAG_POC_FIXTURES: "0", FLAGSHIP_APP_ID: "0000000000000000000000000000cf10", FLAGSHIP_TEST_ORIGIN: "http://127.0.0.1:18795", CFLAG_STATE_DIR: join(root, "state"), CLOUDFLARE_DEV_REGISTRY_PATH: join(root, "registry"), CFLAG_SUBJECT_SECRET: "synthetic-secret", CFLAG_PROJECT: "cflag", CFLAG_ENVIRONMENT: "local", ACCESS_ISSUER: issuer, ACCESS_AUDIENCE: audience, CFLAG_TEST_JWKS: JSON.stringify({ keys: [jwk] }) };
+const env = { ...process.env, CFLAG_TEST_FAULTS: "1", CFLAG_POC_FIXTURES: "0", FLAGSHIP_APP_ID: "0000000000000000000000000000cf34", FLAGSHIP_TEST_ORIGIN: "http://127.0.0.1:18795", CFLAG_STATE_DIR: join(root, "state"), CLOUDFLARE_DEV_REGISTRY_PATH: join(root, "registry"), CFLAG_SUBJECT_SECRET: "synthetic-secret", CFLAG_PROJECT: "cflag", CFLAG_ENVIRONMENT: "local", ACCESS_ISSUER: issuer, ACCESS_AUDIENCE: audience, CFLAG_TEST_JWKS: JSON.stringify({ keys: [jwk] }) };
 let server;
 let output = "";
 let launch = 0;
@@ -136,10 +137,11 @@ async function reportJob(id) {
   return JSON.parse(rows[0][0]);
 }
 async function waitComplete(id) {
-  for (let attempt = 0; attempt < 80; attempt++) {
+  const deadline = performance.now() + 20000; // 10s runner budget plus dispatch and polling.
+  while (performance.now() < deadline) {
     const job = await reportJob(id);
     if (job.state === "complete") return job;
-    assert.notEqual(job.state, "failed");
+    assert.notEqual(job.state, "failed", job.error);
     await delay(100);
   }
   throw new Error(`Report job ${id} did not complete`);
@@ -218,6 +220,8 @@ try {
   assert(slot < run.finalizeAtMs && slot > at + run.attributionMs);
   const cutoff = Math.min(slot, run.outcomesEndAtMs);
   const manual = await submitReport(run.runId, "workflow-report", true);
+  const submitted = await reportJob(manual.jobId);
+  assert.equal(submitted.asOfMs, Math.min(submitted.requestedAtMs, run.outcomesEndAtMs));
   await catalogQuery(`UPDATE report_jobs SET record = json_set(record, '$.asOfMs', ${cutoff}) WHERE id = '${manual.jobId}'`);
   const firstClaim = await reportTest("claim", manual.jobId);
   assert.equal(firstClaim.phase, "interim");
@@ -268,6 +272,15 @@ try {
   assert.deepEqual(await query("cflag-api-ExperimentFacts", `facts/cflag/local/${run.runId}`, "SELECT contract FROM run_contract"), contractRows);
   const baseline = await json(await action("experience", { operationId: "missing" }));
   assert.equal(baseline.record.decision.reason, "missing_identity");
+  const rollover = { operationId: "rollover-pending", userId: identities.control };
+  await json(await action("experience", rollover, "lost_reply"), 503);
+  const currentRollover = { operationId: "rollover-current", userId: identities.treatment };
+  await json(await action("experience", currentRollover, "lost_reply"), 503);
+  const [,, pendingRecord] = (await operations()).find(row => row[0] === rollover.operationId);
+  // Simulate a pending operation stored before request digests and metrics were pinned.
+  const legacyDigest = createHash("sha256").update(JSON.stringify(["experience", run.runId, rollover.userId])).digest("hex");
+  await query("cflag-fixture-FixtureOperations", "cflag/local",
+    `UPDATE operations SET digest = '${legacyDigest}', record = json_remove(record, '$.conversionEvent') WHERE id = '${rollover.operationId}' `);
   await stop();
   const mismatch = JSON.parse(env.CFLAG_MANAGED_RUN);
   mismatch.policyRevision++;
@@ -276,13 +289,32 @@ try {
   const stale = await json(await action("experience", { operationId: "stale", userId: identities.control }));
   assert.equal(stale.record.decision.reason, "policy_mismatch");
   assert.equal(stale.receipt, null);
-  const partialResponse = await req("/v1/runs", "POST", { flagKey: "sdk-partial", startsAtMs: Date.now() - 5000, endsAtMs: Date.now() + 600000, coveragePct: 40, conversionEvent: "purchase" }, "partial");
+  const partialResponse = await req("/v1/runs", "POST", { flagKey: "sdk-partial", startsAtMs: Date.now() - 5000, endsAtMs: Date.now() + 600000, coveragePct: 40, conversionEvent: "renewal" }, "partial");
   assert.equal(partialResponse.status, 201);
   const partial = await partialResponse.json();
   assert.equal((await publish(partial)).status, 200);
   await stop();
   env.CFLAG_MANAGED_RUN = JSON.stringify({ flagKey: partial.flagKey, runId: partial.runId, policyRevision: partial.revision, startsAtMs: partial.startsAtMs, endsAtMs: partial.endsAtMs, coveragePct: partial.coveragePct, conversionEvent: partial.conversionEvent, project: partial.project, environment: partial.environment });
   await start();
+  const rolloverReplay = await json(await action("experience", rollover));
+  assert.equal(rolloverReplay.receipt.duplicates, 1);
+  assert.equal(rolloverReplay.record.eventId, JSON.parse(pendingRecord).eventId);
+  assert.equal(rolloverReplay.record.decision.enrollment.runId, run.runId);
+  assert.equal((await action("experience", { ...rollover, userId: "conflict" })).status, 409);
+  const currentReplay = await json(await action("experience", currentRollover));
+  assert.equal(currentReplay.receipt.duplicates, 1);
+  assert.equal(currentReplay.record.decision.enrollment.runId, run.runId);
+  assert.equal(currentReplay.record.conversionEvent, "purchase");
+  for (const [operationId, experienceOperationId] of [["legacy-rollover-purchase", rollover.operationId], ["rollover-purchase", currentRollover.operationId]]) {
+    const converted = await json(await action("conversion", { operationId, experienceOperationId }));
+    assert.equal(converted.record.enrollment.runId, run.runId);
+    assert.equal(converted.record.metric, "purchase");
+    assert.equal(converted.receipt.inserted, 1);
+    assert((await facts()).some(row => row[0] === JSON.stringify([operationId, run.runId, "outcome"]) && row[4] === "purchase"));
+  }
+  assert.deepEqual(await query("cflag-api-ExperimentFacts", "facts/cflag/local/" + partial.runId, "SELECT seq FROM facts"), []);
+  const leaked = await fetch(base + "/__poc/aggregate", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ runId: run.runId, asOfMs: Date.now(), maxSequence: 100 }) });
+  assert.equal(leaked.status, 404);
   let excluded;
   for (let i = 0; i < 200 && !excluded; i++) {
     const userId = `partial-${i}`;
@@ -293,6 +325,36 @@ try {
   const ineligible = await json(await action("experience", { operationId: "excluded", userId: excluded }));
   assert.equal(ineligible.record.decision.reason, "ineligible");
   assert.equal(ineligible.receipt, null);
+  const baselinePurchase = { operationId: "baseline-purchase", experienceOperationId: "excluded" };
+  const baselineResult = await json(await action("conversion", baselinePurchase));
+  assert.equal(baselineResult.record.captureStatus, "not_enrolled");
+  assert.equal(baselineResult.receipt, null);
+  assert.equal((await operations()).find(row => row[0] === baselinePurchase.operationId)[1], 1);
+  assert.deepEqual(await json(await action("conversion", baselinePurchase)), baselineResult);
+  assert.deepEqual(await query("cflag-api-ExperimentFacts", "facts/cflag/local/" + partial.runId, "SELECT seq FROM facts"), []);
+
+  const now = Date.now();
+  const shortResponse = await req("/v1/runs", "POST", { flagKey: "sdk-short", startsAtMs: now - 60000, endsAtMs: now - 30000, attributionMs: 1000, deliveryGraceMs: 600000, conversionEvent: "short-purchase" }, "short");
+  assert.equal(shortResponse.status, 201);
+  const short = await shortResponse.json();
+  const setup = await fetch(base + "/__poc/setup-ledger", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ runId: short.runId }) });
+  assert.equal(setup.status, 200);
+  const shortEnrollment = { runId: short.runId, policyRevision: short.revision, subjectKey: "short-subject", arm: "control" };
+  const shortExposure = { kind: "experience", decision: { enrollment: shortEnrollment, experience: "control", reason: "enrolled" },
+    conversionEvent: short.conversionEvent, eventId: JSON.stringify(["short-exposure", short.runId, "exposure"]), occurredAtMs: short.endsAtMs - 1 };
+  assert.equal((await capture(short.runId, [{ schemaVersion: 1, subjectKey: shortEnrollment.subjectKey, policyRevision: short.revision, arm: "control", kind: "exposure",
+    eventId: shortExposure.eventId, occurredAtMs: shortExposure.occurredAtMs }])).status, 200);
+  await query("cflag-fixture-FixtureOperations", "cflag/local",
+    `INSERT INTO operations(id, digest, record, effect) VALUES ('short-exposure', 'seeded', '${JSON.stringify(shortExposure)}', 1)`);
+  const latePurchase = { operationId: "late-purchase", experienceOperationId: "short-exposure" };
+  const late = await json(await action("conversion", latePurchase));
+  assert.equal(late.record.captureStatus, "outside_outcome_window");
+  assert(late.record.occurredAtMs >= short.outcomesEndAtMs);
+  assert.equal(late.receipt, null);
+  assert.deepEqual(await json(await action("conversion", latePurchase)), late);
+  assert.equal((await operations()).find(row => row[0] === latePurchase.operationId)[1], 1);
+  assert.deepEqual(await query("cflag-api-ExperimentFacts", "facts/cflag/local/" + short.runId, "SELECT kind FROM facts"), [["exposure"]]);
+
   const crossAt = Date.now();
   const crossover = [
     { schemaVersion: 1, eventId: "cross-first", kind: "exposure", subjectKey: "cross-subject", policyRevision: partial.revision, occurredAtMs: crossAt - 100, arm: "control" },
@@ -305,7 +367,22 @@ try {
   assert.equal(crossDone.aggregate.treatment.assigned, 0);
   assert.equal(crossDone.aggregate.crossoverSubjects, 1);
   assert.deepEqual(await json(await req(`/v1/runs/${run.runId}/reports/latest`)), snapshot);
-  console.log("PASS published managed workflow, manual and cron reports, replay, lineage and crossover");
+  const crossSnapshot = await json(await req("/v1/runs/" + partial.runId + "/reports/latest"));
+  assert.equal(crossSnapshot.snapshotId, crossDone.snapshotId);
+  assert.equal(crossSnapshot.checks.crossoverSubjects, 1);
+  await stop();
+  env.CFLAG_TEST_FAULTS = "0";
+  await start();
+  for (const [path, body] of [
+    ["capture", { runId: partial.runId, events: crossover }],
+    ["aggregate", { runId: partial.runId, asOfMs: Date.now(), maxSequence: 100 }],
+    ["managed-aggregate", { runId: partial.runId, asOfMs: Date.now(), maxSequence: 100 }],
+  ]) {
+    const blocked = await fetch(base + "/__poc/" + path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+    assert.equal(blocked.status, 404, path);
+  }
+  assert.deepEqual(await json(await action("conversion", latePurchase)), late);
+  console.log("PASS alternate Flagship app, run rollover, baseline and late purchases, fixture isolation, manual cutoff, and published reports");
 } catch (error) {
   console.error(output);
   throw error;

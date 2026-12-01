@@ -2,7 +2,7 @@ import { Jobs } from "./jobs";
 import type { BinaryAggregateV1 } from "./facts";
 import { handleAdmin, type AdminEnv, type DraftRun } from "./admin";
 import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
-import { catalogName, factsName } from "../names";
+import { catalogName, factsName, scopedCatalogName, scopedFactsName } from "../names";
 import type { ReportRunner, AggregateResult } from "../report";
 import { ExperimentFacts, fixtureRuns, hashFacts, normalizeFacts } from "./facts";
 import type { CaptureResult, RunContract } from "./facts";
@@ -52,12 +52,25 @@ export class ExperimentCatalog extends SmokeStore {
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS report_snapshots (id TEXT PRIMARY KEY, identity TEXT NOT NULL UNIQUE, record TEXT NOT NULL)");
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS report_latest (run_id TEXT PRIMARY KEY, snapshot_id TEXT NOT NULL)");
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS report_migrations (name TEXT PRIMARY KEY)");
-    new Jobs(ctx.storage).migrateLegacy();
+    ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS report_migration_progress (name TEXT PRIMARY KEY, last_id TEXT NOT NULL)");
+    if (new Jobs(ctx.storage).prepareMigration()) {
+      ctx.blockConcurrencyWhile(async () => {
+        if (await ctx.storage.getAlarm() === null) await ctx.storage.setAlarm(Date.now());
+      });
+    }
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS fixture_operations (operation_id TEXT PRIMARY KEY, input_digest TEXT NOT NULL, record TEXT NOT NULL, completed INTEGER NOT NULL DEFAULT 0)");
   }
   async submitReport(runId: string, actor: string, key: string) { const result = new Jobs(this.ctx.storage).submit(runId, actor, key); await this.ctx.storage.sync(); return result; }
   async reportJob(id: string) { return new Jobs(this.ctx.storage).get(id); }
-  async latestReport(runId: string) { return new Jobs(this.ctx.storage).latest(runId); }
+  async latestReport(runId: string) {
+    const jobs = new Jobs(this.ctx.storage);
+    return jobs.migrationPending()
+      ? { migrating: true as const }
+      : { migrating: false as const, snapshot: jobs.latest(runId) };
+  }
+  async alarm() {
+    if (new Jobs(this.ctx.storage).migrateLegacyBatch()) await this.ctx.storage.setAlarm(Date.now() + 100);
+  }
   async enqueueReports(time: number) { new Jobs(this.ctx.storage).enqueueCron(time); await this.ctx.storage.sync(); }
   async eligibleReports(limit: number) { return new Jobs(this.ctx.storage).eligible(limit); }
   async claimReport(id: string) { const job = new Jobs(this.ctx.storage).claim(id); await this.ctx.storage.sync(); return job; }
@@ -186,24 +199,43 @@ export class ExperimentCatalog extends SmokeStore {
 }
 
 export class Capture extends WorkerEntrypoint<Env, { producerId: string }> {
+  private async confirmedDraft(runId: string): Promise<DraftRun | null> {
+    const catalog = this.env.CATALOG.getByName(scopedCatalogName(this.env.CFLAG_PROJECT, this.env.CFLAG_ENVIRONMENT));
+    const draft = await catalog.getDraft(runId);
+    return draft?.publicationState === "confirmed" && draft.ledgerInitialized ? draft : null;
+  }
+
+  async conversionMetric(runId: string): Promise<string | null> {
+    if (!this.ctx.props?.producerId || !this.env.CFLAG_PRODUCERS.includes(this.ctx.props.producerId)) return null;
+    return (await this.confirmedDraft(runId))?.conversionEvent ?? null;
+  }
+
+  async testManagedAggregate(runId: string, asOfMs: number, maxSequence: number): Promise<AggregateResult> {
+    if (!this.env.CFLAG_TEST_FAULTS) return { ok: false, error: "unknown_run" };
+    if (!Number.isSafeInteger(asOfMs) || asOfMs < 0 || !Number.isSafeInteger(maxSequence) || maxSequence < 0) return { ok: false, error: "invalid" };
+    const run = await this.confirmedDraft(runId);
+    if (!run) return { ok: false, error: "unknown_run" };
+    const facts = this.env.FACTS.getByName(scopedFactsName(run.project, run.environment, run.runId));
+    return { ok: true, aggregate: await facts.aggregate(asOfMs, maxSequence) };
+  }
+
   async append(runId: string, input: unknown, interruptBeforeCommit = false, testReceiptTime?: number): Promise<CaptureResult> {
     const producerId = this.ctx.props?.producerId;
     if (!producerId || !this.env.CFLAG_PRODUCERS.includes(producerId)) return { ok: false, error: "unknown_run" };
     const fixture = this.env.CFLAG_POC_FIXTURES ? fixtureRuns.find((candidate) => candidate.runId === runId && candidate.project === this.env.CFLAG_PROJECT && candidate.environment === this.env.CFLAG_ENVIRONMENT) : undefined;
-    const catalog = this.env.CATALOG.getByName(`catalog/${this.env.CFLAG_PROJECT}/${this.env.CFLAG_ENVIRONMENT}`);
-    const draft = fixture ? null : await catalog.getDraft(runId);
-    if (!fixture && (!draft || draft.publicationState !== "confirmed" || !draft.ledgerInitialized)) return { ok: false, error: "unknown_run" };
-    const run: RunContract = fixture ?? factContract(draft!);
+    const draft = fixture ? null : await this.confirmedDraft(runId);
+    const run = fixture ?? (draft && factContract(draft));
+    if (!run) return { ok: false, error: "unknown_run" };
     const facts = normalizeFacts(input);
     if (!facts) return { ok: false, error: "invalid" };
     const events = await hashFacts(facts);
-    return await this.env.FACTS.getByName(`facts/${run.project}/${run.environment}/${run.runId}`).append(run, events, this.env.CFLAG_TEST_FAULTS && interruptBeforeCommit, producerId, !!fixture, this.env.CFLAG_TEST_FAULTS ? testReceiptTime : undefined);
+    return await this.env.FACTS.getByName(scopedFactsName(run.project, run.environment, run.runId)).append(run, events, this.env.CFLAG_TEST_FAULTS && interruptBeforeCommit, producerId, !!fixture, this.env.CFLAG_TEST_FAULTS ? testReceiptTime : undefined);
 
   }
 
   async testReport(action: string, id: string, token = "", value = 0) {
     if (!this.env.CFLAG_TEST_FAULTS) throw new Error("Test fixtures disabled");
-    const catalog = this.env.CATALOG.getByName(`catalog/${this.env.CFLAG_PROJECT}/${this.env.CFLAG_ENVIRONMENT}`);
+    const catalog = this.env.CATALOG.getByName(scopedCatalogName(this.env.CFLAG_PROJECT, this.env.CFLAG_ENVIRONMENT));
     if (action === "claim") return catalog.claimReport(id);
     if (action === "watermark") return catalog.updateReport(id, token, "watermark", value);
     if (action === "failure") return catalog.updateReport(id, token, "failure", null);
@@ -213,11 +245,11 @@ export class Capture extends WorkerEntrypoint<Env, { producerId: string }> {
 
   async setupFixture(runId: string): Promise<void> {
     if (!this.env.CFLAG_TEST_FAULTS) throw new Error("Test fixtures disabled");
-    const catalog = this.env.CATALOG.getByName(`catalog/${this.env.CFLAG_PROJECT}/${this.env.CFLAG_ENVIRONMENT}`);
+    const catalog = this.env.CATALOG.getByName(scopedCatalogName(this.env.CFLAG_PROJECT, this.env.CFLAG_ENVIRONMENT));
     const draft = await catalog.getDraft(runId);
     if (!draft || draft.publicationState !== "draft") throw new Error("Unknown draft");
     const run = factContract(draft);
-    const initialized = await this.env.FACTS.getByName(`facts/${run.project}/${run.environment}/${run.runId}`).initialize(run);
+    const initialized = await this.env.FACTS.getByName(scopedFactsName(run.project, run.environment, run.runId)).initialize(run);
     if (!initialized) throw new Error("Contract conflict");
     await catalog.confirmFixture(runId);
   }

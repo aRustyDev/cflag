@@ -1,6 +1,7 @@
 import type { AdminEnv, DraftRun } from "./admin";
 import type { ExperimentCatalog } from "./index";
 import type { RunContract } from "./facts";
+import { scopedFactsName } from "../names";
 
 function canonical(value: unknown): string {
   if (value === null || typeof value !== "object") return JSON.stringify(value);
@@ -47,7 +48,7 @@ export async function publish(env: AdminEnv, catalog: DurableObjectStub<Experime
   const token = claim.token;
   try {
     const facts = contract(claim.run);
-    const initialized = await env.FACTS.getByName(`facts/${facts.project}/${facts.environment}/${facts.runId}`).initialize(facts);
+    const initialized = await env.FACTS.getByName(scopedFactsName(facts.project, facts.environment, facts.runId)).initialize(facts);
     if (!initialized) return await catalog.finishPublish(run.runId, token, actor, key, "conflict");
     if (!await catalog.markLedgerInitialized(run.runId, token)) return { status: 503 };
     const base = local ? `${env.FLAGSHIP_TEST_ORIGIN}/cdn-cgi/local/explorer/api/flagship/apps/${encodeURIComponent(env.FLAGSHIP_APP_ID)}/flags` : `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(env.FLAGSHIP_ACCOUNT_ID)}/flagship/apps/${encodeURIComponent(env.FLAGSHIP_APP_ID)}/flags`;

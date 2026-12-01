@@ -121,9 +121,9 @@ try {
   assert.equal(await test("watermark", olderJob.jobId, { token: olderClaim.leaseToken, value: 0 }), true);
   assert.equal(await test("complete", olderJob.jobId, { token: olderClaim.leaseToken }), true);
   assert.deepEqual(await (await req(latestPath)).json(), firstSnapshot);
-  const makeOrdered = async (key, cutoff, watermark) => {
+  const makeOrdered = async (key, cutoff, watermark, phase = "interim") => {
     const job = await (await submit(run.runId, key)).json();
-    await patch(job.jobId, { asOfMs: cutoff });
+    await patch(job.jobId, { asOfMs: cutoff, phase });
     const claim = await test("claim", job.jobId);
     assert.equal(await test("watermark", job.jobId, { token: claim.leaseToken, value: watermark }), true);
     assert.equal(await test("complete", job.jobId, { token: claim.leaseToken }), true);
@@ -141,7 +141,21 @@ try {
   const finalClaim = await test("claim", finalJob.jobId);
   assert.equal(await test("watermark", finalJob.jobId, { token: finalClaim.leaseToken, value: 0 }), true);
   assert.equal(await test("complete", finalJob.jobId, { token: finalClaim.leaseToken }), true);
-  assert.equal((await (await req(latestPath)).json()).phase, "final");
+  const originalFinal = await (await req(latestPath)).json();
+  assert.equal(originalFinal.phase, "final");
+  // Simulate snapshots from previous and future deployments at identical final inputs.
+  const oldEngineId = originalFinal.snapshotId;
+  await query("UPDATE report_snapshots SET identity = json_set(identity, '$[2]', 'descriptive-v0'), record = json_set(record, '$.engineVersion', 'descriptive-v0') WHERE id = '" + oldEngineId + "'");
+  const refreshedId = await makeOrdered("engine-refresh", originalFinal.asOfMs, originalFinal.factWatermark, "final");
+  assert.notEqual(refreshedId, oldEngineId);
+  const refreshed = await (await req(latestPath)).json();
+  assert.equal(refreshed.engineVersion, "descriptive-v1");
+  assert.equal(refreshed.snapshotId, refreshedId);
+  assert.equal((await query("SELECT id FROM report_snapshots WHERE id = '" + oldEngineId + "'")).length, 1);
+  await query("INSERT INTO report_snapshots(id, identity, record) SELECT 'future-engine', json_set(identity, '$[2]', 'descriptive-v2'), json_set(record, '$.engineVersion', 'descriptive-v2', '$.snapshotId', 'future-engine') FROM report_snapshots WHERE id = '" + refreshedId + "'");
+  await query("UPDATE report_latest SET snapshot_id = 'future-engine' WHERE run_id = '" + run.runId + "'");
+  assert.equal(await makeOrdered("engine-rollback", originalFinal.asOfMs, originalFinal.factWatermark, "final"), refreshedId);
+  assert.equal((await (await req(latestPath)).json()).snapshotId, "future-engine");
   await stop();
   env.CFLAG_ENVIRONMENT = "foreign";
   await start();
@@ -156,7 +170,37 @@ try {
   await query("DELETE FROM report_snapshots");
   await query("DELETE FROM report_migrations");
   await query("UPDATE report_jobs SET record = json_remove(record, '$.snapshotId') WHERE json_extract(record, '$.state') = 'complete'");
+  await query(`WITH RECURSIVE numbers(n) AS (
+    SELECT 0 UNION ALL SELECT n + 1 FROM numbers WHERE n < 109
+  )
+  INSERT INTO report_jobs(id, record)
+  SELECT printf('!legacy-%03d', n), json_set(record, '$.jobId', printf('!legacy-%03d', n), '$.asOfMs', n)
+  FROM numbers CROSS JOIN report_jobs WHERE id = '${firstJob.jobId}' `);
+  await query("CREATE TRIGGER interrupt_legacy_batch BEFORE UPDATE ON report_jobs WHEN NEW.id = '!legacy-070' BEGIN SELECT RAISE(ABORT, 'fixture interruption'); END");
   await stop(); await start();
+
+  const until = async (condition) => {
+    const deadline = performance.now() + 20000;
+    do {
+      if (await condition()) return;
+      await delay(100);
+    } while (performance.now() < deadline);
+    assert.fail("Timed out waiting for report migration");
+  };
+  const migratedLegacyCount = async () => (await query("SELECT count(*) FROM report_jobs WHERE id LIKE '!legacy-%' AND json_extract(record, '$.snapshotId') IS NOT NULL"))[0][0];
+  const firstBatchCursor = () => query("SELECT last_id FROM report_migration_progress");
+  await until(async () => (await firstBatchCursor()).length === 1);
+  assert.deepEqual(await firstBatchCursor(), [["!legacy-049"]]);
+  assert.equal(await migratedLegacyCount(), 50);
+  assert.equal((await req("/v1/runs/" + run.runId)).status, 200);
+  assert.equal((await req(latestPath)).status, 503);
+  await stop(); await start();
+  assert.deepEqual(await firstBatchCursor(), [["!legacy-049"]]);
+  assert.equal(await migratedLegacyCount(), 50);
+  await query("DROP TRIGGER interrupt_legacy_batch");
+  await until(async () => (await query("SELECT name FROM report_migrations")).length === 1);
+  assert.deepEqual(await firstBatchCursor(), []);
+  assert.equal(await migratedLegacyCount(), 110);
   const migrated = await (await req(firstJob.statusUrl)).json();
   assert.equal(migrated.state, "complete");
   assert(migrated.snapshotId);
@@ -178,7 +222,7 @@ try {
   assert.equal((await query("SELECT id FROM report_snapshots")).length, migratedCount);
   await query("DROP TRIGGER reject_snapshot");
   assert.equal(await test("complete", rollbackJob.jobId, { token: rollbackClaim.leaseToken }), true);
-  const measuredResponse = await req("/v1/runs", "POST", { flagKey: "measured-run", startsAtMs: now - 180000, endsAtMs: now + 3600000, attributionMs: 60000, deliveryGraceMs: 1000, conversionEvent: "purchase" }, "measured");
+  const measuredResponse = await req("/v1/runs", "POST", { flagKey: "measured-run", startsAtMs: now - 900000, endsAtMs: now + 3600000, attributionMs: 60000, deliveryGraceMs: 1000, conversionEvent: "purchase" }, "measured");
   const measuredRun = await measuredResponse.json();
   assert.equal((await fetch(`${base}/__poc/setup-ledger`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ runId: measuredRun.runId }) })).status, 200);
   const exposure = (id, subjectKey, arm, occurredAtMs) => ({ schemaVersion: 1, eventId: id, subjectKey, arm, occurredAtMs, policyRevision: 1, kind: "exposure" });
@@ -250,9 +294,11 @@ try {
   await schedule(slot);
   assert.equal((await record(freshJob.jobId)).state, "complete");
   await schedule(slot);
-  const jobs = (await query("SELECT record FROM report_jobs WHERE dedupe_key IS NOT NULL")).map(row => JSON.parse(row[0]));
+  const jobs = (await query(`SELECT record FROM report_jobs WHERE dedupe_key = 'slot/${run.runId}/${run.revision}/${slot}' `)).map(row => JSON.parse(row[0]));
   assert.equal(jobs.length, 1);
   assert.equal(jobs[0].attempts, 1);
+  const measuredSlot = "slot/" + measuredRun.runId + "/" + measuredRun.revision + "/" + slot;
+  assert.equal((await query("SELECT id FROM report_jobs WHERE dedupe_key = '" + measuredSlot + "'")).length, 1);
   const future = Math.ceil(run.finalizeAtMs / 900000) * 900000;
   await schedule(future);
   await schedule(future + 900000);
@@ -278,6 +324,6 @@ try {
   assert.equal(closedJob.state, "complete");
   assert.equal(closedJob.watermark, 0);
   assert.equal(closedJob.phase, "final");
-  console.log("PASS durable jobs, cron deduplication, pinned inputs, lease fencing and retry limits");
+  console.log("PASS durable jobs, per-run Cron deduplication, engine precedence, resumable migration, pinned inputs, and retry limits");
 } catch (error) { console.error(output); throw error; }
 finally { await stop(); await rm(root, { recursive: true, force: true }); }

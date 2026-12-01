@@ -1,6 +1,6 @@
 import { WorkerEntrypoint } from "cloudflare:workers";
 import type { ExperimentCatalog, ExperimentFacts } from "../api";
-import { catalogName, factsName } from "../names";
+import { catalogName, factsName, scopedCatalogName, scopedFactsName } from "../names";
 import { fixtureRuns } from "../api/facts";
 import type { BinaryAggregateV1 } from "../api/facts";
 
@@ -15,7 +15,7 @@ interface Env {
 }
 
 async function runJob(env: Env, jobId: string): Promise<void> {
-  const catalog = env.CATALOG.getByName(`catalog/${env.CFLAG_PROJECT}/${env.CFLAG_ENVIRONMENT}`);
+  const catalog = env.CATALOG.getByName(scopedCatalogName(env.CFLAG_PROJECT, env.CFLAG_ENVIRONMENT));
   const job = await catalog.claimReport(jobId);
   if (!job || !job.leaseToken) return;
   const token = job.leaseToken;
@@ -23,10 +23,10 @@ async function runJob(env: Env, jobId: string): Promise<void> {
     const execute = async () => {
       let watermark = job.watermark;
       if (watermark === null) {
-        watermark = await env.FACTS.getByName(`facts/${env.CFLAG_PROJECT}/${env.CFLAG_ENVIRONMENT}/${job.runId}`).watermark(job.phase === "final");
+        watermark = await env.FACTS.getByName(scopedFactsName(env.CFLAG_PROJECT, env.CFLAG_ENVIRONMENT, job.runId)).watermark(job.phase === "final");
         if (!await catalog.updateReport(jobId, token, "watermark", watermark)) return;
       }
-      const aggregate = await env.FACTS.getByName(`facts/${env.CFLAG_PROJECT}/${env.CFLAG_ENVIRONMENT}/${job.runId}`).aggregate(job.asOfMs, watermark);
+      const aggregate = await env.FACTS.getByName(scopedFactsName(env.CFLAG_PROJECT, env.CFLAG_ENVIRONMENT, job.runId)).aggregate(job.asOfMs, watermark);
       await catalog.updateReport(jobId, token, "complete", aggregate);
     };
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -43,9 +43,8 @@ export class ReportRunner extends WorkerEntrypoint<Env> {
   async aggregate(runId: string, asOfMs: number, maxSequence: number): Promise<AggregateResult> {
     if (!Number.isSafeInteger(asOfMs) || asOfMs < 0 || !Number.isSafeInteger(maxSequence) || maxSequence < 0) return { ok: false as const, error: "invalid" as const };
     const fixture = this.env.CFLAG_POC_FIXTURES ? fixtureRuns.find((candidate) => candidate.runId === runId && candidate.project === this.env.CFLAG_PROJECT && candidate.environment === this.env.CFLAG_ENVIRONMENT) : undefined;
-    const run = fixture ?? await this.env.CATALOG.getByName(`catalog/${this.env.CFLAG_PROJECT}/${this.env.CFLAG_ENVIRONMENT}`).getDraft(runId);
-    if (!run || (!fixture && (!("publicationState" in run) || run.publicationState !== "confirmed" || !run.ledgerInitialized))) return { ok: false as const, error: "unknown_run" as const };
-    const aggregate = await this.env.FACTS.getByName(`facts/${run.project}/${run.environment}/${run.runId}`).aggregate(asOfMs, maxSequence);
+    if (!fixture) return { ok: false, error: "unknown_run" };
+    const aggregate = await this.env.FACTS.getByName(scopedFactsName(fixture.project, fixture.environment, fixture.runId)).aggregate(asOfMs, maxSequence);
     return { ok: true as const, aggregate };
   }
 
@@ -60,7 +59,7 @@ export class ReportRunner extends WorkerEntrypoint<Env> {
 // The marker supports the existing local topology smoke test.
 export default {
   async scheduled(controller: ScheduledController, env: Env): Promise<void> {
-    const catalog = env.CATALOG.getByName(`catalog/${env.CFLAG_PROJECT}/${env.CFLAG_ENVIRONMENT}`);
+    const catalog = env.CATALOG.getByName(scopedCatalogName(env.CFLAG_PROJECT, env.CFLAG_ENVIRONMENT));
     await catalog.enqueueReports(controller.scheduledTime);
     for (const jobId of await catalog.eligibleReports(20)) await runJob(env, jobId);
     await env.CATALOG.getByName(catalogName).writeMarker(JSON.stringify({

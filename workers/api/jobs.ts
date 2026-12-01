@@ -1,6 +1,6 @@
 import type { DraftRun } from "./admin";
 import type { BinaryAggregateV1 } from "./facts";
-import { ENGINE_VERSION, makeSnapshot, type ReportSnapshot } from "../report/results";
+import { ENGINE_VERSION, engineVersionOrder, makeSnapshot, type ReportSnapshot } from "../report/results";
 
 export interface ReportJob {
   jobId: string;
@@ -28,6 +28,17 @@ function createJob(run: DraftRun, trigger: ReportJob["trigger"], time: number): 
     attempts: 0, leaseToken: null, leaseUntilMs: 0, retryAtMs: 0, error: null, aggregate: null };
 }
 
+const SNAPSHOT_MIGRATION = "snapshots-v1";
+const MIGRATION_BATCH_SIZE = 50;
+
+function shouldAdvance(snapshot: ReportSnapshot, current: ReportSnapshot | null): boolean {
+  if (!current) return true;
+  if (snapshot.phase !== current.phase) return snapshot.phase === "final";
+  if (snapshot.asOfMs !== current.asOfMs) return snapshot.asOfMs > current.asOfMs;
+  if (snapshot.factWatermark !== current.factWatermark) return snapshot.factWatermark > current.factWatermark;
+  return engineVersionOrder(snapshot.engineVersion) > engineVersionOrder(current.engineVersion);
+}
+
 export class Jobs {
   constructor(private storage: DurableObjectStorage) {}
   private get sql() { return this.storage.sql; }
@@ -36,7 +47,13 @@ export class Jobs {
     return row ? JSON.parse(row.record) as ReportJob : null;
   }
   private save(job: ReportJob) { this.sql.exec("UPDATE report_jobs SET record = ? WHERE id = ?", JSON.stringify(job), job.jobId); }
-  get(id: string) { return this.read(id); }
+  get(id: string) {
+    return this.storage.transactionSync(() => {
+      const job = this.read(id);
+      if (job) this.backfillSnapshot(job);
+      return job;
+    });
+  }
   latest(runId: string): ReportSnapshot | null {
     const row = this.sql.exec<{ record: string }>(
       "SELECT s.record FROM report_latest l JOIN report_snapshots s ON s.id = l.snapshot_id WHERE l.run_id = ?", runId
@@ -53,25 +70,49 @@ export class Jobs {
     const snapshot = makeSnapshot(job, run, aggregate, prior?.id ?? crypto.randomUUID());
     if (prior && JSON.stringify(JSON.parse(prior.record)) !== JSON.stringify(snapshot)) throw new Error("Conflicting snapshot inputs");
     if (!prior) this.sql.exec("INSERT INTO report_snapshots(id, identity, record) VALUES (?, ?, ?)", snapshot.snapshotId, identity, JSON.stringify(snapshot));
-    const current = this.latest(job.runId);
-    if (!current || (snapshot.phase === "final" && current.phase !== "final") ||
-      (snapshot.phase === current.phase && (snapshot.asOfMs > current.asOfMs ||
-        (snapshot.asOfMs === current.asOfMs && snapshot.factWatermark > current.factWatermark)))) {
+    if (shouldAdvance(snapshot, this.latest(job.runId))) {
       this.sql.exec("INSERT INTO report_latest(run_id, snapshot_id) VALUES (?, ?) ON CONFLICT(run_id) DO UPDATE SET snapshot_id = excluded.snapshot_id", job.runId, snapshot.snapshotId);
     }
     return snapshot.snapshotId;
   }
-  migrateLegacy(): void {
-    this.storage.transactionSync(() => {
-      if (this.sql.exec("SELECT name FROM report_migrations WHERE name = 'snapshots-v1'").toArray().length) return;
-      const rows = this.sql.exec<{ record: string }>("SELECT record FROM report_jobs").toArray();
-      for (const row of rows) {
-        const job = JSON.parse(row.record) as ReportJob;
-        if (job.state !== "complete" || !job.aggregate || job.watermark === null || job.snapshotId) continue;
-        job.snapshotId = this.saveSnapshot(job, job.aggregate);
-        this.save(job);
+  private backfillSnapshot(job: ReportJob) {
+    if (job.state !== "complete" || !job.aggregate || job.watermark === null || job.snapshotId) return;
+    job.snapshotId = this.saveSnapshot(job, job.aggregate);
+    this.save(job);
+  }
+  migrationPending(): boolean {
+    return !this.sql.exec("SELECT name FROM report_migrations WHERE name = ?", SNAPSHOT_MIGRATION).toArray().length;
+  }
+  private finishMigration() {
+    this.sql.exec("INSERT INTO report_migrations(name) VALUES (?)", SNAPSHOT_MIGRATION);
+    this.sql.exec("DELETE FROM report_migration_progress WHERE name = ?", SNAPSHOT_MIGRATION);
+  }
+  prepareMigration(): boolean {
+    if (!this.migrationPending()) return false;
+    if (this.sql.exec("SELECT id FROM report_jobs LIMIT 1").toArray().length) return true;
+    this.finishMigration();
+    return false;
+  }
+  migrateLegacyBatch(): boolean {
+    return this.storage.transactionSync(() => {
+      if (!this.migrationPending()) return false;
+      const progress = this.sql.exec<{ last_id: string }>(
+        "SELECT last_id FROM report_migration_progress WHERE name = ?", SNAPSHOT_MIGRATION
+      ).toArray()[0];
+      const rows = this.sql.exec<{ id: string; record: string }>(
+        "SELECT id, record FROM report_jobs WHERE id > ? ORDER BY id LIMIT ?",
+        progress?.last_id ?? "", MIGRATION_BATCH_SIZE
+      ).toArray();
+      for (const row of rows) this.backfillSnapshot(JSON.parse(row.record) as ReportJob);
+      if (rows.length < MIGRATION_BATCH_SIZE) {
+        this.finishMigration();
+        return false;
       }
-      this.sql.exec("INSERT INTO report_migrations(name) VALUES ('snapshots-v1')");
+      this.sql.exec(
+        "INSERT INTO report_migration_progress(name, last_id) VALUES (?, ?) ON CONFLICT(name) DO UPDATE SET last_id = excluded.last_id",
+        SNAPSHOT_MIGRATION, rows[rows.length - 1].id
+      );
+      return true;
     });
   }
   submit(runId: string, actor: string, key: string) {

@@ -7,7 +7,7 @@ import { setTimeout as delay } from "node:timers/promises";
 
 const root = await mkdtemp(join(tmpdir(), "cflag-topology-"));
 const url = "http://127.0.0.1:18787/__poc/smoke";
-const env = { ...process.env };
+const env = { ...process.env, CFLAG_TEST_FAULTS: "0" };
 for (const key of Object.keys(env)) {
   if (key.startsWith("CLOUDFLARE_") || key.startsWith("CF_API_")) delete env[key];
 }
@@ -81,8 +81,7 @@ try {
     method: "POST", headers: { "content-type": "application/json" },
     body: JSON.stringify({ runId: "poc-full", fault: "before_commit", events: [{ schemaVersion: 1, eventId: "fault-disabled", occurredAtMs: Date.now(), kind: "exposure", subjectKey: "synthetic", policyRevision: 1, arm: "control" }] }),
   });
-  assert.equal(normalCapture.status, 200);
-  assert.equal((await normalCapture.json()).inserted, 1);
+  assert.equal(normalCapture.status, 404);
   console.log("PASS scoped DO bindings, fixture isolation and disabled fault injection");
   const scheduledTime = 1800000000000;
   const cron = "*/15 * * * *";

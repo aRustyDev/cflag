@@ -48,7 +48,7 @@ try {
   const setup = await fetch(`${base}/__poc/setup-ledger`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ runId: run.runId }) });
   assert.equal(setup.status, 200);
   const aggregate = async (cutoff, watermark) => {
-    const response = await fetch(`${base}/__poc/aggregate`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ runId: run.runId, asOfMs: cutoff, maxSequence: watermark }) });
+    const response = await fetch(`${base}/__poc/managed-aggregate`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ runId: run.runId, asOfMs: cutoff, maxSequence: watermark }) });
     assert.equal(response.status, 200, await response.clone().text());
     return (await response.json()).aggregate;
   };

@@ -4,6 +4,11 @@ import type { ReportJob } from "../api/jobs";
 
 export const ENGINE_VERSION = "descriptive-v1";
 
+export function engineVersionOrder(version: string): number {
+  const match = /^descriptive-v([0-9]+)$/.exec(version);
+  return match ? Number(match[1]) : -1;
+}
+
 export function makeSnapshot(job: ReportJob, run: DraftRun, aggregate: BinaryAggregateV1, snapshotId: string) {
   const arm = (counts: BinaryAggregateV1["control"]) => ({
     ...counts, immature: counts.assigned - counts.mature,

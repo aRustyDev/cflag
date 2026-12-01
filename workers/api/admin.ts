@@ -1,8 +1,9 @@
-import { createRemoteJWKSet, createLocalJWKSet, jwtVerify, type JSONWebKeySet } from "jose";
+import { createRemoteJWKSet, createLocalJWKSet, customFetch, errors, jwtVerify, type JSONWebKeySet } from "jose";
 import { factContract, type ExperimentCatalog } from "./index";
 import type { ExperimentFacts } from "./facts";
 import { publish } from "./publish";
 import type { ReportRunner } from "../report";
+import { scopedCatalogName } from "../names";
 
 export interface AdminEnv {
   CATALOG: DurableObjectNamespace<ExperimentCatalog>;
@@ -59,7 +60,8 @@ function normalize(value: unknown): DraftInput | null {
     deliveryGraceMs: body.deliveryGraceMs ?? 3600000,
     minMaturePerArm: body.minMaturePerArm ?? 100,
   };
-  if (typeof input.flagKey !== "string" || !input.flagKey.trim() || typeof input.conversionEvent !== "string" || !input.conversionEvent.trim()) return null;
+  if (typeof input.flagKey !== "string" || !input.flagKey || input.flagKey.length > 64 || /[^A-Za-z0-9_-]/.test(input.flagKey)) return null;
+  if (typeof input.conversionEvent !== "string" || !input.conversionEvent.trim()) return null;
   if (![input.startsAtMs, input.endsAtMs, input.coveragePct, input.attributionMs, input.deliveryGraceMs, input.minMaturePerArm].every(Number.isSafeInteger)) return null;
   const run = input as DraftInput;
   if (run.startsAtMs < 0 || run.endsAtMs <= run.startsAtMs || run.attributionMs <= 0 || run.deliveryGraceMs <= 0 || run.minMaturePerArm <= 0 || run.coveragePct < 2 || run.coveragePct > 100 || run.coveragePct % 2 !== 0) return null;
@@ -71,20 +73,53 @@ function reply(data: unknown, status: number): Response {
   return Response.json(data, { status, headers: { "Cache-Control": "no-store" } });
 }
 
+const issuerKeys = new Map<string, ReturnType<typeof createRemoteJWKSet>>();
+
+class SigningKeysUnavailable extends Error {}
+
+function accessKeys(issuer: string) {
+  let resolver = issuerKeys.get(issuer);
+  if (!resolver) {
+    resolver = createRemoteJWKSet(new URL("/cdn-cgi/access/certs", issuer), {
+      [customFetch]: async (url, options) => {
+        try {
+          const response = await fetch(url, options);
+          if (response.status !== 200) throw new Error("Signing key endpoint unavailable");
+          return response;
+        } catch (cause) {
+          throw new SigningKeysUnavailable("Could not fetch Access signing keys", { cause });
+        }
+      },
+    });
+    issuerKeys.set(issuer, resolver);
+  }
+  return resolver;
+}
+
 export async function handleAdmin(request: Request, env: AdminEnv, ctx: ExecutionContext): Promise<Response> {
   let actor: string;
+  const localKeys = env.CFLAG_TEST_FAULTS && env.CFLAG_TEST_JWKS;
   try {
     if (!env.ACCESS_ISSUER || !env.ACCESS_AUDIENCE || !env.CFLAG_PROJECT || !env.CFLAG_ENVIRONMENT) throw new Error("Missing configuration");
     const token = request.headers.get("Cf-Access-Jwt-Assertion");
     if (!token) throw new Error("Missing assertion");
-    const keys = env.CFLAG_TEST_FAULTS && env.CFLAG_TEST_JWKS ? createLocalJWKSet(env.CFLAG_TEST_JWKS) : createRemoteJWKSet(new URL("/cdn-cgi/access/certs", env.ACCESS_ISSUER));
+    const keys = localKeys ? createLocalJWKSet(localKeys) : accessKeys(env.ACCESS_ISSUER);
     const verified = await jwtVerify(token, keys, { issuer: env.ACCESS_ISSUER, audience: env.ACCESS_AUDIENCE, algorithms: ["RS256"], requiredClaims: ["sub", "exp"] });
-    if (!verified.payload.sub) throw new Error("Missing subject");
-    actor = verified.payload.sub;
-  } catch { return reply({ error: "unauthorized" }, 401); }
+    const { sub, common_name: clientId, type } = verified.payload;
+    // Preserve existing user idempotency keys and reserve a separate namespace for services.
+    if (sub && !sub.startsWith("service:")) actor = sub;
+    else if (sub === "" && type === "app" && typeof clientId === "string" && clientId.trim()) actor = "service:" + clientId;
+    else return reply({ error: "unauthorized" }, 401);
+  } catch (error) {
+    if (!localKeys && (error instanceof SigningKeysUnavailable || error instanceof errors.JWKSTimeout ||
+      error instanceof errors.JWKSInvalid || (error instanceof errors.JOSEError && error.code === "ERR_JOSE_GENERIC"))) {
+      return reply({ error: "access_keys_unavailable" }, 503);
+    }
+    return reply({ error: "unauthorized" }, 401);
+  }
 
   const path = new URL(request.url).pathname;
-  const catalog = env.CATALOG.getByName(`catalog/${env.CFLAG_PROJECT}/${env.CFLAG_ENVIRONMENT}`);
+  const catalog = env.CATALOG.getByName(scopedCatalogName(env.CFLAG_PROJECT, env.CFLAG_ENVIRONMENT));
   if (request.method === "POST" && path === "/v1/runs") {
     const key = request.headers.get("Idempotency-Key");
     if (!key || key.length > 255) return reply({ error: "invalid_idempotency_key" }, 400);
@@ -124,8 +159,9 @@ export async function handleAdmin(request: Request, env: AdminEnv, ctx: Executio
   if (request.method === "GET" && latestMatch) {
     const run = await catalog.getDraft(latestMatch[1]);
     if (!run) return reply({ error: "not_found" }, 404);
-    const snapshot = await catalog.latestReport(run.runId);
-    return snapshot ? reply(snapshot, 200) : reply({ error: "report_not_ready" }, 404);
+    const result = await catalog.latestReport(run.runId);
+    if (result.migrating) return reply({ error: "report_migrating" }, 503);
+    return result.snapshot ? reply(result.snapshot, 200) : reply({ error: "report_not_ready" }, 404);
   }
   const publishMatch = /^\/v1\/runs\/([^/]+)\/publish$/.exec(path);
   if (request.method === "POST" && publishMatch) {

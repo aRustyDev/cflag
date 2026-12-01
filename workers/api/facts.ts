@@ -10,7 +10,7 @@ export type Fact = {
 } & ({ kind: "exposure"; arm: "control" | "treatment" } | { kind: "outcome"; conversionEvent: string });
 
 export type CommitReceipt = { producerId: string; eventId: string; sequence: number };
-export type CaptureResult = { ok: true; inserted: number; duplicates: number; receipts: CommitReceipt[] } | { ok: false; error: "invalid" | "unknown_run" | "conflict" };
+export type CaptureResult = { ok: true; inserted: number; duplicates: number; receipts: CommitReceipt[] } | { ok: false; error: "invalid" | "unknown_run" | "conflict"; reason?: "outside_outcome_window" | "delivery_closed" };
 export const fixtureRuns = Object.values(runs).map((run) => ({
   ...run, project: "cflag", environment: "local", conversionEvent: "converted",
   attributionMs: 86400000, deliveryGraceMs: 3600000,
@@ -155,7 +155,9 @@ export class ExperimentFacts extends DurableObject {
             continue;
           }
           const end = fact.kind === "exposure" ? run.endsAtMs : run.endsAtMs + run.attributionMs;
-          if (fact.policyRevision !== run.policyRevision || fact.occurredAtMs < run.startsAtMs || fact.occurredAtMs >= end || (fact.kind === "outcome" && fact.conversionEvent !== run.conversionEvent) || receiptTime >= run.endsAtMs + run.attributionMs + run.deliveryGraceMs) throw new Error("invalid");
+          if (fact.kind === "outcome" && fact.occurredAtMs >= end) throw new Error("outside_outcome_window");
+          if (receiptTime >= run.endsAtMs + run.attributionMs + run.deliveryGraceMs) throw new Error("delivery_closed");
+          if (fact.policyRevision !== run.policyRevision || fact.occurredAtMs < run.startsAtMs || fact.occurredAtMs >= end || (fact.kind === "outcome" && fact.conversionEvent !== run.conversionEvent)) throw new Error("invalid");
           this.ctx.storage.sql.exec("INSERT INTO facts(producer_id,event_id,schema_version,kind,subject_key,occurred_at_ms,received_at_ms,policy_revision,arm,conversion_event,digest) VALUES(?,?,?,?,?,?,?,?,?,?,?)", producerId, fact.eventId, fact.schemaVersion, fact.kind, fact.subjectKey, fact.occurredAtMs, receiptTime, fact.policyRevision, fact.kind === "exposure" ? fact.arm : null, fact.kind === "outcome" ? fact.conversionEvent : null, digest);
           inserted++;
           const sequence = this.ctx.storage.sql.exec<{ seq: number }>("SELECT last_insert_rowid() AS seq").one().seq;
@@ -167,6 +169,9 @@ export class ExperimentFacts extends DurableObject {
       await this.ctx.storage.sync();
       return { ok: true, ...counts };
     } catch (error) {
+      if (error instanceof Error && (error.message === "outside_outcome_window" || error.message === "delivery_closed")) {
+        return { ok: false, error: "invalid", reason: error.message };
+      }
       if (error instanceof Error && (error.message === "conflict" || error.message === "invalid")) return { ok: false, error: error.message };
       throw error;
     }
