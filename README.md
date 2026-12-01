@@ -20,3 +20,5 @@ Run `npm run smoke:capture` to verify acknowledged fact writes, retry behavior, 
 Run `npm run smoke:aggregate` to verify fixed-cutoff report aggregation and watermarks.
 
 Run `npm run smoke:e2e` to verify Flagship assignment, acknowledged capture, conversion, retry, and reporting together.
+
+Local topology verification uses Node 24.22.0, npm 11.19.1, cf 1.0.0-rc.7, Cloudflare Vite plugin 2.0.0-rc.7, Miniflare 5.20261127.1-beta, TypeScript 5.9.3, and compatibility date 2026-11-30. The fixture binds local `FLAGS` and the named `Capture` service. The API owns separate SQLite `ExperimentCatalog` and `ExperimentFacts` namespaces and binds the named private `ReportRunner`, which also binds both namespaces. All workers use isolated local state with remote bindings disabled. The topology smoke test invokes the report scheduled handler through Local Explorer with a fixed timestamp and checks an unseeded Flagship store.
