@@ -20,8 +20,13 @@ export async function fixtureAction(request: Request, env: Env, kind: "experienc
   if (kind === "experience") {
     if (!("userId" in input) || typeof input.userId !== "string" || !input.userId || !("coveragePct" in input) || (input.coveragePct !== 40 && input.coveragePct !== 100)) return new Response("Invalid experience", { status: 400 });
     digest = await inputDigest([kind, input.userId, input.coveragePct]);
-    const decision = await assign(env.FLAGS, input.userId, input.coveragePct);
-    proposed = { kind, decision, eventId: JSON.stringify([operationId, decision.enrollment?.runId ?? "baseline", "exposure"]), occurredAtMs: Date.now() };
+    const existing = await env.CFLAG_CAPTURE.getFixtureOperation(operationId);
+    if (existing) {
+      proposed = JSON.parse(existing.record) as Operation;
+    } else {
+      const decision = await assign(env.FLAGS, input.userId, input.coveragePct);
+      proposed = { kind, decision, eventId: JSON.stringify([operationId, decision.enrollment?.runId ?? "baseline", "exposure"]), occurredAtMs: Date.now() };
+    }
   } else {
     if (!("experienceOperationId" in input) || typeof input.experienceOperationId !== "string" || !input.experienceOperationId) return new Response("Invalid conversion", { status: 400 });
     digest = await inputDigest([kind, input.experienceOperationId]);
