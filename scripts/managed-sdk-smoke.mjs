@@ -16,7 +16,7 @@ const audience = "fixture-audience";
 const sign = async (claims = {}) => new SignJWT(claims).setProtectedHeader({ alg: "RS256", kid: "fixture-key" }).setIssuer(issuer).setAudience(audience).setSubject("fixture-operator").setExpirationTime("1h").sign(privateKey);
 const token = await sign();
 const base = "http://127.0.0.1:18794";
-const env = { ...process.env, CFLAG_TEST_FAULTS: "1", CFLAG_POC_FIXTURES: "0", FLAGSHIP_APP_ID: "0000000000000000000000000000cf34", FLAGSHIP_TEST_ORIGIN: "http://127.0.0.1:18795", CFLAG_STATE_DIR: join(root, "state"), CLOUDFLARE_DEV_REGISTRY_PATH: join(root, "registry"), CFLAG_SUBJECT_SECRET: "synthetic-secret", CFLAG_PROJECT: "cflag", CFLAG_ENVIRONMENT: "local", ACCESS_ISSUER: issuer, ACCESS_AUDIENCE: audience, CFLAG_TEST_JWKS: JSON.stringify({ keys: [jwk] }) };
+const env = { ...process.env, CFLAG_ADMIN_ACTORS: JSON.stringify(["fixture-operator", "service:fixture-operator"]), CFLAG_TEST_FAULTS: "1", CFLAG_POC_FIXTURES: "0", FLAGSHIP_APP_ID: "0000000000000000000000000000cf34", FLAGSHIP_TEST_ORIGIN: "http://127.0.0.1:18795", CFLAG_STATE_DIR: join(root, "state"), CLOUDFLARE_DEV_REGISTRY_PATH: join(root, "registry"), CFLAG_SUBJECT_SECRET: "synthetic-secret", CFLAG_PROJECT: "cflag", CFLAG_ENVIRONMENT: "local", ACCESS_ISSUER: issuer, ACCESS_AUDIENCE: audience, CFLAG_TEST_JWKS: JSON.stringify({ keys: [jwk] }) };
 let server;
 let output = "";
 let launch = 0;
@@ -27,7 +27,7 @@ async function start() {
   server.stderr.on("data", (chunk) => output += chunk);
   for (let attempt = 0; attempt < 120; attempt++) {
     if (server.exitCode !== null) throw new Error(`Server exited: ${output}`);
-    try { if ((await fetch(`${base}/__poc/smoke`)).ok) return; } catch {}
+    try { if ((await fetch(`${base}/__ready`)).status === 404) return; } catch {}
     await delay(500);
   }
   throw new Error(`Server did not start: ${output}`);

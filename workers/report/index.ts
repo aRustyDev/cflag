@@ -12,6 +12,7 @@ interface Env {
   CFLAG_PROJECT: string;
   CFLAG_ENVIRONMENT: string;
   CFLAG_POC_FIXTURES: boolean;
+  CFLAG_TEST_FAULTS: boolean;
 }
 
 async function runJob(env: Env, jobId: string): Promise<void> {
@@ -49,6 +50,7 @@ export class ReportRunner extends WorkerEntrypoint<Env> {
   }
 
   async readSmoke() {
+    if (!this.env.CFLAG_POC_FIXTURES && !this.env.CFLAG_TEST_FAULTS) throw new Error("Fixture disabled");
     return {
       catalog: await this.env.CATALOG.getByName(catalogName).readMarker(),
       facts: await this.env.FACTS.getByName(factsName).readMarker(),
@@ -62,6 +64,7 @@ export default {
     const catalog = env.CATALOG.getByName(scopedCatalogName(env.CFLAG_PROJECT, env.CFLAG_ENVIRONMENT));
     await catalog.enqueueReports(controller.scheduledTime);
     for (const jobId of await catalog.eligibleReports(20)) await runJob(env, jobId);
+    if (!env.CFLAG_POC_FIXTURES && !env.CFLAG_TEST_FAULTS) return;
     await env.CATALOG.getByName(catalogName).writeMarker(JSON.stringify({
       cron: controller.cron,
       scheduledTime: controller.scheduledTime,

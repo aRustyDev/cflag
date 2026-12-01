@@ -47,6 +47,7 @@ export class ExperimentCatalog extends SmokeStore {
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS runs (id TEXT PRIMARY KEY, flag_key TEXT NOT NULL UNIQUE, record TEXT NOT NULL)");
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS api_idempotency (actor TEXT NOT NULL, action TEXT NOT NULL, request_key TEXT NOT NULL, digest TEXT NOT NULL, response TEXT NOT NULL, PRIMARY KEY(actor, action, request_key))");
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS publish_intents (run_id TEXT PRIMARY KEY, definition TEXT NOT NULL, digest TEXT NOT NULL, app_id TEXT NOT NULL, lease_token TEXT, lease_until INTEGER NOT NULL DEFAULT 0, failure TEXT)");
+    ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS admin_audit (id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL, actor TEXT NOT NULL, request_key TEXT NOT NULL, revision INTEGER NOT NULL, action TEXT NOT NULL, at_ms INTEGER NOT NULL)");
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS publish_audit (id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL, actor TEXT NOT NULL, request_key TEXT NOT NULL, revision INTEGER NOT NULL, state TEXT NOT NULL, at_ms INTEGER NOT NULL)");
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS report_jobs (id TEXT PRIMARY KEY, dedupe_key TEXT UNIQUE, record TEXT NOT NULL)");
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS report_snapshots (id TEXT PRIMARY KEY, identity TEXT NOT NULL UNIQUE, record TEXT NOT NULL)");
@@ -83,6 +84,7 @@ export class ExperimentCatalog extends SmokeStore {
       if (sql.exec("SELECT id FROM runs WHERE flag_key = ?", run.flagKey).toArray().length) return { status: 409 };
       const response = JSON.stringify(run);
       sql.exec("INSERT INTO runs (id, flag_key, record) VALUES (?, ?, ?)", run.runId, run.flagKey, response);
+      sql.exec("INSERT INTO admin_audit(run_id, actor, request_key, revision, action, at_ms) VALUES (?, ?, ?, ?, ?, ?)", run.runId, actor, key, run.revision, "create-draft", Date.now());
       sql.exec("INSERT INTO api_idempotency (actor, action, request_key, digest, response) VALUES (?, 'create-draft', ?, ?, ?)", actor, key, digest, response);
       return { status: 201, run };
     });
@@ -199,7 +201,7 @@ export class ExperimentCatalog extends SmokeStore {
 }
 
 export class Capture extends WorkerEntrypoint<Env, { producerId: string }> {
-  private async confirmedDraft(runId: string): Promise<DraftRun | null> {
+  async #confirmedDraft(runId: string): Promise<DraftRun | null> {
     const catalog = this.env.CATALOG.getByName(scopedCatalogName(this.env.CFLAG_PROJECT, this.env.CFLAG_ENVIRONMENT));
     const draft = await catalog.getDraft(runId);
     return draft?.publicationState === "confirmed" && draft.ledgerInitialized ? draft : null;
@@ -207,13 +209,13 @@ export class Capture extends WorkerEntrypoint<Env, { producerId: string }> {
 
   async conversionMetric(runId: string): Promise<string | null> {
     if (!this.ctx.props?.producerId || !this.env.CFLAG_PRODUCERS.includes(this.ctx.props.producerId)) return null;
-    return (await this.confirmedDraft(runId))?.conversionEvent ?? null;
+    return (await this.#confirmedDraft(runId))?.conversionEvent ?? null;
   }
 
   async testManagedAggregate(runId: string, asOfMs: number, maxSequence: number): Promise<AggregateResult> {
     if (!this.env.CFLAG_TEST_FAULTS) return { ok: false, error: "unknown_run" };
     if (!Number.isSafeInteger(asOfMs) || asOfMs < 0 || !Number.isSafeInteger(maxSequence) || maxSequence < 0) return { ok: false, error: "invalid" };
-    const run = await this.confirmedDraft(runId);
+    const run = await this.#confirmedDraft(runId);
     if (!run) return { ok: false, error: "unknown_run" };
     const facts = this.env.FACTS.getByName(scopedFactsName(run.project, run.environment, run.runId));
     return { ok: true, aggregate: await facts.aggregate(asOfMs, maxSequence) };
@@ -223,7 +225,7 @@ export class Capture extends WorkerEntrypoint<Env, { producerId: string }> {
     const producerId = this.ctx.props?.producerId;
     if (!producerId || !this.env.CFLAG_PRODUCERS.includes(producerId)) return { ok: false, error: "unknown_run" };
     const fixture = this.env.CFLAG_POC_FIXTURES ? fixtureRuns.find((candidate) => candidate.runId === runId && candidate.project === this.env.CFLAG_PROJECT && candidate.environment === this.env.CFLAG_ENVIRONMENT) : undefined;
-    const draft = fixture ? null : await this.confirmedDraft(runId);
+    const draft = fixture ? null : await this.#confirmedDraft(runId);
     const run = fixture ?? (draft && factContract(draft));
     if (!run) return { ok: false, error: "unknown_run" };
     const facts = normalizeFacts(input);
@@ -255,25 +257,31 @@ export class Capture extends WorkerEntrypoint<Env, { producerId: string }> {
   }
 
   async reserveFixtureOperation(operationId: string, inputDigest: string, record: string): Promise<Reservation> {
+    if (!this.env.CFLAG_POC_FIXTURES && !this.env.CFLAG_TEST_FAULTS) throw new Error("Fixture disabled");
     return await this.env.CATALOG.getByName(catalogName).reserveOperation(operationId, inputDigest, record);
   }
   async getFixtureOperation(operationId: string): Promise<StoredOperation | null> {
+    if (!this.env.CFLAG_POC_FIXTURES && !this.env.CFLAG_TEST_FAULTS) throw new Error("Fixture disabled");
     return await this.env.CATALOG.getByName(catalogName).getOperation(operationId);
   }
   async completeFixtureOperation(operationId: string) {
+    if (!this.env.CFLAG_POC_FIXTURES && !this.env.CFLAG_TEST_FAULTS) throw new Error("Fixture disabled");
     return this.env.CATALOG.getByName(catalogName).completeOperation(operationId);
   }
 
   async aggregateSmoke(runId: string, asOfMs: number, maxSequence: number): Promise<AggregateResult> {
+    if (!this.env.CFLAG_POC_FIXTURES && !this.env.CFLAG_TEST_FAULTS) return { ok: false, error: "unknown_run" };
     return await this.env.REPORT_RUNNER.aggregate(runId, asOfMs, maxSequence);
   }
 
   async writeSmoke(marker: string) {
+    if (!this.env.CFLAG_POC_FIXTURES && !this.env.CFLAG_TEST_FAULTS) throw new Error("Fixture disabled");
     await this.env.CATALOG.getByName(catalogName).writeMarker(marker);
     await this.env.FACTS.getByName(factsName).writeMarker(marker);
   }
 
   async readSmoke() {
+    if (!this.env.CFLAG_POC_FIXTURES && !this.env.CFLAG_TEST_FAULTS) throw new Error("Fixture disabled");
     const catalog = await this.env.CATALOG.getByName(catalogName).readMarker();
     const facts = await this.env.FACTS.getByName(factsName).readMarker();
     const report = await this.env.REPORT_RUNNER.readSmoke();

@@ -24,7 +24,7 @@ const audience = "fixture-audience";
 const sign = async (claims = {}, subject = "fixture-operator", aud = audience) => new SignJWT(claims).setProtectedHeader({ alg: "RS256", kid: "fixture-key" }).setIssuer(issuer).setAudience(aud).setSubject(subject).setExpirationTime("1h").sign(privateKey);
 const token = await sign();
 const base = "http://127.0.0.1:18788";
-const env = { ...process.env, CFLAG_TEST_FAULTS: "0", CFLAG_STATE_DIR: join(root, "state"), CLOUDFLARE_DEV_REGISTRY_PATH: join(root, "registry"), CFLAG_PROJECT: "cflag", CFLAG_ENVIRONMENT: "local", ACCESS_ISSUER: issuer, ACCESS_AUDIENCE: audience, CFLAG_TEST_JWKS: JSON.stringify({ keys: [jwk] }) };
+const env = { ...process.env, CFLAG_ADMIN_ACTORS: JSON.stringify(["fixture-operator", "service:fixture-operator"]), CFLAG_TEST_FAULTS: "0", CFLAG_STATE_DIR: join(root, "state"), CLOUDFLARE_DEV_REGISTRY_PATH: join(root, "registry"), CFLAG_PROJECT: "cflag", CFLAG_ENVIRONMENT: "local", ACCESS_ISSUER: issuer, ACCESS_AUDIENCE: audience, CFLAG_TEST_JWKS: JSON.stringify({ keys: [jwk] }) };
 let server;
 let output = "";
 async function start() {
@@ -70,6 +70,30 @@ try {
   assert.equal(run.publicationState, "draft");
   assert.equal(run.confirmedPolicy, null);
   assert.deepEqual(await (await req(`/v1/runs/${run.runId}`)).json(), run);
+  const { privateKey: forgedKey } = await generateKeyPair("RS256");
+  const forged = await new SignJWT({}).setProtectedHeader({ alg: "RS256", kid: "fixture-key" }).setIssuer(issuer).setAudience(audience).setSubject("fixture-operator").setExpirationTime("1h").sign(forgedKey);
+  assert.equal((await req(`/v1/runs/${run.runId}`, "GET", undefined, "x", forged)).status, 401);
+  const wrongIssuer = await new SignJWT({}).setProtectedHeader({ alg: "RS256", kid: "fixture-key" }).setIssuer("https://wrong.example").setAudience(audience).setSubject("fixture-operator").setExpirationTime("1h").sign(privateKey);
+  assert.equal((await req(`/v1/runs/${run.runId}`, "GET", undefined, "x", wrongIssuer)).status, 401);
+  const foreignToken = await sign({}, "foreign-operator");
+  const captureToken = await sign({ type: "app", common_name: "capture-only" }, "");
+  for (const denied of [foreignToken, captureToken]) {
+    assert.equal((await req(`/v1/runs/${run.runId}`, "GET", undefined, "x", denied)).status, 403);
+    assert.equal((await req("/v1/runs", "POST", { ...input, flagKey: "denied-draft" }, "denied", denied)).status, 403);
+    assert.equal((await req(`/v1/runs/${run.runId}/publish`, "POST", { expectedRevision: 1 }, "denied-publish", denied)).status, 403);
+  }
+  const browserHeaders = { "Cf-Access-Jwt-Assertion": token, "Idempotency-Key": "csrf", "content-type": "application/json", "Cookie": "CF_Authorization=example" };
+  for (const origin of [undefined, "https://foreign.example"]) {
+    const headers = { ...browserHeaders, ...(origin ? { Origin: origin } : {}) };
+    const response = await fetch(base + "/v1/runs", { method: "POST", headers, body: JSON.stringify({ ...input, flagKey: "csrf-denied" }) });
+    assert.equal(response.status, 403);
+    assert.equal(response.headers.get("cache-control"), "no-store");
+  }
+  const sameOrigin = await fetch(base + "/v1/runs", { method: "POST", headers: { ...browserHeaders, Origin: base }, body: JSON.stringify({ ...input, flagKey: "csrf-allowed" }) });
+  assert.equal(sameOrigin.status, 201);
+  const auditResponse = await fetch(`${base}/cdn-cgi/local/explorer/api/workers/durable_objects/namespaces/cflag-api-ExperimentCatalog/query`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ durable_object_name: "catalog/cflag/local", queries: [{ sql: "SELECT actor, action FROM admin_audit ORDER BY id" }] }) });
+  const audit = (await auditResponse.json()).result[0].rows;
+  assert.deepEqual(audit, [["fixture-operator", "create-draft"], ["fixture-operator", "create-draft"]]);
   assert.equal(keyFetches, 2);
   keyEndpointAvailable = false;
   assert.deepEqual(await (await req("/v1/runs/" + run.runId)).json(), run);
@@ -87,6 +111,8 @@ try {
   const serviceClaims = { type: "app", common_name: "fixture-operator" };
   const serviceToken = await sign(serviceClaims, "");
   const serviceInput = { ...input, flagKey: "service-draft" };
+  const serviceCookie = await fetch(base + "/v1/runs", { method: "POST", headers: { "Cf-Access-Jwt-Assertion": serviceToken, "Idempotency-Key": "service-cookie", "content-type": "application/json", "Cookie": "CF_Authorization=example" }, body: JSON.stringify({ ...input, flagKey: "service-cookie-draft" }) });
+  assert.equal(serviceCookie.status, 201);
   const service = await req("/v1/runs", "POST", serviceInput, "draft-key", serviceToken);
   assert.equal(service.status, 201, await service.clone().text());
   const serviceRun = await service.json();
