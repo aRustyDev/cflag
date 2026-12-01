@@ -4,6 +4,7 @@ import { fixtureAction } from "./actions";
 
 interface Env {
   FLAGS: Flagship;
+  CFLAG_ADMIN_TEST: Fetcher;
   CFLAG_TEST_FAULTS: boolean;
   CFLAG_CAPTURE: Service<Capture>;
 }
@@ -11,6 +12,11 @@ interface Env {
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
+    if (env.CFLAG_TEST_FAULTS && url.pathname.startsWith("/v1/")) {
+      const response = await env.CFLAG_ADMIN_TEST.fetch(request);
+      if (request.headers.get("X-Cflag-Test-Fault") === "lost-reply" && response.status === 201) return new Response("Injected lost reply", { status: 503 });
+      return response;
+    }
     if (request.method === "POST" && url.pathname === "/__poc/experience") return fixtureAction(request, env, "experience");
     if (request.method === "POST" && url.pathname === "/__poc/conversion") return fixtureAction(request, env, "conversion");
     if (url.pathname === "/__poc/aggregate" && request.method === "POST") {

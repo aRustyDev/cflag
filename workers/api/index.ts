@@ -1,3 +1,4 @@
+import { handleAdmin, type AdminEnv, type DraftRun } from "./admin";
 import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
 import { catalogName, factsName } from "../names";
 import type { ReportRunner, AggregateResult } from "../report";
@@ -8,7 +9,7 @@ export { ExperimentFacts } from "./facts";
 type Reservation = { ok: true; record: string; completed: boolean } | { ok: false };
 type StoredOperation = { record: string; completed: number };
 
-interface Env {
+interface Env extends AdminEnv {
   CFLAG_TEST_FAULTS: boolean;
   CATALOG: DurableObjectNamespace<ExperimentCatalog>;
   FACTS: DurableObjectNamespace<ExperimentFacts>;
@@ -33,8 +34,30 @@ class SmokeStore extends DurableObject {
 export class ExperimentCatalog extends SmokeStore {
   constructor(ctx: DurableObjectState, env: Cloudflare.Env) {
     super(ctx, env);
+    ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS runs (id TEXT PRIMARY KEY, flag_key TEXT NOT NULL UNIQUE, record TEXT NOT NULL)");
+    ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS api_idempotency (actor TEXT NOT NULL, action TEXT NOT NULL, request_key TEXT NOT NULL, digest TEXT NOT NULL, response TEXT NOT NULL, PRIMARY KEY(actor, action, request_key))");
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS fixture_operations (operation_id TEXT PRIMARY KEY, input_digest TEXT NOT NULL, record TEXT NOT NULL, completed INTEGER NOT NULL DEFAULT 0)");
   }
+  async createDraft(actor: string, key: string, digest: string, run: DraftRun): Promise<{ status: number; run?: DraftRun }> {
+    const result = this.ctx.storage.transactionSync(() => {
+      const sql = this.ctx.storage.sql;
+      const prior = sql.exec<{ digest: string; response: string }>("SELECT digest, response FROM api_idempotency WHERE actor = ? AND action = 'create-draft' AND request_key = ?", actor, key).toArray()[0];
+      if (prior) return prior.digest === digest ? { status: 201, run: JSON.parse(prior.response) as DraftRun } : { status: 409 };
+      if (sql.exec("SELECT id FROM runs WHERE flag_key = ?", run.flagKey).toArray().length) return { status: 409 };
+      const response = JSON.stringify(run);
+      sql.exec("INSERT INTO runs (id, flag_key, record) VALUES (?, ?, ?)", run.runId, run.flagKey, response);
+      sql.exec("INSERT INTO api_idempotency (actor, action, request_key, digest, response) VALUES (?, 'create-draft', ?, ?, ?)", actor, key, digest, response);
+      return { status: 201, run };
+    });
+    await this.ctx.storage.sync();
+    return result;
+  }
+
+  async getDraft(runId: string): Promise<DraftRun | null> {
+    const row = this.ctx.storage.sql.exec<{ record: string }>("SELECT record FROM runs WHERE id = ?", runId).toArray()[0];
+    return row ? JSON.parse(row.record) as DraftRun : null;
+  }
+
   async reserveOperation(operationId: string, inputDigest: string, record: string): Promise<Reservation> {
     const result = this.ctx.storage.transactionSync(() => {
       const existing = this.ctx.storage.sql.exec<{ input_digest: string; record: string; completed: number }>("SELECT input_digest, record, completed FROM fixture_operations WHERE operation_id = ?", operationId).toArray()[0];
@@ -90,3 +113,5 @@ export class Capture extends WorkerEntrypoint<Env> {
     return { catalogName, factsName, catalog, facts, report };
   }
 }
+
+export default { fetch: handleAdmin } satisfies ExportedHandler<Env>;

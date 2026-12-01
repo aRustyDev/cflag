@@ -18,6 +18,11 @@ export const apiWorker = defineWorker({
   env: {
     CATALOG: catalog,
     FACTS: facts,
+    CFLAG_PROJECT: bindings.text(process.env.CFLAG_PROJECT ?? "cflag"),
+    CFLAG_ENVIRONMENT: bindings.text(process.env.CFLAG_ENVIRONMENT ?? "local"),
+    ACCESS_ISSUER: bindings.text(process.env.ACCESS_ISSUER ?? ""),
+    ACCESS_AUDIENCE: bindings.text(process.env.ACCESS_AUDIENCE ?? ""),
+    CFLAG_TEST_JWKS: bindings.json(process.env.CFLAG_TEST_JWKS ? JSON.parse(process.env.CFLAG_TEST_JWKS) : null),
     CFLAG_TEST_FAULTS: bindings.json(process.env.CFLAG_TEST_FAULTS === "1"),
     REPORT_RUNNER: bindings.worker({ worker: "cflag-report", exportName: "ReportRunner" }),
   },
@@ -43,6 +48,7 @@ export default defineConfig({
     env: {
       CFLAG_TEST_FAULTS: bindings.json(process.env.CFLAG_TEST_FAULTS === "1"),
       FLAGS: bindings.flagship({ id: "0000000000000000000000000000cf10" }),
+      CFLAG_ADMIN_TEST: bindings.worker({ worker: "cflag-api" }),
       CFLAG_CAPTURE: bindings.worker({ worker: "cflag-api", exportName: "Capture" }),
     },
   },

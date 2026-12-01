@@ -1,0 +1,97 @@
+import { createRemoteJWKSet, createLocalJWKSet, jwtVerify, type JSONWebKeySet } from "jose";
+import type { ExperimentCatalog } from "./index";
+
+export interface AdminEnv {
+  CATALOG: DurableObjectNamespace<ExperimentCatalog>;
+  CFLAG_PROJECT: string;
+  CFLAG_ENVIRONMENT: string;
+  ACCESS_ISSUER: string;
+  ACCESS_AUDIENCE: string;
+  CFLAG_TEST_FAULTS: boolean;
+  CFLAG_TEST_JWKS: JSONWebKeySet | null;
+}
+
+interface DraftInput {
+  flagKey: string;
+  startsAtMs: number;
+  endsAtMs: number;
+  coveragePct: number;
+  conversionEvent: string;
+  attributionMs: number;
+  deliveryGraceMs: number;
+  minMaturePerArm: number;
+}
+export interface DraftRun extends DraftInput {
+  runId: string;
+  revision: number;
+  project: string;
+  environment: string;
+  outcomesEndAtMs: number;
+  finalizeAtMs: number;
+  publicationState: "draft";
+  desiredPolicy: null;
+  confirmedPolicy: null;
+}
+
+function normalize(value: unknown): DraftInput | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const body = value as Record<string, unknown>;
+  const allowed = ["flagKey", "startsAtMs", "endsAtMs", "coveragePct", "conversionEvent", "attributionMs", "deliveryGraceMs", "minMaturePerArm"];
+  if (Object.keys(body).some((key) => !allowed.includes(key))) return null;
+  const input = {
+    flagKey: body.flagKey,
+    startsAtMs: body.startsAtMs,
+    endsAtMs: body.endsAtMs,
+    coveragePct: body.coveragePct ?? 100,
+    conversionEvent: body.conversionEvent,
+    attributionMs: body.attributionMs ?? 86400000,
+    deliveryGraceMs: body.deliveryGraceMs ?? 3600000,
+    minMaturePerArm: body.minMaturePerArm ?? 100,
+  };
+  if (typeof input.flagKey !== "string" || !input.flagKey.trim() || typeof input.conversionEvent !== "string" || !input.conversionEvent.trim()) return null;
+  if (![input.startsAtMs, input.endsAtMs, input.coveragePct, input.attributionMs, input.deliveryGraceMs, input.minMaturePerArm].every(Number.isSafeInteger)) return null;
+  const run = input as DraftInput;
+  if (run.startsAtMs < 0 || run.endsAtMs <= run.startsAtMs || run.attributionMs <= 0 || run.deliveryGraceMs <= 0 || run.minMaturePerArm <= 0 || run.coveragePct < 2 || run.coveragePct > 100 || run.coveragePct % 2 !== 0) return null;
+  if (!Number.isSafeInteger(run.endsAtMs + run.attributionMs + run.deliveryGraceMs)) return null;
+  return run;
+}
+
+function reply(data: unknown, status: number): Response {
+  return Response.json(data, { status, headers: { "Cache-Control": "no-store" } });
+}
+
+export async function handleAdmin(request: Request, env: AdminEnv): Promise<Response> {
+  let actor: string;
+  try {
+    if (!env.ACCESS_ISSUER || !env.ACCESS_AUDIENCE || !env.CFLAG_PROJECT || !env.CFLAG_ENVIRONMENT) throw new Error("Missing configuration");
+    const token = request.headers.get("Cf-Access-Jwt-Assertion");
+    if (!token) throw new Error("Missing assertion");
+    const keys = env.CFLAG_TEST_FAULTS && env.CFLAG_TEST_JWKS ? createLocalJWKSet(env.CFLAG_TEST_JWKS) : createRemoteJWKSet(new URL("/cdn-cgi/access/certs", env.ACCESS_ISSUER));
+    const verified = await jwtVerify(token, keys, { issuer: env.ACCESS_ISSUER, audience: env.ACCESS_AUDIENCE, algorithms: ["RS256"], requiredClaims: ["sub", "exp"] });
+    if (!verified.payload.sub) throw new Error("Missing subject");
+    actor = verified.payload.sub;
+  } catch { return reply({ error: "unauthorized" }, 401); }
+
+  const path = new URL(request.url).pathname;
+  const catalog = env.CATALOG.getByName(`catalog/${env.CFLAG_PROJECT}/${env.CFLAG_ENVIRONMENT}`);
+  if (request.method === "POST" && path === "/v1/runs") {
+    const key = request.headers.get("Idempotency-Key");
+    if (!key || key.length > 255) return reply({ error: "invalid_idempotency_key" }, 400);
+    let body: unknown;
+    try { body = await request.json(); } catch { return reply({ error: "invalid_request" }, 400); }
+    const input = normalize(body);
+    if (!input) return reply({ error: "invalid_request" }, 400);
+    const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(input)));
+    const digest = Array.from(new Uint8Array(bytes), (byte) => byte.toString(16).padStart(2, "0")).join("");
+    const outcomesEndAtMs = input.endsAtMs + input.attributionMs;
+    const run: DraftRun = { ...input, runId: crypto.randomUUID(), revision: 1, project: env.CFLAG_PROJECT, environment: env.CFLAG_ENVIRONMENT, outcomesEndAtMs, finalizeAtMs: outcomesEndAtMs + input.deliveryGraceMs, publicationState: "draft", desiredPolicy: null, confirmedPolicy: null };
+    const result = await catalog.createDraft(actor, key, digest, run);
+    return result.run ? reply(result.run, result.status) : reply({ error: "conflict" }, result.status);
+  }
+  const match = /^\/v1\/runs\/([^/]+)$/.exec(path);
+  if (request.method === "GET" && match) {
+    const run = await catalog.getDraft(match[1]);
+    return run ? reply(run, 200) : reply({ error: "not_found" }, 404);
+  }
+  return reply({ error: "not_found" }, 404);
+}
