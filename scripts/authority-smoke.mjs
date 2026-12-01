@@ -127,6 +127,9 @@ try {
   const stableApproval = await (await req(`/v1/runs/${run.runId}/approvals`, "POST", { expectedRevision: run.revision }, "stable-approval", approver)).json();
   assert.deepEqual(await (await req(`/v1/runs/${run.runId}/approvals`, "POST", { expectedRevision: run.revision }, "stable-approval", approver)).json(), stableApproval);
   assert.equal((await execute(run, "missing")).status, 403);
+  const otherResponse = await req("/v1/runs", "POST", { flagKey: "authority-adjacent", startsAtMs, endsAtMs: startsAtMs + 600000, conversionEvent: "purchase" }, "adjacent-draft", executor);
+  assert.equal(otherResponse.status, 201);
+  const otherRun = await otherResponse.json();
   const stale = await (await approve(run)).json();
   assert.equal((await grant("fixture-approver", [])).status, 200);
   assert.equal((await execute(run, stale.approvalId)).status, 403);
@@ -134,6 +137,8 @@ try {
   assert.equal((await grant("fixture-approver", ["approver"])).status, 200);
   assert.equal((await execute(run, stale.approvalId)).status, 403);
   const approved = await (await approve(run)).json();
+  assert.equal((await execute(otherRun, approved.approvalId)).status, 403);
+  assert.equal((await req(`/v1/runs/${run.runId}/publish`, "POST", { expectedRevision: run.revision + 1, approvalId: approved.approvalId }, "stale-publish", executor)).status, 409);
   assert.equal((await grant("fixture-executor", [])).status, 200);
   assert.equal((await execute(run, approved.approvalId)).status, 403);
   assert.equal((await grant("fixture-executor", ["operator"])).status, 200);
@@ -142,7 +147,8 @@ try {
   loseCreate = true;
   assert.equal((await execute(run, approved.approvalId)).status, 503);
   assert.equal((await execute(run, approved.approvalId)).status, 200);
-  assert.equal((await execute(run, approved.approvalId)).status, 200);
+  const replays = await Promise.all(Array.from({ length: 4 }, () => execute(run, approved.approvalId)));
+  assert(replays.every(response => response.status === 200));
   assert.equal((await execute(run, approved.approvalId, "different-key")).status, 403);
   const audit = await query("cflag-api-ExperimentCatalog", "catalog/cflag/local", `SELECT actor, action, subject FROM authority_audit WHERE action = 'execute-publish' AND subject = '${run.runId}'`);
   assert.deepEqual(audit, [["fixture-executor", "execute-publish", run.runId]]);
