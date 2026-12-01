@@ -65,6 +65,9 @@ try {
   const recoveredAgain = await req("/v1/runs", "POST", { ...input, flagKey: "lost-reply-fixture" }, "lost-key");
   assert.deepEqual(await recoveredAgain.json(), recoveredRun);
   assert.equal((await req("/v1/runs", "POST", { ...input, flagKey: "lost-reply-fixture", conversionEvent: "different" }, "lost-key")).status, 409);
+  const countResponse = await fetch(`${base}/cdn-cgi/local/explorer/api/workers/durable_objects/namespaces/cflag-api-ExperimentCatalog/query`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ durable_object_name: "catalog/cflag/local", queries: [{ sql: "SELECT id FROM runs WHERE flag_key = 'lost-reply-fixture'" }] }) });
+  assert.equal(countResponse.status, 200, await countResponse.clone().text());
+  assert.equal((await countResponse.json()).result[0].rows.length, 1);
   const replay = await req("/v1/runs", "POST", { conversionEvent: "purchase", endsAtMs: input.endsAtMs, startsAtMs: input.startsAtMs, flagKey: input.flagKey, coveragePct: 100, attributionMs: 86400000, deliveryGraceMs: 3600000, minMaturePerArm: 100 });
   assert.equal(replay.status, 201);
   assert.deepEqual(await replay.json(), run);
