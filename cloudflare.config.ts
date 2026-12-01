@@ -28,6 +28,7 @@ export const apiWorker = defineWorker({
   compatibilityDate,
   workersDev: false,
   previewUrls: false,
+  ...(staging ? { domains: ["cflag-stage-api.sow.foo"], observability: { enabled: true, traces: { enabled: true } } } : {}),
   exports: {
     ExperimentCatalog: exports.durableObject<undefined>({ storage: "sqlite" }),
     ExperimentFacts: exports.durableObject<undefined>({ storage: "sqlite" }),
@@ -55,6 +56,7 @@ export const apiWorker = defineWorker({
 
 export const reportWorker = defineWorker({
   name: reportName,
+  ...(staging ? { observability: { enabled: true, traces: { enabled: true } } } : {}),
   triggers: [triggers.scheduled({ schedule: "*/15 * * * *" })],
   entrypoint: "./workers/report/index.ts",
   compatibilityDate,
@@ -73,6 +75,7 @@ export const reportWorker = defineWorker({
 export default defineConfig({
   worker: {
     name: fixtureName,
+    ...(staging ? { domains: ["cflag-stage-app.sow.foo"], observability: { enabled: true, traces: { enabled: true } } } : {}),
     entrypoint: "./workers/fixture/index.ts",
     compatibilityDate,
     exports: { FixtureOperations: exports.durableObject<undefined>({ storage: "sqlite" }) },
