@@ -28,9 +28,10 @@ export interface DraftRun extends DraftInput {
   environment: string;
   outcomesEndAtMs: number;
   finalizeAtMs: number;
-  publicationState: "draft";
+  publicationState: "draft" | "publishing" | "confirmed" | "conflict";
   desiredPolicy: null;
   confirmedPolicy: null;
+  ledgerInitialized?: boolean;
 }
 
 function normalize(value: unknown): DraftInput | null {

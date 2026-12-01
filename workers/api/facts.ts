@@ -7,7 +7,7 @@ export type Fact = {
   occurredAtMs: number;
   subjectKey: string;
   policyRevision: number;
-} & ({ kind: "exposure"; arm: "control" | "treatment" } | { kind: "outcome"; conversionEvent: "converted" });
+} & ({ kind: "exposure"; arm: "control" | "treatment" } | { kind: "outcome"; conversionEvent: string });
 
 export type CommitReceipt = { producerId: string; eventId: string; sequence: number };
 export type CaptureResult = { ok: true; inserted: number; duplicates: number; receipts: CommitReceipt[] } | { ok: false; error: "invalid" | "unknown_run" | "conflict" };
@@ -15,7 +15,18 @@ export const fixtureRuns = Object.values(runs).map((run) => ({
   ...run, project: "cflag", environment: "local", conversionEvent: "converted",
   attributionMs: 86400000, deliveryGraceMs: 3600000,
 }));
-type Run = (typeof fixtureRuns)[number];
+export interface RunContract {
+  runId: string;
+  project: string;
+  environment: string;
+  policyRevision: number;
+  startsAtMs: number;
+  endsAtMs: number;
+  conversionEvent: string;
+  attributionMs: number;
+  deliveryGraceMs: number;
+}
+type Run = RunContract;
 type HashedFact = { fact: Fact; digest: string };
 
 export function normalizeFacts(input: unknown): Fact[] | null {
@@ -27,7 +38,7 @@ export function normalizeFacts(input: unknown): Fact[] | null {
     if (event.schemaVersion !== 1 || typeof event.eventId !== "string" || !event.eventId || typeof event.subjectKey !== "string" || !event.subjectKey || !Number.isSafeInteger(event.occurredAtMs) || !Number.isSafeInteger(event.policyRevision)) return null;
     const common = { schemaVersion: 1 as const, eventId: event.eventId, occurredAtMs: event.occurredAtMs as number, subjectKey: event.subjectKey, policyRevision: event.policyRevision as number };
     if (event.kind === "exposure" && (event.arm === "control" || event.arm === "treatment") && Object.keys(event).length === 7) normalized.push({ ...common, kind: "exposure", arm: event.arm });
-    else if (event.kind === "outcome" && event.conversionEvent === "converted" && Object.keys(event).length === 7) normalized.push({ ...common, kind: "outcome", conversionEvent: "converted" });
+    else if (event.kind === "outcome" && typeof event.conversionEvent === "string" && event.conversionEvent && Object.keys(event).length === 7) normalized.push({ ...common, kind: "outcome", conversionEvent: event.conversionEvent });
     else return null;
   }
   return normalized;
@@ -101,31 +112,43 @@ export class ExperimentFacts extends DurableObject {
       treatment: { assigned: row.treatment_assigned, mature: row.treatment_mature, converted: row.treatment_converted },
       crossoverSubjects: row.crossovers };
   }
-  async append(run: Run, events: HashedFact[], interruptBeforeCommit = false): Promise<CaptureResult> {
+  async initialize(run: Run): Promise<boolean> {
     const contract = JSON.stringify(run);
-    const receiptTime = Date.now();
+    const result = this.ctx.storage.transactionSync(() => {
+      const existing = this.ctx.storage.sql.exec<{ contract: string }>("SELECT contract FROM run_contract WHERE id = 1").toArray()[0];
+      if (existing) return existing.contract === contract;
+      this.ctx.storage.sql.exec("INSERT INTO run_contract(id, contract) VALUES (1, ?)", contract);
+      return true;
+    });
+    await this.ctx.storage.sync();
+    return result;
+  }
+  async append(run: Run, events: HashedFact[], interruptBeforeCommit = false, producerId = "cflag-fixture", initializeFixture = false, testReceiptTime?: number): Promise<CaptureResult> {
+    const contract = JSON.stringify(run);
     try {
       const counts = this.ctx.storage.transactionSync(() => {
+        const receiptTime = testReceiptTime ?? Date.now();
         const stored = this.ctx.storage.sql.exec<{ contract: string }>("SELECT contract FROM run_contract WHERE id = 1").toArray()[0];
         if (stored && stored.contract !== contract) throw new Error("invalid");
+        if (!stored && !initializeFixture) throw new Error("invalid");
         if (!stored) this.ctx.storage.sql.exec("INSERT INTO run_contract(id, contract) VALUES (1, ?)", contract);
         let inserted = 0;
         let duplicates = 0;
         const receipts: CommitReceipt[] = [];
         for (const { fact, digest } of events) {
-          const previous = this.ctx.storage.sql.exec<{ digest: string; seq: number }>("SELECT digest, seq FROM facts WHERE producer_id = ? AND event_id = ?", "cflag-fixture", fact.eventId).toArray()[0];
+          const previous = this.ctx.storage.sql.exec<{ digest: string; seq: number }>("SELECT digest, seq FROM facts WHERE producer_id = ? AND event_id = ?", producerId, fact.eventId).toArray()[0];
           if (previous) {
             if (previous.digest !== digest) throw new Error("conflict");
             duplicates++;
-            receipts.push({ producerId: "cflag-fixture", eventId: fact.eventId, sequence: previous.seq });
+            receipts.push({ producerId, eventId: fact.eventId, sequence: previous.seq });
             continue;
           }
           const end = fact.kind === "exposure" ? run.endsAtMs : run.endsAtMs + run.attributionMs;
-          if (fact.policyRevision !== run.policyRevision || fact.occurredAtMs < run.startsAtMs || fact.occurredAtMs >= end || receiptTime >= run.endsAtMs + run.attributionMs + run.deliveryGraceMs) throw new Error("invalid");
-          this.ctx.storage.sql.exec("INSERT INTO facts(producer_id,event_id,schema_version,kind,subject_key,occurred_at_ms,received_at_ms,policy_revision,arm,conversion_event,digest) VALUES(?,?,?,?,?,?,?,?,?,?,?)", "cflag-fixture", fact.eventId, fact.schemaVersion, fact.kind, fact.subjectKey, fact.occurredAtMs, receiptTime, fact.policyRevision, fact.kind === "exposure" ? fact.arm : null, fact.kind === "outcome" ? fact.conversionEvent : null, digest);
+          if (fact.policyRevision !== run.policyRevision || fact.occurredAtMs < run.startsAtMs || fact.occurredAtMs >= end || (fact.kind === "outcome" && fact.conversionEvent !== run.conversionEvent) || receiptTime >= run.endsAtMs + run.attributionMs + run.deliveryGraceMs) throw new Error("invalid");
+          this.ctx.storage.sql.exec("INSERT INTO facts(producer_id,event_id,schema_version,kind,subject_key,occurred_at_ms,received_at_ms,policy_revision,arm,conversion_event,digest) VALUES(?,?,?,?,?,?,?,?,?,?,?)", producerId, fact.eventId, fact.schemaVersion, fact.kind, fact.subjectKey, fact.occurredAtMs, receiptTime, fact.policyRevision, fact.kind === "exposure" ? fact.arm : null, fact.kind === "outcome" ? fact.conversionEvent : null, digest);
           inserted++;
           const sequence = this.ctx.storage.sql.exec<{ seq: number }>("SELECT last_insert_rowid() AS seq").one().seq;
-          receipts.push({ producerId: "cflag-fixture", eventId: fact.eventId, sequence });
+          receipts.push({ producerId, eventId: fact.eventId, sequence });
           if (interruptBeforeCommit) throw new Error("injected interruption");
         }
         return { inserted, duplicates, receipts };

@@ -3,17 +3,25 @@ import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
 import { catalogName, factsName } from "../names";
 import type { ReportRunner, AggregateResult } from "../report";
 import { ExperimentFacts, fixtureRuns, hashFacts, normalizeFacts } from "./facts";
-import type { CaptureResult } from "./facts";
+import type { CaptureResult, RunContract } from "./facts";
 export { ExperimentFacts } from "./facts";
 
 type Reservation = { ok: true; record: string; completed: boolean } | { ok: false };
 type StoredOperation = { record: string; completed: number };
+
+function factContract(run: DraftRun): RunContract {
+  return { runId: run.runId, project: run.project, environment: run.environment,
+    policyRevision: run.revision, startsAtMs: run.startsAtMs, endsAtMs: run.endsAtMs,
+    conversionEvent: run.conversionEvent, attributionMs: run.attributionMs, deliveryGraceMs: run.deliveryGraceMs };
+}
 
 interface Env extends AdminEnv {
   CFLAG_TEST_FAULTS: boolean;
   CATALOG: DurableObjectNamespace<ExperimentCatalog>;
   FACTS: DurableObjectNamespace<ExperimentFacts>;
   REPORT_RUNNER: Service<ReportRunner>;
+  CFLAG_POC_FIXTURES: boolean;
+  CFLAG_PRODUCERS: string[];
 }
 
 class SmokeStore extends DurableObject {
@@ -58,6 +66,17 @@ export class ExperimentCatalog extends SmokeStore {
     return row ? JSON.parse(row.record) as DraftRun : null;
   }
 
+  async confirmFixture(runId: string): Promise<void> {
+    const env = this.env as Env;
+    if (!env.CFLAG_TEST_FAULTS) throw new Error("Test fixtures disabled");
+    const run = await this.getDraft(runId);
+    if (!run) throw new Error("Unknown run");
+    run.publicationState = "confirmed";
+    run.ledgerInitialized = true;
+    this.ctx.storage.sql.exec("UPDATE runs SET record = ? WHERE id = ?", JSON.stringify(run), runId);
+    await this.ctx.storage.sync();
+  }
+
   async reserveOperation(operationId: string, inputDigest: string, record: string): Promise<Reservation> {
     const result = this.ctx.storage.transactionSync(() => {
       const existing = this.ctx.storage.sql.exec<{ input_digest: string; record: string; completed: number }>("SELECT input_digest, record, completed FROM fixture_operations WHERE operation_id = ?", operationId).toArray()[0];
@@ -77,14 +96,31 @@ export class ExperimentCatalog extends SmokeStore {
   }
 }
 
-export class Capture extends WorkerEntrypoint<Env> {
-  async append(runId: string, input: unknown, interruptBeforeCommit = false): Promise<CaptureResult> {
-    const run = fixtureRuns.find((candidate) => candidate.runId === runId);
-    if (!run) return { ok: false as const, error: "unknown_run" as const };
+export class Capture extends WorkerEntrypoint<Env, { producerId: string }> {
+  async append(runId: string, input: unknown, interruptBeforeCommit = false, testReceiptTime?: number): Promise<CaptureResult> {
+    const producerId = this.ctx.props?.producerId;
+    if (!producerId || !this.env.CFLAG_PRODUCERS.includes(producerId)) return { ok: false, error: "unknown_run" };
+    const fixture = this.env.CFLAG_POC_FIXTURES ? fixtureRuns.find((candidate) => candidate.runId === runId && candidate.project === this.env.CFLAG_PROJECT && candidate.environment === this.env.CFLAG_ENVIRONMENT) : undefined;
+    const catalog = this.env.CATALOG.getByName(`catalog/${this.env.CFLAG_PROJECT}/${this.env.CFLAG_ENVIRONMENT}`);
+    const draft = fixture ? null : await catalog.getDraft(runId);
+    if (!fixture && (!draft || draft.publicationState !== "confirmed" || !draft.ledgerInitialized)) return { ok: false, error: "unknown_run" };
+    const run: RunContract = fixture ?? factContract(draft!);
     const facts = normalizeFacts(input);
-    if (!facts) return { ok: false as const, error: "invalid" as const };
+    if (!facts) return { ok: false, error: "invalid" };
     const events = await hashFacts(facts);
-    return await this.env.FACTS.getByName(`facts/${run.project}/${run.environment}/${run.runId}`).append(run, events, this.env.CFLAG_TEST_FAULTS && interruptBeforeCommit);
+    return await this.env.FACTS.getByName(`facts/${run.project}/${run.environment}/${run.runId}`).append(run, events, this.env.CFLAG_TEST_FAULTS && interruptBeforeCommit, producerId, !!fixture, this.env.CFLAG_TEST_FAULTS ? testReceiptTime : undefined);
+
+  }
+
+  async setupFixture(runId: string): Promise<void> {
+    if (!this.env.CFLAG_TEST_FAULTS) throw new Error("Test fixtures disabled");
+    const catalog = this.env.CATALOG.getByName(`catalog/${this.env.CFLAG_PROJECT}/${this.env.CFLAG_ENVIRONMENT}`);
+    const draft = await catalog.getDraft(runId);
+    if (!draft || draft.publicationState !== "draft") throw new Error("Unknown draft");
+    const run = factContract(draft);
+    const initialized = await this.env.FACTS.getByName(`facts/${run.project}/${run.environment}/${run.runId}`).initialize(run);
+    if (!initialized) throw new Error("Contract conflict");
+    await catalog.confirmFixture(runId);
   }
 
   async reserveFixtureOperation(operationId: string, inputDigest: string, record: string): Promise<Reservation> {

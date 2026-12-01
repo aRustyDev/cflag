@@ -5,6 +5,8 @@ import { fixtureAction } from "./actions";
 interface Env {
   FLAGS: Flagship;
   CFLAG_ADMIN_TEST: Fetcher;
+  CFLAG_CAPTURE_SECOND: Service<Capture>;
+  CFLAG_CAPTURE_UNAUTHORIZED: Service<Capture>;
   CFLAG_TEST_FAULTS: boolean;
   CFLAG_CAPTURE: Service<Capture>;
 }
@@ -12,6 +14,19 @@ interface Env {
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
+    if (env.CFLAG_TEST_FAULTS && url.pathname === "/__poc/setup-ledger" && request.method === "POST") {
+      const body = await request.json() as { runId: string };
+      await env.CFLAG_CAPTURE.setupFixture(body.runId);
+      return Response.json({ ok: true });
+    }
+    if (env.CFLAG_TEST_FAULTS && url.pathname === "/__poc/capture-second" && request.method === "POST") {
+      const body = await request.json() as { runId: string; events: unknown };
+      return Response.json(await env.CFLAG_CAPTURE_SECOND.append(body.runId, body.events));
+    }
+    if (env.CFLAG_TEST_FAULTS && url.pathname === "/__poc/capture-unauthorized" && request.method === "POST") {
+      const body = await request.json() as { runId: string; events: unknown };
+      return Response.json(await env.CFLAG_CAPTURE_UNAUTHORIZED.append(body.runId, body.events));
+    }
     if (env.CFLAG_TEST_FAULTS && url.pathname.startsWith("/v1/")) {
       const response = await env.CFLAG_ADMIN_TEST.fetch(request);
       if (request.headers.get("X-Cflag-Test-Fault") === "lost-reply" && response.status === 201) return new Response("Injected lost reply", { status: 503 });
@@ -32,7 +47,8 @@ export default {
       if (typeof input !== "object" || input === null || !("runId" in input) || typeof input.runId !== "string" || !("events" in input)) return new Response("Invalid request", { status: 400 });
       const fault = "fault" in input && env.CFLAG_TEST_FAULTS ? input.fault : undefined;
       try {
-        const result = await env.CFLAG_CAPTURE.append(input.runId, input.events, fault === "before_commit");
+        const testTime = env.CFLAG_TEST_FAULTS && "testReceiptTime" in input && typeof input.testReceiptTime === "number" ? input.testReceiptTime : undefined;
+        const result = await env.CFLAG_CAPTURE.append(input.runId, input.events, fault === "before_commit", testTime);
         if (fault === "lost_reply") return new Response("Injected lost reply", { status: 503 });
         const status = result.ok ? 200 : result.error === "unknown_run" ? 404 : result.error === "conflict" ? 409 : 400;
         return Response.json(result, { status });

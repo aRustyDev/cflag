@@ -30,6 +30,6 @@ for (const run of Object.values(runs)) {
     "--variations", JSON.stringify(variants), "--rules", JSON.stringify(rules)], { stdio: "inherit" });
   if (seed.status !== 0) throw new Error(`Could not seed ${run.flagKey}`);
 }
-const dev = spawn(cf, ["dev", "--", ...process.argv.slice(2)], { stdio: "inherit", env: { ...process.env, CFLAG_STATE_DIR: stateDir } });
+const dev = spawn(cf, ["dev", "--", ...process.argv.slice(2)], { stdio: "inherit", env: { ...process.env, CFLAG_STATE_DIR: stateDir, CFLAG_POC_FIXTURES: process.env.CFLAG_POC_FIXTURES ?? "1" } });
 for (const signal of ["SIGINT", "SIGTERM"]) process.on(signal, () => dev.kill(signal));
 dev.on("exit", (code, signal) => { process.exitCode = code ?? (signal ? 1 : 0); });
