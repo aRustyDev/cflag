@@ -202,26 +202,26 @@ export class ExperimentCatalog extends SmokeStore {
 }
 
 export class Capture extends WorkerEntrypoint<Env, { producerId: string }> {
-  private async confirmedDraft(runId: string): Promise<DraftRun | null> {
+  async #confirmedDraft(runId: string): Promise<DraftRun | null> {
     const catalog = this.env.CATALOG.getByName(scopedCatalogName(this.env.CFLAG_PROJECT, this.env.CFLAG_ENVIRONMENT));
     const draft = await catalog.getDraft(runId);
     return draft?.publicationState === "confirmed" && draft.ledgerInitialized ? draft : null;
   }
 
-  private allowsRun(producerId: string, runId: string): boolean {
+  #allowsRun(producerId: string, runId: string): boolean {
     return this.env.CFLAG_PRODUCERS.includes(producerId) &&
       (producerId !== "cflag-benchmark" || (!!this.env.CFLAG_BENCHMARK_RUN_ID && runId === this.env.CFLAG_BENCHMARK_RUN_ID));
   }
 
   async conversionMetric(runId: string): Promise<string | null> {
-    if (!this.ctx.props?.producerId || !this.allowsRun(this.ctx.props.producerId, runId)) return null;
-    return (await this.confirmedDraft(runId))?.conversionEvent ?? null;
+    if (!this.ctx.props?.producerId || !this.#allowsRun(this.ctx.props.producerId, runId)) return null;
+    return (await this.#confirmedDraft(runId))?.conversionEvent ?? null;
   }
 
   async testManagedAggregate(runId: string, asOfMs: number, maxSequence: number): Promise<AggregateResult> {
     if (!this.env.CFLAG_TEST_FAULTS) return { ok: false, error: "unknown_run" };
     if (!Number.isSafeInteger(asOfMs) || asOfMs < 0 || !Number.isSafeInteger(maxSequence) || maxSequence < 0) return { ok: false, error: "invalid" };
-    const run = await this.confirmedDraft(runId);
+    const run = await this.#confirmedDraft(runId);
     if (!run) return { ok: false, error: "unknown_run" };
     const facts = this.env.FACTS.getByName(scopedFactsName(run.project, run.environment, run.runId));
     return { ok: true, aggregate: await facts.aggregate(asOfMs, maxSequence) };
@@ -229,9 +229,9 @@ export class Capture extends WorkerEntrypoint<Env, { producerId: string }> {
 
   async append(runId: string, input: unknown, interruptBeforeCommit = false, testReceiptTime?: number): Promise<CaptureResult> {
     const producerId = this.ctx.props?.producerId;
-    if (!producerId || !this.allowsRun(producerId, runId)) return { ok: false, error: "unknown_run" };
+    if (!producerId || !this.#allowsRun(producerId, runId)) return { ok: false, error: "unknown_run" };
     const fixture = this.env.CFLAG_POC_FIXTURES ? fixtureRuns.find((candidate) => candidate.runId === runId && candidate.project === this.env.CFLAG_PROJECT && candidate.environment === this.env.CFLAG_ENVIRONMENT) : undefined;
-    const draft = fixture ? null : await this.confirmedDraft(runId);
+    const draft = fixture ? null : await this.#confirmedDraft(runId);
     const run = fixture ?? (draft && factContract(draft));
     if (!run) return { ok: false, error: "unknown_run" };
     const facts = normalizeFacts(input);
@@ -242,8 +242,8 @@ export class Capture extends WorkerEntrypoint<Env, { producerId: string }> {
   }
 
   async benchmarkStats(runId: string) {
-    if (this.ctx.props?.producerId !== "cflag-benchmark" || !this.allowsRun("cflag-benchmark", runId)) throw new Error("Unavailable");
-    const run = await this.confirmedDraft(runId);
+    if (this.ctx.props?.producerId !== "cflag-benchmark" || !this.#allowsRun("cflag-benchmark", runId)) throw new Error("Unavailable");
+    const run = await this.#confirmedDraft(runId);
     if (!run) throw new Error("Unknown run");
     return await this.env.FACTS.getByName(scopedFactsName(run.project, run.environment, run.runId)).benchmarkStats();
   }
