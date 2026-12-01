@@ -70,6 +70,7 @@ export class ExperimentFacts extends DurableObject {
       schema_version INTEGER NOT NULL, kind TEXT NOT NULL, subject_key TEXT NOT NULL,
       occurred_at_ms INTEGER NOT NULL, received_at_ms INTEGER NOT NULL, policy_revision INTEGER NOT NULL,
       arm TEXT, conversion_event TEXT, digest TEXT NOT NULL, UNIQUE(producer_id, event_id))`);
+    ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS final_receipt_gate (id INTEGER PRIMARY KEY CHECK(id = 1), watermark INTEGER NOT NULL)");
     ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS facts_attribution ON facts(kind, subject_key, occurred_at_ms, seq)");
   }
   async writeMarker(marker: string): Promise<void> {
@@ -120,7 +121,13 @@ export class ExperimentFacts extends DurableObject {
       if (!row) throw new Error("Missing contract");
       const run = JSON.parse(row.contract) as Run;
       if (final && Date.now() < run.endsAtMs + run.attributionMs + run.deliveryGraceMs) throw new Error("Receipt gate open");
-      return this.ctx.storage.sql.exec<{ seq: number }>("SELECT COALESCE(MAX(seq), 0) AS seq FROM facts").one().seq;
+      if (final) {
+        const closed = this.ctx.storage.sql.exec<{ watermark: number }>("SELECT watermark FROM final_receipt_gate WHERE id = 1").toArray()[0];
+        if (closed) return closed.watermark;
+      }
+      const watermark = this.ctx.storage.sql.exec<{ seq: number }>("SELECT COALESCE(MAX(seq), 0) AS seq FROM facts").one().seq;
+      if (final) this.ctx.storage.sql.exec("INSERT INTO final_receipt_gate(id, watermark) VALUES (1, ?)", watermark);
+      return watermark;
     });
   }
   async initialize(run: Run): Promise<boolean> {
@@ -143,6 +150,7 @@ export class ExperimentFacts extends DurableObject {
         if (stored && stored.contract !== contract) throw new Error("invalid");
         if (!stored && !initializeFixture) throw new Error("invalid");
         if (!stored) this.ctx.storage.sql.exec("INSERT INTO run_contract(id, contract) VALUES (1, ?)", contract);
+        const closed = this.ctx.storage.sql.exec("SELECT id FROM final_receipt_gate WHERE id = 1").toArray().length > 0;
         let inserted = 0;
         let duplicates = 0;
         const receipts: CommitReceipt[] = [];
@@ -156,7 +164,7 @@ export class ExperimentFacts extends DurableObject {
           }
           const end = fact.kind === "exposure" ? run.endsAtMs : run.endsAtMs + run.attributionMs;
           if (fact.kind === "outcome" && fact.occurredAtMs >= end) throw new Error("outside_outcome_window");
-          if (receiptTime >= run.endsAtMs + run.attributionMs + run.deliveryGraceMs) throw new Error("delivery_closed");
+          if (closed || receiptTime >= run.endsAtMs + run.attributionMs + run.deliveryGraceMs) throw new Error("delivery_closed");
           if (fact.policyRevision !== run.policyRevision || fact.occurredAtMs < run.startsAtMs || fact.occurredAtMs >= end || (fact.kind === "outcome" && fact.conversionEvent !== run.conversionEvent)) throw new Error("invalid");
           this.ctx.storage.sql.exec("INSERT INTO facts(producer_id,event_id,schema_version,kind,subject_key,occurred_at_ms,received_at_ms,policy_revision,arm,conversion_event,digest) VALUES(?,?,?,?,?,?,?,?,?,?,?)", producerId, fact.eventId, fact.schemaVersion, fact.kind, fact.subjectKey, fact.occurredAtMs, receiptTime, fact.policyRevision, fact.kind === "exposure" ? fact.arm : null, fact.kind === "outcome" ? fact.conversionEvent : null, digest);
           inserted++;
