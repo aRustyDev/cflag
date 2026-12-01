@@ -67,7 +67,15 @@ for (let batch = 0; batch < 2000; batch++) {
     counts.duplicates += result.duplicates;
     counts.rowsRead += result.accounting.rowsRead;
     counts.rowsWritten += result.accounting.rowsWritten;
-    for (const receipt of result.receipts) { assert(!sequences.has(receipt.sequence)); sequences.add(receipt.sequence); batchReceipts.push(receipt); }
+    assert.equal(result.inserted + result.duplicates, requestEvents.length);
+    for (const [index, receipt] of result.receipts.entries()) {
+      assert.equal(receipt.eventId, requestEvents[index].eventId);
+      assert.equal(receipt.producerId, "cflag-benchmark");
+      assert(Number.isSafeInteger(receipt.sequence) && receipt.sequence > 0);
+      assert(!sequences.has(receipt.sequence));
+      sequences.add(receipt.sequence);
+      batchReceipts.push(receipt);
+    }
   }
   if (batch % 100 === 0) {
     console.error(`Progress ${batch * 50}/100000 acknowledged facts (${phase})`);
@@ -85,3 +93,5 @@ assert.equal(stats.outcomes, 50000);
 assert.equal(stats.watermark, 100000);
 const summary = { runId, events: sequences.size, counts, initialStats, baselineStats, stats, elapsedMs: performance.now() - started, capture: Object.fromEntries(Object.entries(latency).map(([phase, values]) => [phase, { requests: values.length, totalRequestMs: values.reduce((total, value) => total + value, 0), p50Ms: percentile(values, 0.5), p95Ms: percentile(values, 0.95), p99Ms: percentile(values, 0.99) }])), reports: reportResults, errors };
 console.log(JSON.stringify(summary, null, 2));
+assert.equal(reportResults.length, 5);
+assert(reportResults.every(report => report.state === "complete"), "A concurrent report did not complete");

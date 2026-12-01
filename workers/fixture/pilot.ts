@@ -11,6 +11,30 @@ interface PilotEnv {
 
 const signingKeys = new Map<string, ReturnType<typeof createRemoteJWKSet>>();
 
+async function readCaptureBody(request: Request): Promise<unknown> {
+  const limit = 64 * 1024;
+  if (Number(request.headers.get("Content-Length")) > limit || !request.body) throw new Error("Invalid body");
+  const reader = request.body.getReader();
+  const decoder = new TextDecoder("utf-8", { fatal: true });
+  let text = "";
+  let bytes = 0;
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      bytes += value.byteLength;
+      if (bytes > limit) {
+        await reader.cancel();
+        throw new Error("Body too large");
+      }
+      text += decoder.decode(value, { stream: true });
+    }
+    return JSON.parse(text + decoder.decode());
+  } finally {
+    reader.releaseLock();
+  }
+}
+
 export async function pilotRequest(request: Request, env: PilotEnv): Promise<Response> {
   const headers = { "Cache-Control": "no-store" };
   if (!env.CFLAG_BENCHMARK || !env.CFLAG_BENCHMARK_RUN_ID || !env.CFLAG_BENCHMARK_ISSUER || !env.CFLAG_BENCHMARK_AUDIENCE || !env.CFLAG_BENCHMARK_ACTOR) return new Response("Not found", { status: 404, headers });
@@ -31,7 +55,7 @@ export async function pilotRequest(request: Request, env: PilotEnv): Promise<Res
   if (path === "/__pilot/stats" && request.method === "GET") return Response.json(await env.CFLAG_BENCHMARK.benchmarkStats(env.CFLAG_BENCHMARK_RUN_ID), { headers });
   if (path === "/__pilot/capture" && request.method === "POST") {
     let events: unknown;
-    try { events = await request.json(); } catch { return new Response("Invalid JSON", { status: 400, headers }); }
+    try { events = await readCaptureBody(request); } catch { return new Response("Invalid JSON", { status: 400, headers }); }
     const result = await env.CFLAG_BENCHMARK.append(env.CFLAG_BENCHMARK_RUN_ID, events);
     return Response.json(result, { status: result.ok ? 200 : result.error === "conflict" ? 409 : 400, headers });
   }

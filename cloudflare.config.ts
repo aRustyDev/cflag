@@ -9,7 +9,7 @@ const flagshipAppId = process.env.FLAGSHIP_APP_ID ?? (staging ? "" : localFlagsh
 if (staging && (!flagshipAppId || flagshipAppId === localFlagshipAppId)) {
   throw new Error("Staging requires a distinct hosted FLAGSHIP_APP_ID");
 }
-if (staging && (process.env.CFLAG_TEST_FAULTS === "1" || process.env.CFLAG_POC_FIXTURES === "1" || process.env.FLAGSHIP_TEST_ORIGIN)) {
+if (staging && (process.env.CFLAG_TEST_FAULTS === "1" || process.env.CFLAG_POC_FIXTURES === "1" || process.env.FLAGSHIP_TEST_ORIGIN || process.env.CFLAG_LOCAL_ADMIN === "1")) {
   throw new Error("Staging cannot enable local fixtures or test endpoints");
 }
 const benchmarkRunId = staging ? process.env.CFLAG_BENCHMARK_RUN_ID ?? "" : "";
@@ -94,6 +94,7 @@ export default defineConfig({
       CFLAG_SUBJECT_SECRET: process.env.CFLAG_TEST_FAULTS === "1" ? bindings.text(process.env.CFLAG_SUBJECT_SECRET ?? "cflag-local-fixture-key") : bindings.secret(),
       FIXTURE_OPERATIONS: fixtureOperations,
       FLAGS: bindings.flagship({ id: flagshipAppId }),
+      CFLAG_POC_FIXTURES: bindings.json(process.env.CFLAG_POC_FIXTURES === "1"),
       CFLAG_LOCAL_ADMIN: bindings.json(process.env.CFLAG_LOCAL_ADMIN === "1"),
       CFLAG_ADMIN: bindings.worker({ worker: apiName }),
       CFLAG_CAPTURE_SECOND: bindings.worker({ worker: apiName, exportName: "Capture", props: { producerId: "fixture-second" } }),

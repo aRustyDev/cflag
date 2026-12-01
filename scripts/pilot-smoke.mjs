@@ -31,6 +31,11 @@ try {
   assert.equal((await pilotRequest(makeRequest("/__pilot/stats", await sign(client, audience, "user")), env)).status, 403);
   assert.equal(calls.length, 0);
   const token = await sign();
+  const oversized = new Request("https://fixture.example/__pilot/capture", {
+    method: "POST", headers: { "Cf-Access-Jwt-Assertion": token }, body: " ".repeat(65536) + "[]",
+  });
+  assert.equal((await pilotRequest(oversized, env)).status, 400);
+  assert.equal(calls.length, 0);
   assert.equal((await pilotRequest(makeRequest("/__pilot/capture", token, [{ eventId: "synthetic" }]), env)).status, 200);
   assert.equal((await pilotRequest(makeRequest("/__pilot/stats", token), env)).status, 200);
   assert.deepEqual(calls, [["pilot-run", [{ eventId: "synthetic" }]], ["pilot-run"]]);

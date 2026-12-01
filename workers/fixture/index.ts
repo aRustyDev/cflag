@@ -12,6 +12,7 @@ interface Env {
   CFLAG_MANAGED_RUN: RunConfig | null;
   CFLAG_SUBJECT_SECRET: string;
   CFLAG_LOCAL_ADMIN: boolean;
+  CFLAG_POC_FIXTURES: boolean;
   CFLAG_ADMIN: Fetcher;
   CFLAG_CAPTURE_SECOND: Service<Capture>;
   CFLAG_CAPTURE_UNAUTHORIZED: Service<Capture>;
@@ -27,6 +28,9 @@ interface Env {
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
+    if (url.pathname.startsWith("/__poc/") && !env.CFLAG_POC_FIXTURES && !env.CFLAG_TEST_FAULTS) {
+      return new Response("Not found", { status: 404 });
+    }
     if (url.pathname.startsWith("/__pilot/")) return pilotRequest(request, env);
     if (env.CFLAG_TEST_FAULTS && url.pathname === "/__poc/report-test" && request.method === "POST") {
       const body = await request.json() as { action: string; id: string; token?: string; value?: number };

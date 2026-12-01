@@ -46,6 +46,9 @@ for (let i = 0; i < 100 && Object.keys(arms).length < 2; i++) {
   assert.equal(action.status, 200);
   const arm = action.data.record.decision.experience;
   if ((arm === "control" || arm === "treatment") && !arms[arm]) {
+    const enrollment = action.data.record.decision.enrollment;
+    assert.equal(enrollment.runId, runId);
+    assert.equal(enrollment.policyRevision, read.data.revision);
     const replay = await request(app, "/__managed/experience", { method: "POST", body: input });
     assert.equal(replay.status, 200);
     assert.deepEqual(replay.data.receipt.receipts, action.data.receipt.receipts);
@@ -73,5 +76,7 @@ const latest = await request(api, `/v1/runs/${runId}/reports/latest`);
 assert.equal(latest.status, 200);
 assert.equal(latest.data.runId, runId);
 assert.equal(latest.data.policyRevision, read.data.revision);
+assert(latest.data.factWatermark >= Math.max(...Object.values(arms).map(arm => arm.outcomeSequence)));
+assert(latest.data.control.assigned > 0 && latest.data.treatment.assigned > 0);
 assert.equal(latest.data.engineVersion, "binary-inference-v1");
 console.log(JSON.stringify({ verifiedAt: new Date().toISOString(), runId, revision: read.data.revision, observedPolicy: read.data.confirmedPolicy.digest, arms, job: status.data, snapshot: { id: latest.data.snapshotId, phase: latest.data.phase, asOfMs: latest.data.asOfMs, watermark: latest.data.factWatermark, controlAssigned: latest.data.control.assigned, treatmentAssigned: latest.data.treatment.assigned, checks: latest.data.checks } }, null, 2));
