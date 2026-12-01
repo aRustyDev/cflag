@@ -26,3 +26,5 @@ Local topology verification uses Node 24.22.0, npm 11.19.1, cf 1.0.0-rc.7, Cloud
 Run `npm run smoke:catalog` to verify authenticated draft creation, idempotency, persistence and scope isolation using synthetic signed Access tokens. Admin requests require configured `ACCESS_ISSUER`, `ACCESS_AUDIENCE`, `CFLAG_PROJECT` and `CFLAG_ENVIRONMENT`. The local test uses a private fixture ingress and synthetic signing keys gated by `CFLAG_TEST_FAULTS=1`.
 
 Run `npm run smoke:ledger` to check scoped capture, producer receipts, batch limits, atomic failures, and event and receipt windows. This test uses a test-gated confirmation fixture pending the publication implementation. Configure producer IDs through `CFLAG_PRODUCERS` and service binding properties.
+
+Run `npm run smoke:publication` to test Flagship publication against the local flag store, including lost replies, conflicts, fencing and launch warnings. Hosted publication requires `FLAGSHIP_ACCOUNT_ID`, `FLAGSHIP_APP_ID` and the `FLAGSHIP_API_TOKEN` Worker secret.

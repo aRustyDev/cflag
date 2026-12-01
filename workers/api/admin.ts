@@ -1,8 +1,15 @@
 import { createRemoteJWKSet, createLocalJWKSet, jwtVerify, type JSONWebKeySet } from "jose";
-import type { ExperimentCatalog } from "./index";
+import { factContract, type ExperimentCatalog } from "./index";
+import type { ExperimentFacts } from "./facts";
+import { publish } from "./publish";
 
 export interface AdminEnv {
   CATALOG: DurableObjectNamespace<ExperimentCatalog>;
+  FACTS: DurableObjectNamespace<ExperimentFacts>;
+  FLAGSHIP_ACCOUNT_ID: string;
+  FLAGSHIP_APP_ID: string;
+  FLAGSHIP_API_TOKEN: string;
+  FLAGSHIP_TEST_ORIGIN: string;
   CFLAG_PROJECT: string;
   CFLAG_ENVIRONMENT: string;
   ACCESS_ISSUER: string;
@@ -29,8 +36,9 @@ export interface DraftRun extends DraftInput {
   outcomesEndAtMs: number;
   finalizeAtMs: number;
   publicationState: "draft" | "publishing" | "confirmed" | "conflict";
-  desiredPolicy: null;
-  confirmedPolicy: null;
+  desiredPolicy: { digest: string; appId: string } | null;
+  confirmedPolicy: { digest: string; appId: string } | null;
+  launchWarning?: boolean;
   ledgerInitialized?: boolean;
 }
 
@@ -88,6 +96,22 @@ export async function handleAdmin(request: Request, env: AdminEnv): Promise<Resp
     const run: DraftRun = { ...input, runId: crypto.randomUUID(), revision: 1, project: env.CFLAG_PROJECT, environment: env.CFLAG_ENVIRONMENT, outcomesEndAtMs, finalizeAtMs: outcomesEndAtMs + input.deliveryGraceMs, publicationState: "draft", desiredPolicy: null, confirmedPolicy: null };
     const result = await catalog.createDraft(actor, key, digest, run);
     return result.run ? reply(result.run, result.status) : reply({ error: "conflict" }, result.status);
+  }
+  const publishMatch = /^\/v1\/runs\/([^/]+)\/publish$/.exec(path);
+  if (request.method === "POST" && publishMatch) {
+    const key = request.headers.get("Idempotency-Key");
+    if (!key || key.length > 255) return reply({ error: "invalid_idempotency_key" }, 400);
+    let body: unknown;
+    try { body = await request.json(); } catch { return reply({ error: "invalid_request" }, 400); }
+    if (!body || typeof body !== "object" || Array.isArray(body) || Object.keys(body).length !== 1 || !("expectedRevision" in body) || !Number.isSafeInteger(body.expectedRevision)) return reply({ error: "invalid_request" }, 400);
+    const runId = publishMatch[1];
+    const run = await catalog.getDraft(runId);
+    if (!run) return reply({ error: "not_found" }, 404);
+    const testTimeHeader = env.CFLAG_TEST_FAULTS ? request.headers.get("X-Cflag-Test-Confirmed-At") : null;
+    const testTime = testTimeHeader === null ? undefined : Number(testTimeHeader);
+    if (testTime !== undefined && !Number.isSafeInteger(testTime)) return reply({ error: "invalid_request" }, 400);
+    const result = await publish(env, catalog, run, actor, key, body.expectedRevision as number, factContract, testTime);
+    return "run" in result && result.run ? reply(result.run, result.status) : reply({ error: result.status === 409 ? "conflict" : "publish_unavailable" }, result.status);
   }
   const match = /^\/v1\/runs\/([^/]+)$/.exec(path);
   if (request.method === "GET" && match) {

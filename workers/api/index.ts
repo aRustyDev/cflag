@@ -9,7 +9,7 @@ export { ExperimentFacts } from "./facts";
 type Reservation = { ok: true; record: string; completed: boolean } | { ok: false };
 type StoredOperation = { record: string; completed: number };
 
-function factContract(run: DraftRun): RunContract {
+export function factContract(run: DraftRun): RunContract {
   return { runId: run.runId, project: run.project, environment: run.environment,
     policyRevision: run.revision, startsAtMs: run.startsAtMs, endsAtMs: run.endsAtMs,
     conversionEvent: run.conversionEvent, attributionMs: run.attributionMs, deliveryGraceMs: run.deliveryGraceMs };
@@ -44,6 +44,8 @@ export class ExperimentCatalog extends SmokeStore {
     super(ctx, env);
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS runs (id TEXT PRIMARY KEY, flag_key TEXT NOT NULL UNIQUE, record TEXT NOT NULL)");
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS api_idempotency (actor TEXT NOT NULL, action TEXT NOT NULL, request_key TEXT NOT NULL, digest TEXT NOT NULL, response TEXT NOT NULL, PRIMARY KEY(actor, action, request_key))");
+    ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS publish_intents (run_id TEXT PRIMARY KEY, definition TEXT NOT NULL, digest TEXT NOT NULL, app_id TEXT NOT NULL, lease_token TEXT, lease_until INTEGER NOT NULL DEFAULT 0, failure TEXT)");
+    ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS publish_audit (id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL, actor TEXT NOT NULL, request_key TEXT NOT NULL, revision INTEGER NOT NULL, state TEXT NOT NULL, at_ms INTEGER NOT NULL)");
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS fixture_operations (operation_id TEXT PRIMARY KEY, input_digest TEXT NOT NULL, record TEXT NOT NULL, completed INTEGER NOT NULL DEFAULT 0)");
   }
   async createDraft(actor: string, key: string, digest: string, run: DraftRun): Promise<{ status: number; run?: DraftRun }> {
@@ -64,6 +66,79 @@ export class ExperimentCatalog extends SmokeStore {
   async getDraft(runId: string): Promise<DraftRun | null> {
     const row = this.ctx.storage.sql.exec<{ record: string }>("SELECT record FROM runs WHERE id = ?", runId).toArray()[0];
     return row ? JSON.parse(row.record) as DraftRun : null;
+  }
+
+  async claimPublish(runId: string, revision: number, actor: string, key: string, requestDigest: string, definition: string, digest: string, appId: string) {
+    const result = this.ctx.storage.transactionSync(() => {
+      const sql = this.ctx.storage.sql;
+      const row = sql.exec<{ record: string }>("SELECT record FROM runs WHERE id = ?", runId).toArray()[0];
+      if (!row) return { status: 404 };
+      const run = JSON.parse(row.record) as DraftRun;
+      if (run.revision !== revision) return { status: 409 };
+      const prior = sql.exec<{ digest: string; response: string }>("SELECT digest, response FROM api_idempotency WHERE actor = ? AND action = 'publish' AND request_key = ?", actor, key).toArray()[0];
+      if (prior && prior.digest !== requestDigest) return { status: 409 };
+      if (prior?.response) return { status: 200, run: JSON.parse(prior.response) as DraftRun };
+      if (run.publicationState === "conflict") return { status: 409 };
+      const intent = sql.exec<{ digest: string; definition: string; app_id: string; lease_until: number }>("SELECT digest, definition, app_id, lease_until FROM publish_intents WHERE run_id = ?", runId).toArray()[0];
+      if (intent && (intent.digest !== digest || intent.definition !== definition || intent.app_id !== appId)) return { status: 409 };
+      if (run.publicationState === "confirmed") {
+        if (!prior) sql.exec("INSERT INTO api_idempotency(actor, action, request_key, digest, response) VALUES (?, 'publish', ?, ?, ?)", actor, key, requestDigest, row.record);
+        return { status: 200, run };
+      }
+      if (intent && intent.lease_until > Date.now()) return { status: 503 };
+      const token = crypto.randomUUID();
+      const now = Date.now();
+      if (!prior) sql.exec("INSERT INTO api_idempotency(actor, action, request_key, digest, response) VALUES (?, 'publish', ?, ?, '')", actor, key, requestDigest);
+      if (!intent) sql.exec("INSERT INTO publish_intents(run_id, definition, digest, app_id, lease_token, lease_until) VALUES (?, ?, ?, ?, ?, ?)", runId, definition, digest, appId, token, now + 120000);
+      else sql.exec("UPDATE publish_intents SET lease_token = ?, lease_until = ? WHERE run_id = ?", token, now + 120000, runId);
+      run.publicationState = "publishing";
+      run.desiredPolicy = { digest, appId };
+      sql.exec("UPDATE runs SET record = ? WHERE id = ?", JSON.stringify(run), runId);
+      sql.exec("INSERT INTO publish_audit(run_id,actor,request_key,revision,state,at_ms) VALUES (?,?,?,?,?,?)", runId, actor, key, revision, "publishing", now);
+      return { status: 202, run, token };
+    });
+    await this.ctx.storage.sync();
+    return result;
+  }
+
+  async markLedgerInitialized(runId: string, token: string): Promise<boolean> {
+    const result = this.ctx.storage.transactionSync(() => {
+      const sql = this.ctx.storage.sql;
+      const intent = sql.exec<{ lease_token: string; lease_until: number }>("SELECT lease_token, lease_until FROM publish_intents WHERE run_id = ?", runId).toArray()[0];
+      if (!intent || intent.lease_token !== token || intent.lease_until <= Date.now()) return false;
+      const row = sql.exec<{ record: string }>("SELECT record FROM runs WHERE id = ?", runId).one();
+      const run = JSON.parse(row.record) as DraftRun;
+      run.ledgerInitialized = true;
+      sql.exec("UPDATE runs SET record = ? WHERE id = ?", JSON.stringify(run), runId);
+      return true;
+    });
+    await this.ctx.storage.sync();
+    return result;
+  }
+
+  async finishPublish(runId: string, token: string, actor: string, key: string, state: "confirmed" | "conflict" | "retryable", testConfirmedAtMs?: number) {
+    const result = this.ctx.storage.transactionSync(() => {
+      const sql = this.ctx.storage.sql;
+      const intent = sql.exec<{ digest: string; app_id: string; lease_token: string; lease_until: number }>("SELECT digest, app_id, lease_token, lease_until FROM publish_intents WHERE run_id = ?", runId).toArray()[0];
+      if (!intent || intent.lease_token !== token || intent.lease_until <= Date.now()) return { status: 503 };
+      const row = sql.exec<{ record: string }>("SELECT record FROM runs WHERE id = ?", runId).one();
+      const run = JSON.parse(row.record) as DraftRun;
+      const now = Date.now();
+      if (state === "confirmed") {
+        run.publicationState = "confirmed";
+        run.ledgerInitialized = true;
+        run.confirmedPolicy = { digest: intent.digest, appId: intent.app_id };
+        const confirmedAtMs = (this.env as Env).CFLAG_TEST_FAULTS && testConfirmedAtMs !== undefined ? testConfirmedAtMs : now;
+        run.launchWarning = confirmedAtMs > run.startsAtMs - 60000;
+      } else if (state === "conflict") run.publicationState = "conflict";
+      sql.exec("UPDATE runs SET record = ? WHERE id = ?", JSON.stringify(run), runId);
+      sql.exec("UPDATE publish_intents SET lease_token = NULL, lease_until = 0, failure = ? WHERE run_id = ?", state === "retryable" ? "transport" : null, runId);
+      sql.exec("INSERT INTO publish_audit(run_id,actor,request_key,revision,state,at_ms) VALUES (?,?,?,?,?,?)", runId, actor, key, run.revision, state, now);
+      if (state === "confirmed") sql.exec("UPDATE api_idempotency SET response = ? WHERE actor = ? AND action = 'publish' AND request_key = ?", JSON.stringify(run), actor, key);
+      return state === "confirmed" ? { status: 200, run } : { status: state === "conflict" ? 409 : 503 };
+    });
+    await this.ctx.storage.sync();
+    return result;
   }
 
   async confirmFixture(runId: string): Promise<void> {
