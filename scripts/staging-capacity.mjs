@@ -40,6 +40,10 @@ let reportFailure = false;
 let baselineStats;
 const started = performance.now();
 const initialStats = await request(fixture, "/__pilot/stats");
+if (!["total", "exposures", "outcomes", "watermark"].every(key => initialStats[key] === 0)) {
+  console.log(JSON.stringify({ runId, events: 0, initialStats, aborted: true }, null, 2));
+  throw new Error("Capacity workload requires a fresh empty run");
+}
 for (let batch = 0; batch < 2000; batch++) {
   if (reportFailure) break;
   const phase = batch < 800 ? "baseline" : "concurrent";
