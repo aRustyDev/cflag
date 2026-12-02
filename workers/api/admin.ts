@@ -46,6 +46,7 @@ export interface DraftRun extends DraftInput {
   confirmedPolicy: { digest: string; appId: string } | null;
   launchWarning?: boolean;
   ledgerInitialized?: boolean;
+  lifecycle?: { state: "closed"; revision: number; closedAtMs: number };
 }
 
 function normalize(value: unknown): DraftInput | null {
@@ -168,6 +169,28 @@ export async function handleAdmin(request: Request, env: AdminEnv, ctx: Executio
     const run: DraftRun = { ...input, runId: crypto.randomUUID(), revision: 1, project: env.CFLAG_PROJECT, environment: env.CFLAG_ENVIRONMENT, outcomesEndAtMs, finalizeAtMs: outcomesEndAtMs + input.deliveryGraceMs, publicationState: "draft", desiredPolicy: null, confirmedPolicy: null };
     const result = await catalog.createDraft(actor, key, digest, run);
     return result.run ? reply(result.run, result.status) : reply({ error: result.status === 403 ? "forbidden" : "conflict" }, result.status);
+  }
+  const closeApprovalMatch = /^\/v1\/runs\/([^/]+)\/close-approvals$/.exec(path);
+  if (env.CFLAG_AUTHORITY_ENABLED && request.method === "POST" && closeApprovalMatch) {
+    const key = request.headers.get("Idempotency-Key");
+    if (!key || key.length > 255) return reply({ error: "invalid_idempotency_key" }, 400);
+    let body: unknown;
+    try { body = await request.json(); } catch { return reply({ error: "invalid_request" }, 400); }
+    if (!body || typeof body !== "object" || Array.isArray(body) || Object.keys(body).join(",") !== "expectedLifecycleRevision" || !Number.isSafeInteger((body as { expectedLifecycleRevision: unknown }).expectedLifecycleRevision)) return reply({ error: "invalid_request" }, 400);
+    const result = await catalog.approveClose(actor, closeApprovalMatch[1], (body as { expectedLifecycleRevision: number }).expectedLifecycleRevision, key);
+    return result.approvalId ? reply(result, 201) : reply({ error: result.status === 403 ? "forbidden" : result.status === 404 ? "not_found" : "conflict" }, result.status);
+  }
+  const closeMatch = /^\/v1\/runs\/([^/]+)\/close-enrollment$/.exec(path);
+  if (env.CFLAG_AUTHORITY_ENABLED && request.method === "POST" && closeMatch) {
+    const key = request.headers.get("Idempotency-Key");
+    if (!key || key.length > 255) return reply({ error: "invalid_idempotency_key" }, 400);
+    let body: unknown;
+    try { body = await request.json(); } catch { return reply({ error: "invalid_request" }, 400); }
+    if (!body || typeof body !== "object" || Array.isArray(body)) return reply({ error: "invalid_request" }, 400);
+    const input = body as Record<string, unknown>;
+    if (Object.keys(input).sort().join(",") !== "approvalId,expectedLifecycleRevision" || typeof input.approvalId !== "string" || !input.approvalId || !Number.isSafeInteger(input.expectedLifecycleRevision)) return reply({ error: "invalid_request" }, 400);
+    const result = await catalog.closeEnrollment(actor, closeMatch[1], input.expectedLifecycleRevision as number, input.approvalId, key);
+    return result.run ? reply(result.run, 200) : reply({ error: result.status === 403 ? "forbidden" : result.status === 404 ? "not_found" : "conflict" }, result.status);
   }
   const auditMatch = /^\/v1\/runs\/([^/]+)\/publication-audit$/.exec(path);
   if (env.CFLAG_AUTHORITY_ENABLED && request.method === "GET" && auditMatch) {

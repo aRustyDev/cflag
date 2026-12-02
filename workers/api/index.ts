@@ -64,6 +64,7 @@ export class ExperimentCatalog extends SmokeStore {
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS authority_grants (actor TEXT PRIMARY KEY, roles TEXT NOT NULL, version INTEGER NOT NULL)");
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS authority_audit (id INTEGER PRIMARY KEY AUTOINCREMENT, actor TEXT NOT NULL, action TEXT NOT NULL, subject TEXT NOT NULL, detail TEXT NOT NULL, at_ms INTEGER NOT NULL)");
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS publish_approvals (id TEXT PRIMARY KEY, run_id TEXT NOT NULL, revision INTEGER NOT NULL, digest TEXT NOT NULL, app_id TEXT NOT NULL, approver TEXT NOT NULL, grant_version INTEGER NOT NULL, executor TEXT, request_key TEXT)");
+    ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS lifecycle_approvals (id TEXT PRIMARY KEY, run_id TEXT NOT NULL, expected_revision INTEGER NOT NULL, policy_revision INTEGER NOT NULL, policy_digest TEXT NOT NULL, app_id TEXT NOT NULL, approver TEXT NOT NULL, grant_version INTEGER NOT NULL, executor TEXT, request_key TEXT)");
     const authorityEnv = env as Env;
     if (authorityEnv.CFLAG_AUTHORITY_ENABLED && authorityEnv.CFLAG_AUTHORITY_BOOTSTRAP && !authorityEnv.CFLAG_AUTHORITY_BOOTSTRAP.startsWith("service:")) {
       ctx.storage.transactionSync(() => {
@@ -128,6 +129,59 @@ export class ExperimentCatalog extends SmokeStore {
     return result;
   }
 
+  async approveClose(actor: string, runId: string, expectedRevision: number, key: string) {
+    const result = this.ctx.storage.transactionSync(() => {
+      const sql = this.ctx.storage.sql;
+      if (actor.startsWith("service:") || !this.hasRole(actor, "approver")) return { status: 403 };
+      const requestDigest = JSON.stringify({ runId, expectedRevision });
+      const prior = sql.exec<{ digest: string; response: string }>("SELECT digest, response FROM api_idempotency WHERE actor = ? AND action = 'approve-close' AND request_key = ?", actor, key).toArray()[0];
+      if (prior) return prior.digest === requestDigest ? { status: 201, approvalId: prior.response } : { status: 409 };
+      const row = sql.exec<{ record: string }>("SELECT record FROM runs WHERE id = ?", runId).toArray()[0];
+      if (!row) return { status: 404 };
+      const run = JSON.parse(row.record) as DraftRun;
+      if (run.publicationState !== "confirmed" || !run.confirmedPolicy || run.lifecycle || expectedRevision !== 1 || Date.now() < run.endsAtMs) return { status: 409 };
+      const grant = sql.exec<{ version: number }>("SELECT version FROM authority_grants WHERE actor = ?", actor).one();
+      const approvalId = crypto.randomUUID();
+      sql.exec("INSERT INTO lifecycle_approvals(id, run_id, expected_revision, policy_revision, policy_digest, app_id, approver, grant_version) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", approvalId, runId, expectedRevision, run.revision, run.confirmedPolicy.digest, run.confirmedPolicy.appId, actor, grant.version);
+      sql.exec("INSERT INTO authority_audit(actor, action, subject, detail, at_ms) VALUES (?, 'approve-close', ?, ?, ?)", actor, runId, approvalId, Date.now());
+      sql.exec("INSERT INTO api_idempotency(actor, action, request_key, digest, response) VALUES (?, 'approve-close', ?, ?, ?)", actor, key, requestDigest, approvalId);
+      return { status: 201, approvalId };
+    });
+    await this.ctx.storage.sync();
+    return result;
+  }
+
+  async closeEnrollment(actor: string, runId: string, expectedRevision: number, approvalId: string, key: string): Promise<{ status: number; run?: DraftRun }> {
+    const result = this.ctx.storage.transactionSync(() => {
+      const sql = this.ctx.storage.sql;
+      if (!this.hasRole(actor, "operator")) return { status: 403 };
+      const row = sql.exec<{ record: string }>("SELECT record FROM runs WHERE id = ?", runId).toArray()[0];
+      if (!row) return { status: 404 };
+      const run = JSON.parse(row.record) as DraftRun;
+      const approval = sql.exec<{ approver: string; grant_version: number; executor: string | null; request_key: string | null }>(
+        "SELECT approver, grant_version, executor, request_key FROM lifecycle_approvals WHERE id = ? AND run_id = ? AND expected_revision = ? AND policy_revision = ? AND policy_digest = ? AND app_id = ?",
+        approvalId, runId, expectedRevision, run.revision, run.confirmedPolicy?.digest ?? "", run.confirmedPolicy?.appId ?? ""
+      ).toArray()[0];
+      if (!approval || approval.approver === actor || !this.hasRole(approval.approver, "approver")) return { status: 403 };
+      const grant = sql.exec<{ version: number }>("SELECT version FROM authority_grants WHERE actor = ?", approval.approver).one();
+      if (grant.version !== approval.grant_version || (approval.executor && (approval.executor !== actor || approval.request_key !== key))) return { status: 403 };
+      const requestDigest = JSON.stringify({ runId, expectedRevision, approvalId });
+      const prior = sql.exec<{ digest: string; response: string }>("SELECT digest, response FROM api_idempotency WHERE actor = ? AND action = 'close-enrollment' AND request_key = ?", actor, key).toArray()[0];
+      if (prior) return prior.digest === requestDigest ? { status: 200, run: JSON.parse(prior.response) as DraftRun } : { status: 409 };
+      if (run.publicationState !== "confirmed" || !run.confirmedPolicy || run.lifecycle || expectedRevision !== 1 || Date.now() < run.endsAtMs) return { status: 409 };
+      const now = Date.now();
+      run.lifecycle = { state: "closed", revision: expectedRevision + 1, closedAtMs: now };
+      const response = JSON.stringify(run);
+      sql.exec("UPDATE runs SET record = ? WHERE id = ?", response, runId);
+      sql.exec("UPDATE lifecycle_approvals SET executor = ?, request_key = ? WHERE id = ?", actor, key, approvalId);
+      sql.exec("INSERT INTO authority_audit(actor, action, subject, detail, at_ms) VALUES (?, 'execute-close', ?, ?, ?)", actor, runId, approvalId, now);
+      sql.exec("INSERT INTO api_idempotency(actor, action, request_key, digest, response) VALUES (?, 'close-enrollment', ?, ?, ?)", actor, key, requestDigest, response);
+      return { status: 200, run };
+    });
+    await this.ctx.storage.sync();
+    return result;
+  }
+
   async submitReport(runId: string, actor: string, key: string) { if (!this.hasRole(actor, "operator")) return { status: 403, job: null }; const result = new Jobs(this.ctx.storage).submit(runId, actor, key); await this.ctx.storage.sync(); return result; }
   async publicationAudit(actor: string, runId: string) {
     if (!this.hasRole(actor, "admin")) return { status: 403 };
@@ -136,13 +190,16 @@ export class ExperimentCatalog extends SmokeStore {
     const approvals = sql.exec<{ id: string; approver: string; grant_version: number; executor: string | null; request_key: string | null; revision: number }>(
       "SELECT id, approver, grant_version, executor, request_key, revision FROM publish_approvals WHERE run_id = ? ORDER BY rowid", runId
     ).toArray();
+    const lifecycleApprovals = sql.exec<{ id: string; approver: string; grant_version: number; executor: string | null; request_key: string | null; expected_revision: number; policy_revision: number; policy_digest: string; app_id: string }>(
+      "SELECT id, approver, grant_version, executor, request_key, expected_revision, policy_revision, policy_digest, app_id FROM lifecycle_approvals WHERE run_id = ? ORDER BY rowid", runId
+    ).toArray();
     const actions = sql.exec<{ actor: string; action: string; detail: string; at_ms: number }>(
       "SELECT actor, action, detail, at_ms FROM authority_audit WHERE subject = ? ORDER BY id", runId
     ).toArray();
     const publication = sql.exec<{ actor: string; request_key: string; revision: number; state: string; at_ms: number }>(
       "SELECT actor, request_key, revision, state, at_ms FROM publish_audit WHERE run_id = ? ORDER BY id", runId
     ).toArray();
-    return { status: 200, approvals, actions, publication };
+    return { status: 200, approvals, lifecycleApprovals, actions, publication };
   }
   async reportJob(id: string) { return new Jobs(this.ctx.storage).get(id); }
   async latestReport(runId: string) {

@@ -159,7 +159,73 @@ try {
   const audit = await query("cflag-api-ExperimentCatalog", "catalog/cflag/local", `SELECT actor, action, subject FROM authority_audit WHERE action = 'execute-publish' AND subject = '${run.runId}'`);
   assert.deepEqual(audit, [["fixture-executor", "execute-publish", run.runId]]);
   assert.equal(proxyCreates, 1);
-  console.log("PASS scoped grants, revocation, approval, publication retries, and audit");
+
+  const closeApproval = async (candidate, key, assertion = approver, revision = 1) =>
+    req(`/v1/runs/${candidate.runId}/close-approvals`, "POST", { expectedLifecycleRevision: revision }, key, assertion);
+  const close = async (candidate, approvalId, key, assertion = executor, revision = 1) =>
+    req(`/v1/runs/${candidate.runId}/close-enrollment`, "POST", { expectedLifecycleRevision: revision, approvalId }, key, assertion);
+  assert.equal((await closeApproval(run, "too-early")).status, 409);
+  assert.equal((await closeApproval(otherRun, "draft-close")).status, 409);
+  const pastStart = Date.now() - 120000;
+  const pastResponse = await req("/v1/runs", "POST", { flagKey: "authority-close", startsAtMs: pastStart, endsAtMs: pastStart + 60000, conversionEvent: "purchase" }, "past-draft", executor);
+  assert.equal(pastResponse.status, 201);
+  const pastRun = await pastResponse.json();
+  const publishApproval = await (await approve(pastRun)).json();
+  assert.equal((await execute(pastRun, publishApproval.approvalId, "past-publish")).status, 200);
+  const exposure = { schemaVersion: 1, eventId: "prior-exposure", occurredAtMs: pastStart + 1000, kind: "exposure", subjectKey: "synthetic", policyRevision: 1, arm: "control" };
+  const capture = async () => fetch(`${base}/__poc/capture`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ runId: pastRun.runId, events: [exposure] }) });
+  assert.equal((await (await capture()).json()).inserted, 1);
+  const report = await req(`/v1/runs/${pastRun.runId}/report-jobs`, "POST", {}, "before-close-report", executor);
+  assert.equal(report.status, 202);
+  const reportStatusUrl = (await report.json()).statusUrl;
+  let reportState;
+  for (let attempt = 0; attempt < 60; attempt++) {
+    reportState = await (await req(reportStatusUrl, "GET", undefined, "status", executor)).json();
+    if (reportState.state === "complete" || reportState.state === "failed") break;
+    await delay(250);
+  }
+  assert.equal(reportState.state, "complete");
+  const latestBefore = await (await req(`/v1/runs/${pastRun.runId}/reports/latest`, "GET", undefined, "latest", executor)).json();
+  assert.equal((await closeApproval(pastRun, "service-close-approval", executor)).status, 403);
+  assert.equal((await closeApproval(pastRun, "wrong-close-revision", approver, 2)).status, 409);
+  const staleClose = await (await closeApproval(pastRun, "stale-close-approval")).json();
+  assert.equal((await grant("fixture-approver", [])).status, 200);
+  assert.equal((await close(pastRun, staleClose.approvalId, "revoked-close")).status, 403);
+  assert.equal((await grant("fixture-approver", ["approver"])).status, 200);
+  assert.equal((await close(pastRun, staleClose.approvalId, "revoked-close")).status, 403);
+  const firstClose = await (await closeApproval(pastRun, "first-close-approval")).json();
+  const secondClose = await (await closeApproval(pastRun, "second-close-approval")).json();
+  assert.equal((await close(otherRun, firstClose.approvalId, "wrong-run")).status, 403);
+  assert.equal((await grant("fixture-executor", [])).status, 200);
+  assert.equal((await close(pastRun, firstClose.approvalId, "first-close")).status, 403);
+  assert.equal((await grant("fixture-executor", ["operator"])).status, 200);
+  const competing = await Promise.all([
+    close(pastRun, firstClose.approvalId, "first-close"),
+    close(pastRun, secondClose.approvalId, "second-close"),
+  ]);
+  assert.deepEqual(competing.map(response => response.status).sort(), [200, 409]);
+  const winnerIndex = competing.findIndex(response => response.status === 200);
+  const winner = await competing[winnerIndex].json();
+  const winningApproval = [firstClose, secondClose][winnerIndex];
+  const winningKey = ["first-close", "second-close"][winnerIndex];
+  assert.equal(winner.lifecycle.state, "closed");
+  assert.equal(winner.lifecycle.revision, 2);
+  assert.equal(winner.revision, pastRun.revision);
+  assert.deepEqual(await (await close(pastRun, winningApproval.approvalId, winningKey)).json(), winner);
+  assert.equal((await close(pastRun, winningApproval.approvalId, winningKey, executor, 2)).status, 403);
+  assert.equal((await (await capture()).json()).duplicates, 1);
+  assert.deepEqual(await (await req(`/v1/runs/${pastRun.runId}/reports/latest`, "GET", undefined, "latest", executor)).json(), latestBefore);
+  const closeAuditResponse = await req(`/v1/runs/${pastRun.runId}/publication-audit`, "GET", undefined, "audit-close", token);
+  const closeAudit = await closeAuditResponse.json();
+  const executions = closeAudit.actions.filter(action => action.action === "execute-close");
+  assert.equal(executions.length, 1);
+  assert.equal(executions[0].actor, "fixture-executor");
+  assert.equal(executions[0].detail, winningApproval.approvalId);
+  assert.equal(closeAudit.lifecycleApprovals.find(approval => approval.id === winningApproval.approvalId).approver, "fixture-approver");
+  await stop();
+  await start();
+  assert.deepEqual(await (await close(pastRun, winningApproval.approvalId, winningKey)).json(), winner);
+  console.log("PASS scoped grants, publication, approved closure, revocation, concurrency, restart, and audit");
 } finally {
   await stop();
   await new Promise((resolve) => proxy.close(resolve));
