@@ -1,0 +1,30 @@
+# Checkpoint recovery contract
+
+The agreed targets are a one-hour recovery point objective (RPO) and a one-hour recovery time objective (RTO). The checkpoint contract permits the loss of acknowledged writes after the chosen checkpoint. A commit receipt confirms that its owning fact store committed the event; it does not establish that a separately recoverable backup contains it. A stronger no-loss promise requires independently durable copies and a separate primary-loss demonstration.
+
+The RPO requires a usable coordinated checkpoint no more than one hour old at the time of the incident. The RTO runs from the decision to begin restoration through reconciliation and permission to reopen; restore-file copy time alone is insufficient. If either target cannot be met, record the breach and keep the affected scope held. Target approval is not evidence that a production checkpoint schedule, an independent restore domain, or an incident response team exists.
+
+## Authoritative state
+
+| State | Recovery authority and verification |
+| --- | --- |
+| Catalog, control and authorization | Scoped catalog SQLite: run and policy revision, publication and lifecycle intents, grants, approvals, audit, idempotency, report jobs and leases, snapshot rows and latest pointers. Reconcile current authority independently before allowing new control operations. |
+| Facts and receipts | Each scoped run's fact SQLite: immutable run contract, normalized facts, producer/event deduplication, sequence and final receipt gate, plus lifecycle gate history. Compare exact payload/digest and receipt sequence; a receipt alone does not recreate a lost fact. |
+| Flagship | Confirmed policy application, revision and canonical digest in the catalog, checked against management read-back. A missing, changed, unverified or ambiguously published flag keeps the scope held. Edge propagation is a separate check. |
+| Jobs and snapshots | Catalog job inputs, revision, pinned cutoff and watermark, retry state, complete immutable snapshots and latest pointer; compare a reanalysis at the same inputs with the restored aggregate. Do not reopen with unresolved jobs or a snapshot referring to missing facts. |
+| Independent evidence | Store the checkpoint manifest, timing, receipts and reconciliation decisions outside the failure domain. Do not include raw subject identifiers or secrets in a general incident record. Protect any evidence containing fact bodies as sensitive data. |
+
+## Restore and hold
+
+1. Block affected application and API ingress and suspend the report scheduler. Wait for in-flight requests and report leases to settle; preserve the evidence needed to decide whether a receipt or job was acknowledged. An operator-controlled ingress hold is required: the application does not yet have a recovery-mode switch.
+2. Identify the last coherent checkpoint and its age. Restore the catalog, all affected per-run fact objects and the matching policy state to their coordinated recovery point. Do not restore the shared catalog independently while unrelated scopes are serving traffic. Validate backups and scope before destructive action.
+3. Compare restored policy and lifecycle authority with the actual Flagship management read-back, current grants and any independent decisions. Reconcile draft/publish idempotency, audit and pending transitions. A policy or authority mismatch is a hold, not permission to overwrite the remote flag.
+4. Compare independently retained receipts with exact restored facts, producer keys and sequences; retry matching checkpointed events and check the original receipt. Account for every later receipt and any dependent report. Missing post-checkpoint facts are a known possibility, not evidence that they were recovered. Record the explicit loss decision or recover them from independently durable data before reopening.
+5. Reconcile jobs, leases, report inputs, final gates, immutable snapshots and latest pointers. Reanalyze the same pinned cutoff and watermark and compare the result. Check adjacent scopes and any external exports. An incomplete manifest, missing fact, uncertain authority or unexplained snapshot holds the scope.
+6. Record recovery-point age, time from restore decision through completed reconciliation, lost acknowledgments and the decision owner. Reopen ingress and scheduler only after the authorized operator accepts the evidence and any loss under the checkpoint contract.
+
+## Isolated rehearsal and limits
+
+`npm run smoke:recovery` exercises disposable local Workers state: it publishes two synthetic runs, commits facts and preserves independent receipts, creates interim and final reports and a pending job with a lost dispatch, stops the local process to copy a coherent checkpoint, then commits a later fact. It discards the disposable primary, restores the checkpoint, compares policy digests, exact facts and retries, completed job and final snapshot, and reanalysis, then recovers the pending job. A test ingress proxy remains closed for unresolved policy or the missing later receipt and opens only after a simulated loss decision. It reports checkpoint age and end-to-end restore/reconciliation duration against the one-hour targets.
+
+This measures one small local fixture and its operator decision is simulated. It neither implements production ingress isolation nor proves production backup cadence, independent backup durability, hosted restoration, or recovery time under production workload. Cloudflare SQLite-backed Durable Objects provide per-object point-in-time recovery, but [the PITR API is not supported in local development](https://developers.cloudflare.com/durable-objects/api/sqlite-storage-api/#pitr-point-in-time-recovery-api). Per-object bookmarks do not by themselves coordinate the catalog, facts, Flagship, independent receipts or an isolated restore domain. Production recovery remains unqualified until a hosted restore mechanism, checkpoint cadence, authority and hold procedure are exercised end to end against these targets.
