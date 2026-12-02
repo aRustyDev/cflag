@@ -129,6 +129,21 @@ export class ExperimentCatalog extends SmokeStore {
   }
 
   async submitReport(runId: string, actor: string, key: string) { if (!this.hasRole(actor, "operator")) return { status: 403, job: null }; const result = new Jobs(this.ctx.storage).submit(runId, actor, key); await this.ctx.storage.sync(); return result; }
+  async publicationAudit(actor: string, runId: string) {
+    if (!this.hasRole(actor, "admin")) return { status: 403 };
+    const sql = this.ctx.storage.sql;
+    if (!sql.exec("SELECT id FROM runs WHERE id = ?", runId).toArray().length) return { status: 404 };
+    const approvals = sql.exec<{ id: string; approver: string; grant_version: number; executor: string | null; request_key: string | null; revision: number }>(
+      "SELECT id, approver, grant_version, executor, request_key, revision FROM publish_approvals WHERE run_id = ? ORDER BY rowid", runId
+    ).toArray();
+    const actions = sql.exec<{ actor: string; action: string; detail: string; at_ms: number }>(
+      "SELECT actor, action, detail, at_ms FROM authority_audit WHERE subject = ? ORDER BY id", runId
+    ).toArray();
+    const publication = sql.exec<{ actor: string; request_key: string; revision: number; state: string; at_ms: number }>(
+      "SELECT actor, request_key, revision, state, at_ms FROM publish_audit WHERE run_id = ? ORDER BY id", runId
+    ).toArray();
+    return { status: 200, approvals, actions, publication };
+  }
   async reportJob(id: string) { return new Jobs(this.ctx.storage).get(id); }
   async latestReport(runId: string) {
     const jobs = new Jobs(this.ctx.storage);

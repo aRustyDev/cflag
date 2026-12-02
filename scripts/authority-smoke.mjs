@@ -150,6 +150,12 @@ try {
   const replays = await Promise.all(Array.from({ length: 4 }, () => execute(run, approved.approvalId)));
   assert(replays.every(response => response.status === 200));
   assert.equal((await execute(run, approved.approvalId, "different-key")).status, 403);
+  assert.equal((await req(`/v1/runs/${run.runId}/publication-audit`, "GET", undefined, "audit", executor)).status, 403);
+  const auditResponse = await req(`/v1/runs/${run.runId}/publication-audit`, "GET", undefined, "audit", token);
+  assert.equal(auditResponse.status, 200);
+  const auditDocument = await auditResponse.json();
+  assert.equal(auditDocument.actions.filter(action => action.action === "execute-publish").length, 1);
+  assert.equal(auditDocument.approvals.find(approval => approval.id === approved.approvalId).executor, "fixture-executor");
   const audit = await query("cflag-api-ExperimentCatalog", "catalog/cflag/local", `SELECT actor, action, subject FROM authority_audit WHERE action = 'execute-publish' AND subject = '${run.runId}'`);
   assert.deepEqual(audit, [["fixture-executor", "execute-publish", run.runId]]);
   assert.equal(proxyCreates, 1);

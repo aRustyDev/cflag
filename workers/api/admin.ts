@@ -169,6 +169,11 @@ export async function handleAdmin(request: Request, env: AdminEnv, ctx: Executio
     const result = await catalog.createDraft(actor, key, digest, run);
     return result.run ? reply(result.run, result.status) : reply({ error: result.status === 403 ? "forbidden" : "conflict" }, result.status);
   }
+  const auditMatch = /^\/v1\/runs\/([^/]+)\/publication-audit$/.exec(path);
+  if (env.CFLAG_AUTHORITY_ENABLED && request.method === "GET" && auditMatch) {
+    const result = await catalog.publicationAudit(actor, auditMatch[1]);
+    return result.status === 200 ? reply(result, 200) : reply({ error: result.status === 403 ? "forbidden" : "not_found" }, result.status);
+  }
   const reportMatch = /^\/v1\/runs\/([^/]+)\/report-jobs$/.exec(path);
   if (request.method === "POST" && reportMatch) {
     const key = request.headers.get("Idempotency-Key");
