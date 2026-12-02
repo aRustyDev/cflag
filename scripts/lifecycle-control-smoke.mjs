@@ -50,11 +50,19 @@ let onCreateObserved;
 let expectedRun;
 let proxyCreates = 0;
 let failUpdate = false;
+let delayObservation = false;
+let staleObservation;
 const proxy = createServer(async (incoming, outgoing) => {
   try {
     const chunks = [];
     for await (const chunk of incoming) chunks.push(chunk);
     if (incoming.method === "PUT" && failUpdate) { failUpdate = false; outgoing.writeHead(503).end(); return; }
+    if (incoming.method === "GET" && staleObservation) {
+      const stale = staleObservation;
+      staleObservation = undefined;
+      outgoing.writeHead(200, { "content-type": "application/json" }).end(stale);
+      return;
+    }
     if (incoming.method === "GET" && failRead) {
       failRead = false;
       outgoing.writeHead(503).end();
@@ -75,6 +83,10 @@ const proxy = createServer(async (incoming, outgoing) => {
       expectedRun = undefined;
     }
     if (incoming.method === "POST") proxyCreates++;
+    if (incoming.method === "PUT" && delayObservation) {
+      staleObservation = await (await fetch(base + incoming.url)).text();
+      delayObservation = false;
+    }
     const response = await fetch(base + incoming.url, { method: incoming.method, headers: { "content-type": "application/json" }, body: ["POST", "PUT"].includes(incoming.method) ? Buffer.concat(chunks) : undefined });
     const body = await response.text();
     if (incoming.method === "POST" && loseCreate) {
@@ -157,6 +169,10 @@ try {
   assert.equal((await grant("fixture-approver", ["approver"])).status, 200);
   assert.equal((await control("pause", 1, pause.approvalId, "pause")).status, 403);
   pause = await (await approval("pause", 1, "reauthorize-pause")).json();
+  delayObservation = true;
+  assert.equal((await control("pause", 1, pause.approvalId, "pause-recovered")).status, 503);
+  assert.equal((await capture([exposure("delayed-observation-held", "unseen", Date.now())])).reason, "enrollment_held");
+  assert.equal((await control("stop", 1, conflicting.approvalId, "conflict")).status, 403);
   const pauseResponse = await control("pause", 1, pause.approvalId, "pause-recovered");
   assert.equal(pauseResponse.status, 200, await pauseResponse.clone().text());
   const paused = await pauseResponse.json();
