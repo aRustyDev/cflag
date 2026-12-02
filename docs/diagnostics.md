@@ -17,8 +17,11 @@ SELECT COUNT(*) AS value
 FROM logs.workersLogs
 WHERE accountTag = '4d90c2d31b480584f8f878d2f62848ab'
   AND scriptName IN ('cflag-staging-fixture', 'cflag-staging-api', 'cflag-staging-report')
-  AND attributes['alert'] = TRUE
+  AND (attributes['alert'] = TRUE
+    OR (scriptName = 'cflag-staging-fixture' AND attributes['event'] = 'capture_failure'))
 ```
+
+The fixture clause preserves its existing failure alerts during a staged rollout. Once the fixture also emits the actionable `alert` field, remove that clause to avoid alerting on expected holds from older code.
 
 A separate threshold monitor on `value = 0` with a 45-minute manual window can detect a missing successful scheduler heartbeat, allowing for the 15-minute Cron cadence. A heartbeat does not prove individual report correctness; use report job state and snapshots for that. Set the monitor only after the candidate Worker has emitted a heartbeat and check the chosen retention and sampling settings.
 
