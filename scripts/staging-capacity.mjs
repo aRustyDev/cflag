@@ -36,14 +36,19 @@ const counts = { inserted: 0, duplicates: 0, rowsRead: 0, rowsWritten: 0, retrie
 const sequences = new Set();
 const latency = { single: [], baseline: [], concurrent: [] };
 const reports = [];
+let reportFailure = false;
 let baselineStats;
 const started = performance.now();
 const initialStats = await request(fixture, "/__pilot/stats");
 for (let batch = 0; batch < 2000; batch++) {
+  if (reportFailure) break;
   const phase = batch < 800 ? "baseline" : "concurrent";
   if (batch === 800) baselineStats = await request(fixture, "/__pilot/stats");
   if (batch === 800 || (batch > 800 && batch % 300 === 0)) {
-    reports.push(report(String(batch)).catch(error => ({ state: "error", error: String(error) })));
+    reports.push(report(String(batch)).catch(error => ({ state: "error", error: String(error) })).then(result => {
+      if (result.state !== "complete") reportFailure = true;
+      return result;
+    }));
   }
   const events = [];
   for (let i = 0; i < 25; i++) {
@@ -55,12 +60,15 @@ for (let batch = 0; batch < 2000; batch++) {
   const requests = phase === "baseline" && batch % 100 === 0 ? events.map(event => [event]) : [events];
   const batchReceipts = [];
   for (const requestEvents of requests) {
+    if (reportFailure) break;
     const time = performance.now();
     let result;
     for (let attempt = 0; attempt < 3; attempt++) {
+      if (reportFailure) break;
       try { result = await request(fixture, "/__pilot/capture", "POST", requestEvents); break; }
       catch (error) { if (attempt === 2) throw error; counts.retries++; await delay(500 * (attempt + 1)); }
     }
+    if (!result && reportFailure) break;
     latency[requestEvents.length === 1 ? "single" : phase].push(performance.now() - time);
     assert.equal(result.receipts.length, requestEvents.length);
     counts.inserted += result.inserted;
@@ -77,6 +85,7 @@ for (let batch = 0; batch < 2000; batch++) {
       batchReceipts.push(receipt);
     }
   }
+  if (reportFailure) break;
   if (batch % 100 === 0) {
     console.error(`Progress ${batch * 50}/100000 acknowledged facts (${phase})`);
     const retry = await request(fixture, "/__pilot/capture", "POST", events);
@@ -85,6 +94,10 @@ for (let batch = 0; batch < 2000; batch++) {
   }
 }
 const reportResults = await Promise.all(reports);
+if (reportFailure) {
+  console.log(JSON.stringify({ runId, events: sequences.size, counts, reports: reportResults, errors, aborted: true }, null, 2));
+  throw new Error("A concurrent report did not complete; capture stopped");
+}
 const stats = await request(fixture, "/__pilot/stats");
 assert.equal(sequences.size, 100000);
 assert.equal(stats.total, 100000);

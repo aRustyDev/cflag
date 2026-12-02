@@ -52,6 +52,8 @@ try {
   const failure = await runHarness();
   assert.equal(failure.exit, 1);
   assert.match(failure.errors, /A concurrent report did not complete/);
+  assert(failure.result.events < 100000, "Capture must stop after a report failure is observed");
+  assert(failure.result.reports.length > 0);
   assert(failure.result.reports.every(report => report.state === "failed"));
   console.log("PASS workload accounting, replay, and successful and failed concurrent reports");
 } finally {
