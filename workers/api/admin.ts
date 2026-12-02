@@ -5,11 +5,13 @@ import { publish, definition, digest } from "./publish";
 import { control } from "./control";
 import type { LifecycleAction } from "./facts";
 import type { ReportRunner } from "../report";
-import { scopedCatalogName } from "../names";
+import type { FixtureOperations } from "../fixture/managed";
+import { scopeName, scopedCatalogName, scopedFactsName } from "../names";
 
 export interface AdminEnv {
   CATALOG: DurableObjectNamespace<ExperimentCatalog>;
   FACTS: DurableObjectNamespace<ExperimentFacts>;
+  FIXTURE_OPERATIONS: DurableObjectNamespace<FixtureOperations>;
   FLAGSHIP_ACCOUNT_ID: string;
   FLAGSHIP_APP_ID: string;
   FLAGSHIP_API_TOKEN: string;
@@ -23,6 +25,7 @@ export interface AdminEnv {
   CFLAG_AUTHORITY_ENABLED: boolean;
   REPORT_RUNNER: Service<ReportRunner>;
   CFLAG_TEST_FAULTS: boolean;
+  CFLAG_RETENTION_ENABLED: boolean;
   CFLAG_TEST_JWKS: JSONWebKeySet | null;
 }
 
@@ -218,6 +221,38 @@ export async function handleAdmin(request: Request, env: AdminEnv, ctx: Executio
   if (env.CFLAG_AUTHORITY_ENABLED && request.method === "GET" && auditMatch) {
     const result = await catalog.publicationAudit(actor, auditMatch[1]);
     return result.status === 200 ? reply(result, 200) : reply({ error: result.status === 403 ? "forbidden" : "not_found" }, result.status);
+  }
+  const verifyRetentionMatch = /^\/v1\/runs\/([^/]+)\/retention-verification$/.exec(path);
+  if (!env.CFLAG_RETENTION_ENABLED && (verifyRetentionMatch || /^\/v1\/runs\/([^/]+)\/retention$/.test(path))) return reply({ error: "not_found" }, 404);
+  if (request.method === "POST" && verifyRetentionMatch) {
+    let body: unknown;
+    try { body = await request.json(); } catch { return reply({ error: "invalid_request" }, 400); }
+    if (!body || typeof body !== "object" || Array.isArray(body) || Object.keys(body).join(",") !== "snapshotId" || typeof (body as { snapshotId?: unknown }).snapshotId !== "string" || !(body as { snapshotId: string }).snapshotId) return reply({ error: "invalid_request" }, 400);
+    const result = await catalog.verifyRetention(actor, verifyRetentionMatch[1], (body as { snapshotId: string }).snapshotId);
+    return result.status === 200 ? reply(result, 200) : reply({ error: result.status === 403 ? "forbidden" : result.status === 404 ? "not_found" : "conflict" }, result.status);
+  }
+  const retentionMatch = /^\/v1\/runs\/([^/]+)\/retention$/.exec(path);
+  if (request.method === "GET" && retentionMatch) {
+    const result = await catalog.retentionStatus(actor, retentionMatch[1]);
+    return result.status === 200 ? reply(result, 200) : reply({ error: result.status === 403 ? "forbidden" : "not_found" }, result.status);
+  }
+  if (request.method === "POST" && retentionMatch) {
+    let body: unknown;
+    try { body = await request.json(); } catch { return reply({ error: "invalid_request" }, 400); }
+    if (!body || typeof body !== "object" || Array.isArray(body) || Object.keys(body).sort().join(",") !== "externalCleanupComplete,ingressQuiesced,noOutstandingObligations" || Object.values(body).some(value => value !== true)) return reply({ error: "invalid_request" }, 400);
+    const runId = retentionMatch[1];
+    const claim = await catalog.beginRetention(actor, runId, true);
+    if (claim.status === 200) return reply({ status: "retired" }, 200);
+    if (claim.status !== 202 || !claim.run) return reply({ error: claim.status === 403 ? "forbidden" : claim.status === 404 ? "not_found" : "retention_hold", ...(claim.reason ? { reason: claim.reason } : {}) }, claim.status);
+    const run = claim.run;
+    try {
+      if (!await env.FIXTURE_OPERATIONS.getByName(scopeName(run.project, run.environment)).retire(runId)) return reply({ error: "retention_hold", reason: "unassigned_operations" }, 409);
+      if (!await env.FACTS.getByName(scopedFactsName(run.project, run.environment, runId)).retire(factContract(run))) return reply({ error: "retention_hold", reason: "fact_contract_mismatch" }, 409);
+      const finished = await catalog.finishRetention(actor, runId);
+      return finished.status === 200 ? reply({ status: "retired" }, 200) : reply({ error: finished.status === 403 ? "forbidden" : "retention_hold" }, finished.status);
+    } catch {
+      return reply({ error: "retention_unavailable" }, 503);
+    }
   }
   const reportMatch = /^\/v1\/runs\/([^/]+)\/report-jobs$/.exec(path);
   if (request.method === "POST" && reportMatch) {

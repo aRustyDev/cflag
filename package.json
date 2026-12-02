@@ -24,6 +24,7 @@
     "smoke:report-jobs": "node scripts/report-jobs-smoke.mjs",
     "smoke:recovery": "node scripts/recovery-smoke.mjs",
     "smoke:retention-policy": "node scripts/retention-policy-smoke.mjs",
+    "smoke:retention": "node scripts/retention-smoke.mjs",
     "smoke:inference": "node scripts/inference-smoke.mjs",
     "smoke:staging-capacity": "node scripts/staging-capacity.mjs",
     "smoke:pilot": "node scripts/pilot-smoke.mjs",

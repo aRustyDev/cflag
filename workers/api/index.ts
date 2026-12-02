@@ -8,6 +8,7 @@ import { ExperimentFacts, fixtureRuns, hashFacts, normalizeFacts } from "./facts
 import type { CaptureResult, LifecycleAction, RunContract } from "./facts";
 import type { LifecycleGateReceipt } from "./facts";
 import { LifecycleControls } from "./lifecycle";
+import { Retention } from "./retention";
 export { ExperimentFacts } from "./facts";
 
 type Reservation = { ok: true; record: string; completed: boolean } | { ok: false };
@@ -68,6 +69,7 @@ export class ExperimentCatalog extends SmokeStore {
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS publish_approvals (id TEXT PRIMARY KEY, run_id TEXT NOT NULL, revision INTEGER NOT NULL, digest TEXT NOT NULL, app_id TEXT NOT NULL, approver TEXT NOT NULL, grant_version INTEGER NOT NULL, executor TEXT, request_key TEXT)");
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS lifecycle_approvals (id TEXT PRIMARY KEY, run_id TEXT NOT NULL, expected_revision INTEGER NOT NULL, policy_revision INTEGER NOT NULL, policy_digest TEXT NOT NULL, app_id TEXT NOT NULL, approver TEXT NOT NULL, grant_version INTEGER NOT NULL, executor TEXT, request_key TEXT)");
     LifecycleControls.prepare(ctx.storage);
+    Retention.prepare(ctx.storage);
     const authorityEnv = env as Env;
     if (authorityEnv.CFLAG_AUTHORITY_ENABLED && authorityEnv.CFLAG_AUTHORITY_BOOTSTRAP && !authorityEnv.CFLAG_AUTHORITY_BOOTSTRAP.startsWith("service:")) {
       ctx.storage.transactionSync(() => {
@@ -90,6 +92,11 @@ export class ExperimentCatalog extends SmokeStore {
   async authorized(actor: string, role: string): Promise<boolean> { return this.hasRole(actor, role); }
 
   private controls() { return new LifecycleControls(this.ctx.storage, (actor, role) => this.hasRole(actor, role)); }
+  private retention() { return new Retention(this.ctx.storage, (actor, role) => this.hasRole(actor, role)); }
+  async retentionStatus(actor: string, runId: string) { return this.retention().status(actor, runId); }
+  async verifyRetention(actor: string, runId: string, snapshotId: string) { const result = this.retention().verify(actor, runId, snapshotId); await this.ctx.storage.sync(); return result; }
+  async beginRetention(actor: string, runId: string, attested: boolean) { const result = this.retention().begin(actor, runId, attested); await this.ctx.storage.sync(); return result; }
+  async finishRetention(actor: string, runId: string) { const result = this.retention().finish(actor, runId); await this.ctx.storage.sync(); return result; }
   async approveControl(actor: string, runId: string, action: LifecycleAction, revision: number, key: string) { return this.controls().approve(actor, runId, action, revision, key); }
   async claimControl(actor: string, runId: string, action: LifecycleAction, revision: number, approvalId: string, key: string) { return this.controls().claim(actor, runId, action, revision, approvalId, key); }
   async releaseControl(runId: string, token: string) { return this.controls().release(runId, token); }
@@ -232,8 +239,13 @@ export class ExperimentCatalog extends SmokeStore {
       const sql = this.ctx.storage.sql;
       if (!this.hasRole(actor, "operator")) return { status: 403 };
       const prior = sql.exec<{ digest: string; response: string }>("SELECT digest, response FROM api_idempotency WHERE actor = ? AND action = 'create-draft' AND request_key = ?", actor, key).toArray()[0];
-      if (prior) return prior.digest === digest ? { status: 201, run: JSON.parse(prior.response) as DraftRun } : { status: 409 };
+      if (prior) {
+        const previous = JSON.parse(prior.response) as DraftRun;
+        if (!sql.exec("SELECT id FROM runs WHERE id = ?", previous.runId).toArray().length) return { status: 409 };
+        return prior.digest === digest ? { status: 201, run: previous } : { status: 409 };
+      }
       if (sql.exec("SELECT id FROM runs WHERE flag_key = ?", run.flagKey).toArray().length) return { status: 409 };
+      if (sql.exec("SELECT run_id FROM retention_intents WHERE flag_key = ?", run.flagKey).toArray().length) return { status: 409 };
       const response = JSON.stringify(run);
       sql.exec("INSERT INTO runs (id, flag_key, record) VALUES (?, ?, ?)", run.runId, run.flagKey, response);
       sql.exec("INSERT INTO admin_audit(run_id, actor, request_key, revision, action, at_ms) VALUES (?, ?, ?, ?, ?, ?)", run.runId, actor, key, run.revision, "create-draft", Date.now());

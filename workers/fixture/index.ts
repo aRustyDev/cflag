@@ -50,6 +50,7 @@ export default {
       const body = await request.json() as { runId: string; store: string; project: string; environment: string };
       if (body.store === "facts") return Response.json(await env.CFLAG_CAPTURE.testRetireFacts(body.runId));
       if (body.store === "operations") return Response.json(await env.FIXTURE_OPERATIONS.getByName(`${body.project}/${body.environment}`).retire(body.runId));
+      if (body.store === "inspect") return Response.json(await env.FIXTURE_OPERATIONS.getByName(`${body.project}/${body.environment}`).isRetired(body.runId));
       return new Response("Invalid store", { status: 400 });
     }
     if (env.CFLAG_TEST_FAULTS && url.pathname === "/__poc/capture-second" && request.method === "POST") {
