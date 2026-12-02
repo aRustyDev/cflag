@@ -107,8 +107,8 @@ async function query(namespace, object, sql) {
   return (await response.json()).result[0].rows;
 }
 
-async function action(path, body, fault) {
-  return fetch(`${base}/__managed/${path}`, { method: "POST", headers: { "content-type": "application/json", ...(fault ? { "X-Cflag-Test-Fault": fault } : {}) }, body: JSON.stringify(body) });
+async function action(path, body, fault, failTelemetry = false) {
+  return fetch(`${base}/__managed/${path}`, { method: "POST", headers: { "content-type": "application/json", ...(fault ? { "X-Cflag-Test-Fault": fault } : {}), ...(failTelemetry ? { "X-Cflag-Test-Telemetry": "fail" } : {}) }, body: JSON.stringify(body) });
 }
 async function json(response, status = 200) {
   assert.equal(response.status, status, await response.clone().text());
@@ -276,6 +276,17 @@ try {
   assert.deepEqual(await query("cflag-api-ExperimentFacts", `facts/cflag/local/${run.runId}`, "SELECT contract FROM run_contract"), contractRows);
   const baseline = await json(await action("experience", { operationId: "missing" }));
   assert.equal(baseline.record.decision.reason, "missing_identity");
+  const lagJob = await submitReport(run.runId, "diagnostic-lag", true);
+  await catalogQuery(`UPDATE report_jobs SET record = json_set(record, '$.requestedAtMs', ${Date.now() - 65000}) WHERE id = '${lagJob.jobId}'`);
+  await schedule(Date.now());
+  assert.equal((await waitComplete(lagJob.jobId)).state, "complete");
+  const sinkFailureInput = { operationId: "diagnostic-sink-failure", userId: identities.control };
+  const sinkFailureResult = await json(await action("experience", sinkFailureInput, undefined, true));
+  assert.equal(sinkFailureResult.record.decision.experience, "control");
+  assert.equal(sinkFailureResult.receipt.inserted, 1);
+  const sinkFailureReplay = await json(await action("experience", sinkFailureInput, undefined, true));
+  assert.equal(sinkFailureReplay.receipt.duplicates, 1);
+  assert.deepEqual(sinkFailureReplay.receipt.receipts, sinkFailureResult.receipt.receipts);
   const rollover = { operationId: "rollover-pending", userId: identities.control };
   await json(await action("experience", rollover, "lost_reply"), 503);
   const currentRollover = { operationId: "rollover-current", userId: identities.treatment };
@@ -388,6 +399,19 @@ try {
     assert.equal(blocked.status, 404, path);
   }
   assert.deepEqual(await json(await action("conversion", latePurchase)), late);
+  const diagnosticNames = ["evaluation_diagnostic", "capture_completed", "capture_failure", "capture_held", "capture_lag", "outcome_skipped", "report_completed", "report_failed", "report_dispatch_failed", "report_lag", "report_scheduler_tick"];
+  const diagnosticLines = output.split("\n").filter(line => diagnosticNames.some(name => line.includes(`"event":"${name}"`)));
+  assert(diagnosticLines.some(line => line.includes('"category":"revision_mismatch"') && line.includes(`"runId":"${run.runId}"`) && line.includes('"policyRevision":2') && line.includes('"observedRevision":1')));
+  assert(diagnosticLines.some(line => line.includes('"category":"missing_identity"')));
+  assert(diagnosticLines.some(line => line.includes('"event":"report_completed"') && line.includes(`"runId":"${run.runId}"`) && line.includes('"policyRevision":1')));
+  assert(diagnosticLines.some(line => line.includes('"event":"report_lag"') && line.includes(`"jobId":"${lagJob.jobId}"`) && line.includes('"policyRevision":1')));
+  assert(diagnosticLines.some(line => line.includes('"event":"report_scheduler_tick"')));
+  const allowedDiagnosticFields = new Set(["event", "project", "environment", "runId", "policyRevision", "correlationId", "jobId", "category", "observedRevision", "observedVariant", "status", "kind", "trigger", "phase", "durationMs", "queueLagMs", "attempt", "watermark"]);
+  for (const line of diagnosticLines) {
+    for (const forbidden of [env.CFLAG_SUBJECT_SECRET, ...Object.values(identities), "synthetic-out-of-order", '"subjectKey"', '"eventId"', '"conversionEvent"']) assert(!line.includes(forbidden), `Unsafe diagnostic output: ${forbidden}`);
+    const payload = JSON.parse(line.slice(line.indexOf("{"), line.lastIndexOf("}") + 1));
+    assert(Object.keys(payload).every(key => allowedDiagnosticFields.has(key)), `Unexpected diagnostic field: ${Object.keys(payload)}`);
+  }
   console.log("PASS alternate Flagship app, run rollover, baseline and late purchases, fixture isolation, manual cutoff, and published reports");
 } catch (error) {
   console.error(output);

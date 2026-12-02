@@ -3,10 +3,12 @@ import type { ExperimentCatalog, ExperimentFacts } from "../api";
 import { catalogName, factsName, scopedCatalogName, scopedFactsName } from "../names";
 import { fixtureRuns } from "../api/facts";
 import type { BinaryAggregateV1 } from "../api/facts";
+import { emitDiagnostic } from "../../packages/diagnostics";
 
 export type AggregateResult = { ok: true; aggregate: BinaryAggregateV1 } | { ok: false; error: "unknown_run" | "invalid" };
 
 interface Env {
+  CFLAG_REPORT_LAG_MS: number;
   CATALOG: DurableObjectNamespace<ExperimentCatalog>;
   FACTS: DurableObjectNamespace<ExperimentFacts>;
   CFLAG_PROJECT: string;
@@ -21,6 +23,9 @@ async function runJob(env: Env, jobId: string): Promise<void> {
   if (!job || !job.leaseToken) return;
   const token = job.leaseToken;
   const startedAt = Date.now();
+  const scope = { project: env.CFLAG_PROJECT, environment: env.CFLAG_ENVIRONMENT, runId: job.runId, policyRevision: job.revision };
+  const queueLagMs = Math.max(0, startedAt - job.requestedAtMs);
+  if (queueLagMs > env.CFLAG_REPORT_LAG_MS) emitDiagnostic({ event: "report_lag", scope, jobId, trigger: job.trigger, phase: job.phase, queueLagMs, attempt: job.attempts });
   try {
     const execute = async () => {
       let watermark = job.watermark;
@@ -30,14 +35,14 @@ async function runJob(env: Env, jobId: string): Promise<void> {
       }
       const aggregate = await env.FACTS.getByName(scopedFactsName(env.CFLAG_PROJECT, env.CFLAG_ENVIRONMENT, job.runId)).aggregate(job.asOfMs, watermark);
       const completed = await catalog.updateReport(jobId, token, "complete", aggregate);
-      if (completed) console.log(JSON.stringify({ event: "report_completed", runId: job.runId, jobId, trigger: job.trigger, phase: job.phase, durationMs: Date.now() - startedAt, watermark }));
+      if (completed) emitDiagnostic({ event: "report_completed", scope, jobId, trigger: job.trigger, phase: job.phase, durationMs: Date.now() - startedAt, queueLagMs, watermark });
     };
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       await Promise.race([execute(), new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("Report budget exceeded")), 10000); })]);
     } finally { if (timer !== undefined) clearTimeout(timer); }
   } catch {
-    console.log(JSON.stringify({ event: "report_failed", runId: job.runId, jobId, trigger: job.trigger, attempt: job.attempts, durationMs: Date.now() - startedAt }));
+    emitDiagnostic({ event: "report_failed", scope, jobId, trigger: job.trigger, phase: job.phase, attempt: job.attempts, durationMs: Date.now() - startedAt, queueLagMs });
     await catalog.updateReport(jobId, token, "failure", null);
   }
 }
@@ -64,9 +69,11 @@ export class ReportRunner extends WorkerEntrypoint<Env> {
 // The marker supports the existing local topology smoke test.
 export default {
   async scheduled(controller: ScheduledController, env: Env): Promise<void> {
+    const startedAt = Date.now();
     const catalog = env.CATALOG.getByName(scopedCatalogName(env.CFLAG_PROJECT, env.CFLAG_ENVIRONMENT));
     await catalog.enqueueReports(controller.scheduledTime);
     for (const jobId of await catalog.eligibleReports(20)) await runJob(env, jobId);
+    emitDiagnostic({ event: "report_scheduler_tick", scope: { project: env.CFLAG_PROJECT, environment: env.CFLAG_ENVIRONMENT, runId: "", policyRevision: 0 }, durationMs: Date.now() - startedAt });
     if (!env.CFLAG_POC_FIXTURES && !env.CFLAG_TEST_FAULTS) return;
     await env.CATALOG.getByName(catalogName).writeMarker(JSON.stringify({
       cron: controller.cron,
