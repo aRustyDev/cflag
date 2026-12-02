@@ -10,7 +10,7 @@ function canonical(value: unknown): string {
   return `{${Object.keys(record).sort().map((key) => `${JSON.stringify(key)}:${canonical(record[key])}`).join(",")}}`;
 }
 
-function definition(run: DraftRun) {
+export function definition(run: DraftRun) {
   const variations = Object.fromEntries(["control", "treatment", "excluded"].map((arm) => [arm, {
     schemaVersion: 1, runId: run.runId, policyRevision: run.revision, arm,
     startsAtMs: run.startsAtMs, endsAtMs: run.endsAtMs,
@@ -21,7 +21,7 @@ function definition(run: DraftRun) {
   ] };
 }
 
-async function digest(value: unknown): Promise<string> {
+export async function digest(value: unknown): Promise<string> {
   const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(canonical(value)));
   return Array.from(new Uint8Array(bytes), (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
@@ -37,13 +37,13 @@ function observed(value: unknown) {
   }) };
 }
 
-export async function publish(env: AdminEnv, catalog: DurableObjectStub<ExperimentCatalog>, run: DraftRun, actor: string, key: string, revision: number, contract: (run: DraftRun) => RunContract, testConfirmedAtMs?: number) {
+export async function publish(env: AdminEnv, catalog: DurableObjectStub<ExperimentCatalog>, run: DraftRun, actor: string, key: string, revision: number, contract: (run: DraftRun) => RunContract, testConfirmedAtMs?: number, approvalId?: string) {
   const local = Boolean(env.CFLAG_TEST_FAULTS && env.FLAGSHIP_TEST_ORIGIN);
   if (!env.FLAGSHIP_APP_ID || (!local && (!env.FLAGSHIP_ACCOUNT_ID || !env.FLAGSHIP_API_TOKEN))) return { status: 503 };
   const desired = definition(run);
   const desiredDigest = await digest(desired);
   const requestDigest = await digest({ runId: run.runId, expectedRevision: revision });
-  const claim = await catalog.claimPublish(run.runId, revision, actor, key, requestDigest, canonical(desired), desiredDigest, env.FLAGSHIP_APP_ID);
+  const claim = await catalog.claimPublish(run.runId, revision, actor, key, requestDigest, canonical(desired), desiredDigest, env.FLAGSHIP_APP_ID, approvalId);
   if (claim.status !== 202 || !claim.run || !claim.token) return claim;
   const token = claim.token;
   try {

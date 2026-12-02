@@ -13,6 +13,7 @@
     "smoke:capture": "node scripts/capture-smoke.mjs",
     "smoke:aggregate": "node scripts/aggregate-smoke.mjs",
     "smoke:e2e": "node scripts/e2e-smoke.mjs",
+    "smoke:authority": "node scripts/authority-smoke.mjs",
     "smoke:catalog": "node scripts/catalog-smoke.mjs",
     "smoke:ledger": "node scripts/ledger-smoke.mjs",
     "smoke:publication": "node scripts/publication-smoke.mjs",

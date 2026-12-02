@@ -49,6 +49,8 @@ export const apiWorker = defineWorker({
     CFLAG_TEST_JWKS: bindings.json(process.env.CFLAG_TEST_JWKS ? JSON.parse(process.env.CFLAG_TEST_JWKS) : null),
     CFLAG_POC_FIXTURES: bindings.json(process.env.CFLAG_POC_FIXTURES === "1"),
     CFLAG_BENCHMARK_RUN_ID: bindings.text(benchmarkRunId),
+    CFLAG_AUTHORITY_BOOTSTRAP: bindings.text(process.env.CFLAG_AUTHORITY_BOOTSTRAP ?? ""),
+    CFLAG_AUTHORITY_ENABLED: bindings.json(environment !== "local" || process.env.CFLAG_AUTHORITY_ENABLED === "1"),
     CFLAG_ADMIN_ACTORS: bindings.json(process.env.CFLAG_ADMIN_ACTORS ? JSON.parse(process.env.CFLAG_ADMIN_ACTORS) : []),
     CFLAG_PRODUCERS: bindings.json(process.env.CFLAG_PRODUCERS ? JSON.parse(process.env.CFLAG_PRODUCERS) : ["cflag-fixture"]),
     CFLAG_TEST_FAULTS: bindings.json(process.env.CFLAG_TEST_FAULTS === "1"),
