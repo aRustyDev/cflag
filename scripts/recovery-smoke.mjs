@@ -15,8 +15,11 @@ const base = "http://127.0.0.1:18828", appId = "0000000000000000000000000000cf34
 const { publicKey, privateKey } = await generateKeyPair("RS256", { extractable: true });
 const jwk = { ...await exportJWK(publicKey), kid: "fixture-key", alg: "RS256", use: "sig" };
 const issuer = "https://fixture.cloudflareaccess.com", audience = "fixture-audience";
-const token = await new SignJWT({}).setProtectedHeader({ alg: "RS256", kid: "fixture-key" }).setIssuer(issuer).setAudience(audience).setSubject("fixture-operator").setExpirationTime("1h").sign(privateKey);
-const env = { ...process.env, CFLAG_ADMIN_ACTORS: JSON.stringify(["fixture-operator", "service:fixture-operator"]), CFLAG_TEST_FAULTS: "1", CFLAG_POC_FIXTURES: "0", FLAGSHIP_APP_ID: appId, FLAGSHIP_TEST_ORIGIN: "http://127.0.0.1:18829", CFLAG_STATE_DIR: state, CFLAG_PROJECT: "cflag", CFLAG_ENVIRONMENT: "local", ACCESS_ISSUER: issuer, ACCESS_AUDIENCE: audience, CFLAG_TEST_JWKS: JSON.stringify({ keys: [jwk] }) };
+const sign = subject => new SignJWT({}).setProtectedHeader({ alg: "RS256", kid: "fixture-key" }).setIssuer(issuer).setAudience(audience).setSubject(subject).setExpirationTime("1h").sign(privateKey);
+const token = await sign("fixture-operator");
+const executor = await sign("fixture-executor");
+const approver = await sign("fixture-approver");
+const env = { ...process.env, CFLAG_ADMIN_ACTORS: JSON.stringify(["fixture-operator", "service:fixture-operator"]), CFLAG_AUTHORITY_ENABLED: "1", CFLAG_AUTHORITY_BOOTSTRAP: "fixture-operator", CFLAG_TEST_FAULTS: "1", CFLAG_POC_FIXTURES: "0", FLAGSHIP_APP_ID: appId, FLAGSHIP_TEST_ORIGIN: "http://127.0.0.1:18829", CFLAG_STATE_DIR: state, CFLAG_PROJECT: "cflag", CFLAG_ENVIRONMENT: "local", ACCESS_ISSUER: issuer, ACCESS_AUDIENCE: audience, CFLAG_TEST_JWKS: JSON.stringify({ keys: [jwk] }) };
 let server, output = "", launch = 0;
 const proxy = createServer(async (incoming, outgoing) => {
   try {
@@ -52,8 +55,8 @@ async function stop() {
   const done = new Promise(resolve => server.once("exit", resolve));
   process.kill(-server.pid, "SIGTERM"); await done;
 }
-async function request(path, method = "GET", body, key = "read") {
-  return fetch(base + path, { method, headers: { "Cf-Access-Jwt-Assertion": token, "Idempotency-Key": key, "content-type": "application/json" }, body: body === undefined ? undefined : JSON.stringify(body) });
+async function request(path, method = "GET", body, key = "read", assertion = executor) {
+  return fetch(base + path, { method, headers: { "Cf-Access-Jwt-Assertion": assertion, "Idempotency-Key": key, "content-type": "application/json" }, body: body === undefined ? undefined : JSON.stringify(body) });
 }
 async function checked(response, status = 200) {
   assert.equal(response.status, status, await response.clone().text()); return response.json();
@@ -67,12 +70,13 @@ const catalog = sql => query("cflag-api-ExperimentCatalog", "catalog/cflag/local
 const facts = (id, sql) => query("cflag-api-ExperimentFacts", `facts/cflag/local/${id}`, sql);
 async function draft(flagKey, endsAtMs) {
   const run = await checked(await request("/v1/runs", "POST", { flagKey, startsAtMs: Date.now() - 60000, endsAtMs, attributionMs: 1000, deliveryGraceMs: 1000, conversionEvent: "purchase" }, `draft-${flagKey}`), 201);
-  const confirmed = await checked(await request(`/v1/runs/${run.runId}/publish`, "POST", { expectedRevision: run.revision }, `publish-${flagKey}`));
+  const approval = await checked(await request(`/v1/runs/${run.runId}/approvals`, "POST", { expectedRevision: run.revision }, `approve-${flagKey}`, approver), 201);
+  const confirmed = await checked(await request(`/v1/runs/${run.runId}/publish`, "POST", { expectedRevision: run.revision, approvalId: approval.approvalId }, `publish-${flagKey}`));
   assert.equal(confirmed.publicationState, "confirmed"); return confirmed;
 }
 const capture = async (runId, event, receiptTime) => checked(await fetch(`${base}/__poc/capture`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ runId, events: [event], testReceiptTime: receiptTime }) }));
 async function submit(run, key, lostKickoff = false) {
-  const response = await fetch(`${base}/v1/runs/${run.runId}/report-jobs`, { method: "POST", headers: { "Cf-Access-Jwt-Assertion": token, "Idempotency-Key": key, "content-type": "application/json", ...(lostKickoff ? { "X-Cflag-Test-Fault": "lost-kickoff" } : {}) }, body: "{}" });
+  const response = await fetch(`${base}/v1/runs/${run.runId}/report-jobs`, { method: "POST", headers: { "Cf-Access-Jwt-Assertion": executor, "Idempotency-Key": key, "content-type": "application/json", ...(lostKickoff ? { "X-Cflag-Test-Fault": "lost-kickoff" } : {}) }, body: "{}" });
   return checked(response, 202);
 }
 async function completed(job) {
@@ -90,10 +94,12 @@ async function flag(run) {
   const f = body.result;
   return { key: f.key, enabled: f.enabled, default_variation: f.default_variation, variations: f.variations, rules: f.rules.map(r => ({ priority: r.priority, conditions: r.conditions, serve_variation: r.serve_variation, rollout: r.rollout })) };
 }
-function mayReopen({ policyOk, checkpointOk, unaccountedReceipts }) { return policyOk && checkpointOk && unaccountedReceipts.length === 0; }
+function mayReopen({ policyOk, checkpointOk, authorityOk, unaccountedReceipts }) { return policyOk && checkpointOk && authorityOk && unaccountedReceipts.length === 0; }
 
 try {
   await start();
+  await checked(await request("/v1/authority/grants", "PUT", { actor: "fixture-executor", roles: ["operator"] }, "grant-executor", token));
+  await checked(await request("/v1/authority/grants", "PUT", { actor: "fixture-approver", roles: ["approver"] }, "grant-approver", token));
   const finalRun = await draft("recovery-final", Date.now() + 15000);
   const activeRun = await draft("recovery-active", Date.now() + 3600000);
   const finalFact = { schemaVersion: 1, eventId: "checkpoint-final", kind: "exposure", subjectKey: "synthetic-final", policyRevision: finalRun.revision, occurredAtMs: finalRun.startsAtMs + 1000, arm: "control" };
@@ -115,15 +121,27 @@ try {
   await writeFile(evidence, JSON.stringify({ finalReceipt, activeReceipt, snapshot, finalJob, pendingJob, finalRun, activeRun }), { mode: 0o600 });
   await stop(); await cp(state, backup, { recursive: true });
   await start();
+  await checked(await request("/v1/authority/grants", "PUT", { actor: "fixture-executor", roles: [] }, "revoke-after-checkpoint", token));
+  const authoritativeGrant = await catalog("SELECT roles, version FROM authority_grants WHERE actor = 'fixture-executor'");
+  assert.deepEqual(authoritativeGrant, [["[]", 2]]);
+  assert.equal((await request(`/v1/runs/${finalRun.runId}`)).status, 403);
   const laterFact = { ...activeFact, eventId: "after-checkpoint", subjectKey: "synthetic-later" };
   const laterReceipt = await capture(activeRun.runId, laterFact);
   assert.equal(laterReceipt.inserted, 1);
-  const independent = JSON.parse(await readFile(evidence, "utf8")); independent.laterReceipt = laterReceipt;
+  const independent = JSON.parse(await readFile(evidence, "utf8")); independent.laterReceipt = laterReceipt; independent.authoritativeGrant = authoritativeGrant;
   await writeFile(evidence, JSON.stringify(independent), { mode: 0o600 });
   await stop(); await rm(state, { recursive: true });
   const restoreStarted = performance.now(); await cp(backup, state, { recursive: true }); await start();
   assert.equal((await fetch(`http://127.0.0.1:18830/v1/runs/${finalRun.runId}`)).status, 503);
   const persisted = JSON.parse(await readFile(evidence, "utf8"));
+  const restoredGrant = await catalog("SELECT roles, version FROM authority_grants WHERE actor = 'fixture-executor'");
+  assert.deepEqual(restoredGrant, [[JSON.stringify(["operator"]), 1]]);
+  assert.notDeepEqual(restoredGrant, persisted.authoritativeGrant);
+  let authorityOk = JSON.stringify(restoredGrant) === JSON.stringify(persisted.authoritativeGrant);
+  assert.equal(authorityOk, false);
+  assert.equal((await request(`/v1/runs/${finalRun.runId}`)).status, 200);
+  assert.equal(mayReopen({ policyOk: true, checkpointOk: true, authorityOk, unaccountedReceipts: [] }), false);
+  assert.equal((await fetch(`http://127.0.0.1:18830/v1/runs/${finalRun.runId}`)).status, 503);
   const restoredFinal = await checked(await request(`/v1/runs/${finalRun.runId}`));
   const restoredActive = await checked(await request(`/v1/runs/${activeRun.runId}`));
   assert.deepEqual(restoredFinal.confirmedPolicy, persisted.finalRun.confirmedPolicy);
@@ -131,7 +149,7 @@ try {
   const restoredFlag = await flag(restoredFinal);
   const policyOk = digest(restoredFlag) === restoredFinal.confirmedPolicy.digest && digest(await flag(restoredActive)) === restoredActive.confirmedPolicy.digest;
   assert(policyOk);
-  assert.equal(mayReopen({ policyOk: digest({ ...restoredFlag, enabled: false }) === restoredFinal.confirmedPolicy.digest, checkpointOk: true, unaccountedReceipts: [] }), false);
+  assert.equal(mayReopen({ policyOk: digest({ ...restoredFlag, enabled: false }) === restoredFinal.confirmedPolicy.digest, checkpointOk: true, authorityOk: true, unaccountedReceipts: [] }), false);
   assert.equal((await fetch(`http://127.0.0.1:18830/v1/runs/${finalRun.runId}`)).status, 503);
   const restoredSnapshot = await checked(await request(`/v1/runs/${finalRun.runId}/reports/latest`));
   assert.deepEqual(restoredSnapshot, persisted.snapshot);
@@ -161,18 +179,24 @@ try {
   assert.equal(activeRetry.duplicates, 1); assert.deepEqual(activeRetry.receipts, persisted.activeReceipt.receipts);
   const missing = persisted.laterReceipt.receipts.filter(receipt => !activeRows.some(row => row[0] === receipt.producerId && row[1] === receipt.eventId && row[2] === receipt.sequence));
   assert.equal(missing.length, 1);
-  assert.equal(mayReopen({ policyOk, checkpointOk: true, unaccountedReceipts: missing }), false);
+  await checked(await request("/v1/authority/grants", "PUT", { actor: "fixture-executor", roles: [] }, "reconcile-revocation", token));
+  const reconciledGrant = await catalog("SELECT roles, version FROM authority_grants WHERE actor = 'fixture-executor'");
+  assert.deepEqual(reconciledGrant, persisted.authoritativeGrant);
+  assert.equal((await request(`/v1/runs/${finalRun.runId}`)).status, 403);
+  authorityOk = JSON.stringify(reconciledGrant) === JSON.stringify(persisted.authoritativeGrant);
+  assert.equal(authorityOk, true);
+  assert.equal(mayReopen({ policyOk, checkpointOk: true, authorityOk, unaccountedReceipts: missing }), false);
   assert.equal((await fetch(`http://127.0.0.1:18830/v1/runs/${finalRun.runId}`)).status, 503);
   // In this disposable exercise only, an explicit operator loss decision accounts for the later receipt.
   const acceptedLoss = missing.map(receipt => ({ ...receipt, disposition: "outside_checkpoint_accepted" }));
   assert.equal(acceptedLoss.length, 1);
-  ingressOpen = mayReopen({ policyOk, checkpointOk: true, unaccountedReceipts: [] });
+  ingressOpen = mayReopen({ policyOk, checkpointOk: true, authorityOk, unaccountedReceipts: [] });
   assert.equal(ingressOpen, true);
   assert.equal((await fetch(`http://127.0.0.1:18830/v1/runs/${finalRun.runId}`)).status, 200);
   const restoreMs = Math.round(performance.now() - restoreStarted);
   const checkpointAgeMs = Date.now() - checkpointAt;
   assert(restoreMs < 3600000 && checkpointAgeMs < 3600000);
-  console.log(JSON.stringify({ result: "PASS", mechanism: "quiesced isolated local persistence checkpoint", checkpointAt, checkpointAgeMs, restoreMs, targetRpoMs: 3600000, targetRtoMs: 3600000, finalSnapshot: snapshot.snapshotId, finalWatermark: snapshot.factWatermark, preservedReceipts: 2, laterAcknowledgedReceiptsOutsideCheckpoint: missing.length, unresolvedPolicyAndReceiptHold: true }));
+  console.log(JSON.stringify({ result: "PASS", mechanism: "quiesced isolated local persistence checkpoint", checkpointAt, checkpointAgeMs, restoreMs, targetRpoMs: 3600000, targetRtoMs: 3600000, finalSnapshot: snapshot.snapshotId, finalWatermark: snapshot.factWatermark, preservedReceipts: 2, laterAcknowledgedReceiptsOutsideCheckpoint: missing.length, unresolvedPolicyAndReceiptHold: true, staleAuthorityHeldAndReconciled: true }));
 } finally {
   ingressOpen = false; await stop(); await new Promise(resolve => ingress.close(resolve)); await new Promise(resolve => proxy.close(resolve)); await rm(root, { recursive: true, force: true });
 }
