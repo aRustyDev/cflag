@@ -37,6 +37,8 @@ Run `npm run smoke:report-jobs` to verify durable manual and scheduled report su
 
 Hosted staging uses `CFLAG_ENVIRONMENT=staging` and a distinct hosted `FLAGSHIP_APP_ID`. This selects separate `cflag-staging-api`, `cflag-staging-report`, and `cflag-staging-fixture` Workers and their Durable Object namespaces. Staging rejects the synthetic local Flagship app and local fault-injection settings. Hosted routes, Access policies, operator identities, and credentials must be configured for the selected staging account before qualification.
 
+The parameterized production profile requires explicit isolated Worker names, hostnames, Flagship and Access inputs, a human bootstrap subject, and producer IDs. Its default build declares no public domains or scheduled report trigger. `npm run smoke:production-profile` validates synthetic configuration locally. This does not establish an authenticated production app or authorize deployment; follow the holds in [the release gate](docs/production-release-gate.md).
+
 ### Scoped operator authority
 
 Hosted environments enable catalog-backed authority. Before the first request, set `CFLAG_AUTHORITY_BOOTSTRAP` to an Access user subject ID. The first catalog initialization grants that human administrator authority and records the bootstrap. Existing catalog data remains in place. Resolve any in-flight legacy publication before switching the hosted configuration.
