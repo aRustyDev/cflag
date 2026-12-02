@@ -14,9 +14,9 @@ interface Env {
   CFLAG_SUBJECT_SECRET: string;
   CFLAG_LOCAL_ADMIN: boolean;
   CFLAG_POC_FIXTURES: boolean;
-  CFLAG_ADMIN: Fetcher;
-  CFLAG_CAPTURE_SECOND: Service<Capture>;
-  CFLAG_CAPTURE_UNAUTHORIZED: Service<Capture>;
+  CFLAG_ADMIN?: Fetcher;
+  CFLAG_CAPTURE_SECOND?: Service<Capture>;
+  CFLAG_CAPTURE_UNAUTHORIZED?: Service<Capture>;
   CFLAG_TEST_FAULTS: boolean;
   CFLAG_CAPTURE: Service<Capture>;
   CFLAG_BENCHMARK?: Service<Capture>;
@@ -47,14 +47,17 @@ export default {
       return Response.json({ ok: true });
     }
     if (env.CFLAG_TEST_FAULTS && url.pathname === "/__poc/capture-second" && request.method === "POST") {
+      if (!env.CFLAG_CAPTURE_SECOND) return new Response("Test binding unavailable", { status: 503 });
       const body = await request.json() as { runId: string; events: unknown };
       return Response.json(await env.CFLAG_CAPTURE_SECOND.append(body.runId, body.events));
     }
     if (env.CFLAG_TEST_FAULTS && url.pathname === "/__poc/capture-unauthorized" && request.method === "POST") {
+      if (!env.CFLAG_CAPTURE_UNAUTHORIZED) return new Response("Test binding unavailable", { status: 503 });
       const body = await request.json() as { runId: string; events: unknown };
       return Response.json(await env.CFLAG_CAPTURE_UNAUTHORIZED.append(body.runId, body.events));
     }
     if (env.CFLAG_LOCAL_ADMIN && url.pathname.startsWith("/v1/")) {
+      if (!env.CFLAG_ADMIN) return new Response("Admin binding unavailable", { status: 503 });
       const response = await env.CFLAG_ADMIN.fetch(request);
       if (env.CFLAG_TEST_FAULTS && request.headers.get("X-Cflag-Test-Fault") === "lost-reply" && response.status === 201) return new Response("Injected lost reply", { status: 503 });
       return response;
