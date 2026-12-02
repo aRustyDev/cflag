@@ -1,4 +1,5 @@
 import type { Capture } from "../api";
+import type { LifecycleAction } from "../api/facts";
 import { assign } from "./assignment";
 import { fixtureAction } from "./actions";
 import { managedAction, FixtureOperations } from "./managed";
@@ -35,6 +36,10 @@ export default {
     if (env.CFLAG_TEST_FAULTS && url.pathname === "/__poc/report-test" && request.method === "POST") {
       const body = await request.json() as { action: string; id: string; token?: string; value?: number };
       return Response.json(await env.CFLAG_CAPTURE.testReport(body.action, body.id, body.token, body.value));
+    }
+    if (env.CFLAG_TEST_FAULTS && url.pathname === "/__poc/lifecycle-gate" && request.method === "POST") {
+      const body = await request.json() as { runId: string; action: LifecycleAction; revision: number; operationId: string };
+      return Response.json(await env.CFLAG_CAPTURE.testLifecycleGate(body.runId, body.action, body.revision, body.operationId));
     }
     if (env.CFLAG_TEST_FAULTS && url.pathname === "/__poc/setup-ledger" && request.method === "POST") {
       const body = await request.json() as { runId: string };

@@ -103,7 +103,7 @@ export async function managedAction(request: Request, env: Env, kind: "experienc
       if (!record.enrollment || !record.metric || !record.eventId) throw new Error("Missing outcome context");
       receipt = await outcome(env.CFLAG_CAPTURE, record.enrollment, record.metric, record.eventId, record.occurredAtMs);
       if (!receipt.ok) {
-        const status = receipt.reason ?? "rejected";
+        const status = receipt.reason === "enrollment_held" ? "rejected" : receipt.reason ?? "rejected";
         const skipped = await store.skipCapture(input.operationId, status);
         console.log(JSON.stringify({ event: "outcome_skipped", runId: record.enrollment.runId, status }));
         return Response.json({ record: skipped, receipt: null });

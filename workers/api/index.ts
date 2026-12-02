@@ -5,7 +5,9 @@ import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
 import { catalogName, factsName, scopedCatalogName, scopedFactsName } from "../names";
 import type { ReportRunner, AggregateResult } from "../report";
 import { ExperimentFacts, fixtureRuns, hashFacts, normalizeFacts } from "./facts";
-import type { CaptureResult, RunContract } from "./facts";
+import type { CaptureResult, LifecycleAction, RunContract } from "./facts";
+import type { LifecycleGateReceipt } from "./facts";
+import { LifecycleControls } from "./lifecycle";
 export { ExperimentFacts } from "./facts";
 
 type Reservation = { ok: true; record: string; completed: boolean } | { ok: false };
@@ -65,6 +67,7 @@ export class ExperimentCatalog extends SmokeStore {
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS authority_audit (id INTEGER PRIMARY KEY AUTOINCREMENT, actor TEXT NOT NULL, action TEXT NOT NULL, subject TEXT NOT NULL, detail TEXT NOT NULL, at_ms INTEGER NOT NULL)");
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS publish_approvals (id TEXT PRIMARY KEY, run_id TEXT NOT NULL, revision INTEGER NOT NULL, digest TEXT NOT NULL, app_id TEXT NOT NULL, approver TEXT NOT NULL, grant_version INTEGER NOT NULL, executor TEXT, request_key TEXT)");
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS lifecycle_approvals (id TEXT PRIMARY KEY, run_id TEXT NOT NULL, expected_revision INTEGER NOT NULL, policy_revision INTEGER NOT NULL, policy_digest TEXT NOT NULL, app_id TEXT NOT NULL, approver TEXT NOT NULL, grant_version INTEGER NOT NULL, executor TEXT, request_key TEXT)");
+    LifecycleControls.prepare(ctx.storage);
     const authorityEnv = env as Env;
     if (authorityEnv.CFLAG_AUTHORITY_ENABLED && authorityEnv.CFLAG_AUTHORITY_BOOTSTRAP && !authorityEnv.CFLAG_AUTHORITY_BOOTSTRAP.startsWith("service:")) {
       ctx.storage.transactionSync(() => {
@@ -85,6 +88,12 @@ export class ExperimentCatalog extends SmokeStore {
   }
 
   async authorized(actor: string, role: string): Promise<boolean> { return this.hasRole(actor, role); }
+
+  private controls() { return new LifecycleControls(this.ctx.storage, (actor, role) => this.hasRole(actor, role)); }
+  async approveControl(actor: string, runId: string, action: LifecycleAction, revision: number, key: string) { return this.controls().approve(actor, runId, action, revision, key); }
+  async claimControl(actor: string, runId: string, action: LifecycleAction, revision: number, approvalId: string, key: string) { return this.controls().claim(actor, runId, action, revision, approvalId, key); }
+  async releaseControl(runId: string, token: string) { return this.controls().release(runId, token); }
+  async finishControl(runId: string, token: string, receipt: LifecycleGateReceipt, observedDigest: string) { return this.controls().finish(runId, token, receipt, observedDigest); }
 
   async setGrant(actor: string, subject: string, roles: string[], key: string): Promise<number> {
     const result = this.ctx.storage.transactionSync(() => {
@@ -139,7 +148,7 @@ export class ExperimentCatalog extends SmokeStore {
       const row = sql.exec<{ record: string }>("SELECT record FROM runs WHERE id = ?", runId).toArray()[0];
       if (!row) return { status: 404 };
       const run = JSON.parse(row.record) as DraftRun;
-      if (run.publicationState !== "confirmed" || !run.confirmedPolicy || run.lifecycle || expectedRevision !== 1 || Date.now() < run.endsAtMs) return { status: 409 };
+      if (run.publicationState !== "confirmed" || !run.confirmedPolicy || (run.lifecycle && run.lifecycle.state !== "active" && run.lifecycle.state !== "paused") || expectedRevision !== (run.lifecycle?.revision ?? 1) || Date.now() < run.endsAtMs || sql.exec("SELECT run_id FROM control_intents WHERE run_id = ?", runId).toArray().length) return { status: 409 };
       const grant = sql.exec<{ version: number }>("SELECT version FROM authority_grants WHERE actor = ?", actor).one();
       const approvalId = crypto.randomUUID();
       sql.exec("INSERT INTO lifecycle_approvals(id, run_id, expected_revision, policy_revision, policy_digest, app_id, approver, grant_version) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", approvalId, runId, expectedRevision, run.revision, run.confirmedPolicy.digest, run.confirmedPolicy.appId, actor, grant.version);
@@ -168,7 +177,7 @@ export class ExperimentCatalog extends SmokeStore {
       const requestDigest = JSON.stringify({ runId, expectedRevision, approvalId });
       const prior = sql.exec<{ digest: string; response: string }>("SELECT digest, response FROM api_idempotency WHERE actor = ? AND action = 'close-enrollment' AND request_key = ?", actor, key).toArray()[0];
       if (prior) return prior.digest === requestDigest ? { status: 200, run: JSON.parse(prior.response) as DraftRun } : { status: 409 };
-      if (run.publicationState !== "confirmed" || !run.confirmedPolicy || run.lifecycle || expectedRevision !== 1 || Date.now() < run.endsAtMs) return { status: 409 };
+      if (run.publicationState !== "confirmed" || !run.confirmedPolicy || (run.lifecycle && run.lifecycle.state !== "active" && run.lifecycle.state !== "paused") || expectedRevision !== (run.lifecycle?.revision ?? 1) || Date.now() < run.endsAtMs || sql.exec("SELECT run_id FROM control_intents WHERE run_id = ?", runId).toArray().length) return { status: 409 };
       const now = Date.now();
       run.lifecycle = { state: "closed", revision: expectedRevision + 1, closedAtMs: now };
       const response = JSON.stringify(run);
@@ -193,13 +202,15 @@ export class ExperimentCatalog extends SmokeStore {
     const lifecycleApprovals = sql.exec<{ id: string; approver: string; grant_version: number; executor: string | null; request_key: string | null; expected_revision: number; policy_revision: number; policy_digest: string; app_id: string }>(
       "SELECT id, approver, grant_version, executor, request_key, expected_revision, policy_revision, policy_digest, app_id FROM lifecycle_approvals WHERE run_id = ? ORDER BY rowid", runId
     ).toArray();
+    const controlApprovals = sql.exec("SELECT id, action, expected_revision, policy_revision, policy_digest, app_id, approver, grant_version, executor, request_key FROM control_approvals WHERE run_id = ? ORDER BY rowid", runId).toArray();
     const actions = sql.exec<{ actor: string; action: string; detail: string; at_ms: number }>(
       "SELECT actor, action, detail, at_ms FROM authority_audit WHERE subject = ? ORDER BY id", runId
     ).toArray();
+    const controls = sql.exec("SELECT operation_id,actor,approval_id,action,revision,boundary_ms,policy_revision,policy_digest,observed_digest,at_ms FROM control_history WHERE run_id = ? ORDER BY revision", runId).toArray();
     const publication = sql.exec<{ actor: string; request_key: string; revision: number; state: string; at_ms: number }>(
       "SELECT actor, request_key, revision, state, at_ms FROM publish_audit WHERE run_id = ? ORDER BY id", runId
     ).toArray();
-    return { status: 200, approvals, lifecycleApprovals, actions, publication };
+    return { status: 200, approvals, lifecycleApprovals, controlApprovals, controls, actions, publication };
   }
   async reportJob(id: string) { return new Jobs(this.ctx.storage).get(id); }
   async latestReport(runId: string) {
@@ -409,6 +420,14 @@ export class Capture extends WorkerEntrypoint<Env, { producerId: string }> {
     if (action === "failure") return catalog.updateReport(id, token, "failure", null);
     if (action === "complete") return catalog.updateReport(id, token, "complete", { schemaVersion: 1, control: { assigned: 0, mature: 0, converted: 0 }, treatment: { assigned: 0, mature: 0, converted: 0 }, crossoverSubjects: 0 });
     throw new Error("Invalid action");
+  }
+
+  async testLifecycleGate(runId: string, action: LifecycleAction, revision: number, operationId: string) {
+    if (!this.env.CFLAG_TEST_FAULTS) throw new Error("Test fixtures disabled");
+    const draft = await this.#confirmedDraft(runId);
+    if (!draft) return null;
+    const facts = this.env.FACTS.getByName(scopedFactsName(draft.project, draft.environment, draft.runId));
+    return facts.applyLifecycle(factContract(draft), action, revision, operationId);
   }
 
   async setupFixture(runId: string): Promise<void> {

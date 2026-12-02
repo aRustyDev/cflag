@@ -2,6 +2,8 @@ import { createRemoteJWKSet, createLocalJWKSet, customFetch, errors, jwtVerify, 
 import { factContract, type ExperimentCatalog } from "./index";
 import type { ExperimentFacts } from "./facts";
 import { publish, definition, digest } from "./publish";
+import { control } from "./control";
+import type { LifecycleAction } from "./facts";
 import type { ReportRunner } from "../report";
 import { scopedCatalogName } from "../names";
 
@@ -46,7 +48,7 @@ export interface DraftRun extends DraftInput {
   confirmedPolicy: { digest: string; appId: string } | null;
   launchWarning?: boolean;
   ledgerInitialized?: boolean;
-  lifecycle?: { state: "closed"; revision: number; closedAtMs: number };
+  lifecycle?: { state: "closed"; revision: number; closedAtMs: number } | { state: "active" | "paused" | "stopped" | "rolled_back"; revision: number; boundaryMs: number };
 }
 
 function normalize(value: unknown): DraftInput | null {
@@ -171,6 +173,26 @@ export async function handleAdmin(request: Request, env: AdminEnv, ctx: Executio
     return result.run ? reply(result.run, result.status) : reply({ error: result.status === 403 ? "forbidden" : "conflict" }, result.status);
   }
   const closeApprovalMatch = /^\/v1\/runs\/([^/]+)\/close-approvals$/.exec(path);
+  const controlApprovalMatch = /^\/v1\/runs\/([^/]+)\/lifecycle-approvals$/.exec(path);
+  const controlMatch = /^\/v1\/runs\/([^/]+)\/lifecycle$/.exec(path);
+  if (env.CFLAG_AUTHORITY_ENABLED && request.method === "POST" && (controlApprovalMatch || controlMatch)) {
+    const key = request.headers.get("Idempotency-Key");
+    if (!key || key.length > 255) return reply({ error: "invalid_idempotency_key" }, 400);
+    let body: unknown;
+    try { body = await request.json(); } catch { return reply({ error: "invalid_request" }, 400); }
+    if (!body || typeof body !== "object" || Array.isArray(body)) return reply({ error: "invalid_request" }, 400);
+    const input = body as Record<string, unknown>;
+    const expectedKeys = controlApprovalMatch ? "action,expectedLifecycleRevision" : "action,approvalId,expectedLifecycleRevision";
+    if (Object.keys(input).sort().join(",") !== expectedKeys || !["pause", "resume", "stop", "rollback"].includes(String(input.action)) || !Number.isSafeInteger(input.expectedLifecycleRevision) || (controlMatch && (typeof input.approvalId !== "string" || !input.approvalId))) return reply({ error: "invalid_request" }, 400);
+    const action = input.action as LifecycleAction;
+    const revision = input.expectedLifecycleRevision as number;
+    const result = controlApprovalMatch
+      ? await catalog.approveControl(actor, controlApprovalMatch[1], action, revision, key)
+      : await control(env, catalog, controlMatch![1], actor, action, revision, input.approvalId as string, key);
+    if ("approvalId" in result && result.approvalId) return reply(result, 201);
+    if ("run" in result && result.run && result.status === 200) return reply(result.run, 200);
+    return reply({ error: result.status === 403 ? "forbidden" : result.status === 404 ? "not_found" : result.status === 503 ? "reconciliation_pending" : "conflict" }, result.status);
+  }
   if (env.CFLAG_AUTHORITY_ENABLED && request.method === "POST" && closeApprovalMatch) {
     const key = request.headers.get("Idempotency-Key");
     if (!key || key.length > 255) return reply({ error: "invalid_idempotency_key" }, 400);
