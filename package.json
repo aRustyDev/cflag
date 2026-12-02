@@ -21,6 +21,7 @@
     "smoke:publication": "node scripts/publication-smoke.mjs",
     "smoke:managed-aggregate": "node scripts/managed-aggregate-smoke.mjs",
     "smoke:managed-sdk": "node scripts/managed-sdk-smoke.mjs",
+    "smoke:diagnostics": "node scripts/diagnostics-smoke.mjs",
     "smoke:report-jobs": "node scripts/report-jobs-smoke.mjs",
     "smoke:recovery": "node scripts/recovery-smoke.mjs",
     "smoke:retention-policy": "node scripts/retention-policy-smoke.mjs",

@@ -4,6 +4,7 @@ import type { ExperimentFacts } from "./facts";
 import { publish, definition, digest } from "./publish";
 import { control } from "./control";
 import type { LifecycleAction } from "./facts";
+import { emitDiagnostic } from "../../packages/diagnostics";
 import type { ReportRunner } from "../report";
 import type { FixtureOperations } from "../fixture/managed";
 import { scopeName, scopedCatalogName, scopedFactsName } from "../names";
@@ -266,7 +267,8 @@ export async function handleAdmin(request: Request, env: AdminEnv, ctx: Executio
     const result = await catalog.submitReport(reportMatch[1], actor, key);
     if (!result.job) return reply({ error: result.status === 403 ? "forbidden" : result.status === 404 ? "not_found" : "conflict" }, result.status);
     if (!(env.CFLAG_TEST_FAULTS && request.headers.get("X-Cflag-Test-Fault") === "lost-kickoff")) {
-      ctx.waitUntil(env.REPORT_RUNNER.run(result.job.jobId).catch(() => console.log(JSON.stringify({ event: "report_dispatch_failed" }))));
+      const job = result.job;
+      ctx.waitUntil(env.REPORT_RUNNER.run(job.jobId).catch(() => emitDiagnostic({ event: "report_dispatch_failed", scope: { project: env.CFLAG_PROJECT, environment: env.CFLAG_ENVIRONMENT, runId: job.runId, policyRevision: job.revision }, jobId: job.jobId, trigger: job.trigger, phase: job.phase })));
     }
     return reply({ jobId: result.job.jobId, statusUrl: `/v1/report-jobs/${result.job.jobId}` }, 202);
   }

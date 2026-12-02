@@ -8,6 +8,7 @@ import { ExperimentFacts, fixtureRuns, hashFacts, normalizeFacts } from "./facts
 import type { CaptureResult, LifecycleAction, RunContract } from "./facts";
 import type { LifecycleGateReceipt } from "./facts";
 import { LifecycleControls } from "./lifecycle";
+import { emitDiagnostic } from "../../packages/diagnostics";
 import { Retention } from "./retention";
 export { ExperimentFacts } from "./facts";
 
@@ -21,6 +22,7 @@ export function factContract(run: DraftRun): RunContract {
 }
 
 interface Env extends AdminEnv {
+  CFLAG_CAPTURE_LAG_MS: number;
   CFLAG_TEST_FAULTS: boolean;
   CATALOG: DurableObjectNamespace<ExperimentCatalog>;
   FACTS: DurableObjectNamespace<ExperimentFacts>;
@@ -418,10 +420,28 @@ export class Capture extends WorkerEntrypoint<Env, { producerId: string }> {
     const draft = fixture ? null : await this.#confirmedDraft(runId);
     const run = fixture ?? (draft && factContract(draft));
     if (!run) return { ok: false, error: "unknown_run" };
-    const facts = normalizeFacts(input);
-    if (!facts) return { ok: false, error: "invalid" };
-    const events = await hashFacts(facts);
-    return await this.env.FACTS.getByName(scopedFactsName(run.project, run.environment, run.runId)).append(run, events, this.env.CFLAG_TEST_FAULTS && interruptBeforeCommit, producerId, !!fixture, this.env.CFLAG_TEST_FAULTS ? testReceiptTime : undefined);
+    const scope = { project: run.project, environment: run.environment, runId: run.runId, policyRevision: run.policyRevision };
+    const startedAt = Date.now();
+    try {
+      const facts = normalizeFacts(input);
+      if (!facts) {
+        emitDiagnostic({ event: "capture_failure", scope, status: "invalid", durationMs: Date.now() - startedAt });
+        return { ok: false, error: "invalid" };
+      }
+      const events = await hashFacts(facts);
+      const result = await this.env.FACTS.getByName(scopedFactsName(run.project, run.environment, run.runId)).append(run, events, this.env.CFLAG_TEST_FAULTS && interruptBeforeCommit, producerId, !!fixture, this.env.CFLAG_TEST_FAULTS ? testReceiptTime : undefined);
+      const durationMs = Date.now() - startedAt;
+      if (!result.ok) {
+        const status = result.reason ?? result.error;
+        const expectedHold = status === "enrollment_held" || status === "outside_outcome_window" || status === "delivery_closed";
+        emitDiagnostic({ event: expectedHold ? "capture_held" : "capture_failure", scope, status, durationMs });
+      }
+      if (durationMs > this.env.CFLAG_CAPTURE_LAG_MS) emitDiagnostic({ event: "capture_lag", scope, status: result.ok ? "ok" : result.reason ?? result.error, durationMs });
+      return result;
+    } catch (error) {
+      emitDiagnostic({ event: "capture_failure", scope, status: "unavailable", durationMs: Date.now() - startedAt });
+      throw error;
+    }
 
   }
 

@@ -4,6 +4,11 @@ import { localFlagshipAppId } from "./local-settings.ts";
 const compatibilityDate = "2026-11-30";
 const project = process.env.CFLAG_PROJECT ?? "cflag";
 const environment = process.env.CFLAG_ENVIRONMENT ?? "local";
+const captureLagMs = Number(process.env.CFLAG_CAPTURE_LAG_MS ?? 1000);
+const reportLagMs = Number(process.env.CFLAG_REPORT_LAG_MS ?? 60000);
+if (!Number.isSafeInteger(captureLagMs) || captureLagMs < 1 || !Number.isSafeInteger(reportLagMs) || reportLagMs < 1) {
+  throw new Error("Diagnostic lag thresholds must be positive integer milliseconds");
+}
 const staging = environment === "staging";
 const flagshipAppId = process.env.FLAGSHIP_APP_ID ?? (staging ? "" : localFlagshipAppId);
 if (staging && (!flagshipAppId || flagshipAppId === localFlagshipAppId)) {
@@ -41,6 +46,7 @@ export const apiWorker = defineWorker({
     FIXTURE_OPERATIONS: fixtureOperations,
     CFLAG_PROJECT: bindings.text(project),
     CFLAG_ENVIRONMENT: bindings.text(environment),
+    CFLAG_CAPTURE_LAG_MS: bindings.json(captureLagMs),
     FLAGSHIP_ACCOUNT_ID: bindings.text(process.env.FLAGSHIP_ACCOUNT_ID ?? ""),
     FLAGSHIP_APP_ID: bindings.text(flagshipAppId),
     FLAGSHIP_API_TOKEN: bindings.secret(),
@@ -73,6 +79,7 @@ export const reportWorker = defineWorker({
     CATALOG: catalog, FACTS: facts,
     CFLAG_PROJECT: bindings.text(project),
     CFLAG_ENVIRONMENT: bindings.text(environment),
+    CFLAG_REPORT_LAG_MS: bindings.json(reportLagMs),
     CFLAG_TEST_FAULTS: bindings.json(process.env.CFLAG_TEST_FAULTS === "1"),
     CFLAG_POC_FIXTURES: bindings.json(process.env.CFLAG_POC_FIXTURES === "1"),
   },
@@ -89,6 +96,7 @@ export default defineConfig({
     previewUrls: false,
     env: {
       CFLAG_TEST_FAULTS: bindings.json(process.env.CFLAG_TEST_FAULTS === "1"),
+      CFLAG_CAPTURE_LAG_MS: bindings.json(captureLagMs),
       CFLAG_BENCHMARK_RUN_ID: bindings.text(benchmarkRunId),
       CFLAG_BENCHMARK_ISSUER: bindings.text(staging ? process.env.ACCESS_ISSUER ?? "" : ""),
       CFLAG_BENCHMARK_AUDIENCE: bindings.text(staging ? process.env.CFLAG_BENCHMARK_AUDIENCE ?? "" : ""),
