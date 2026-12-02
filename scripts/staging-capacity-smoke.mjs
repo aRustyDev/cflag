@@ -4,6 +4,7 @@ import { spawn } from "node:child_process";
 
 const facts = new Map();
 let reports = 0;
+let captureRequests = 0;
 let capturesWhileReporting = 0;
 let reportRunning = false;
 let failReports = false;
@@ -13,6 +14,7 @@ const server = createServer(async (req, res) => {
   const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString()) : null;
   const reply = (status, value) => { res.writeHead(status, { "Content-Type": "application/json" }); res.end(JSON.stringify(value)); };
   if (req.url === "/__pilot/capture" && req.method === "POST") {
+    captureRequests++;
     if (reportRunning) capturesWhileReporting++;
     let inserted = 0;
     const receipts = body.map(event => {
@@ -35,7 +37,7 @@ async function runHarness() {
   child.stdout.on("data", chunk => output += chunk);
   child.stderr.on("data", chunk => errors += chunk);
   const exit = await new Promise(resolve => child.once("exit", resolve));
-  return { exit, errors, result: JSON.parse(output) };
+  return { exit, errors, result: output ? JSON.parse(output) : null };
 }
 try {
   const { exit, errors, result } = await runHarness();
@@ -55,7 +57,19 @@ try {
   assert(failure.result.events < 100000, "Capture must stop after a report failure is observed");
   assert(failure.result.reports.length > 0);
   assert(failure.result.reports.every(report => report.state === "failed"));
-  console.log("PASS workload accounting, replay, and successful and failed concurrent reports");
+
+  failReports = false;
+  facts.clear();
+  facts.set("preexisting", { producerId: "cflag-benchmark", eventId: "preexisting", sequence: 1 });
+  const priorCaptures = captureRequests, priorReports = reports;
+  const nonempty = await runHarness();
+  assert.equal(nonempty.exit, 1);
+  assert.match(nonempty.errors, /fresh empty run/);
+  assert.equal(nonempty.result.events, 0);
+  assert.equal(captureRequests, priorCaptures);
+  assert.equal(reports, priorReports);
+  assert.equal(facts.size, 1);
+  console.log("PASS workload accounting, replay, concurrent report failures, and nonempty run hold");
 } finally {
   await new Promise(resolve => server.close(resolve));
 }
