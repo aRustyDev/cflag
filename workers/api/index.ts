@@ -392,6 +392,13 @@ export class Capture extends WorkerEntrypoint<Env, { producerId: string }> {
     return { ok: true, aggregate: await facts.aggregate(asOfMs, maxSequence) };
   }
 
+  async testRetireFacts(runId: string): Promise<boolean> {
+    if (!this.env.CFLAG_TEST_FAULTS) return false;
+    const run = await this.#confirmedDraft(runId);
+    if (!run) return false;
+    return this.env.FACTS.getByName(scopedFactsName(run.project, run.environment, run.runId)).retire(factContract(run));
+  }
+
   async append(runId: string, input: unknown, interruptBeforeCommit = false, testReceiptTime?: number): Promise<CaptureResult> {
     const producerId = this.ctx.props?.producerId;
     if (!producerId || !this.#allowsRun(producerId, runId)) return { ok: false, error: "unknown_run" };

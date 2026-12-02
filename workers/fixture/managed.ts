@@ -3,9 +3,9 @@ import type { Capture } from "../api";
 import { scopeName } from "../names";
 import { evaluate, eventId, exposure, outcome, type Decision, type RunConfig } from "../../packages/sdk";
 
-type ExperienceRecord = { kind: "experience"; decision: Decision; eventId: string; occurredAtMs: number; conversionEvent?: string };
+type ExperienceRecord = { kind: "experience"; runId?: string; decision: Decision; eventId: string; occurredAtMs: number; conversionEvent?: string };
 type CaptureSkip = "not_enrolled" | "outside_outcome_window" | "delivery_closed" | "rejected";
-type ConversionRecord = { kind: "conversion"; enrollment: Decision["enrollment"]; metric: string | null; eventId: string | null; occurredAtMs: number; captureStatus?: CaptureSkip };
+type ConversionRecord = { kind: "conversion"; runId?: string; enrollment: Decision["enrollment"]; metric: string | null; eventId: string | null; occurredAtMs: number; captureStatus?: CaptureSkip };
 type RecordData = ExperienceRecord | ConversionRecord;
 interface Env { FLAGS: Flagship; CFLAG_CAPTURE: Service<Capture>; FIXTURE_OPERATIONS: DurableObjectNamespace<FixtureOperations>; CFLAG_MANAGED_RUN: RunConfig | null; CFLAG_SUBJECT_SECRET: string; CFLAG_TEST_FAULTS: boolean }
 
@@ -13,15 +13,32 @@ export class FixtureOperations extends DurableObject {
   constructor(ctx: DurableObjectState, env: Cloudflare.Env) {
     super(ctx, env);
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS operations (id TEXT PRIMARY KEY, digest TEXT NOT NULL, record TEXT NOT NULL, effect INTEGER NOT NULL DEFAULT 0)");
+    ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS retired_runs (run_id TEXT PRIMARY KEY)");
   }
   async get(id: string) { return this.ctx.storage.sql.exec<{ digest: string; record: string; effect: number }>("SELECT digest, record, effect FROM operations WHERE id = ?", id).toArray()[0] ?? null; }
-  async reserve(id: string, digest: string, record: string) {
+  async isRetired(runId: string) { return this.ctx.storage.sql.exec("SELECT run_id FROM retired_runs WHERE run_id = ?", runId).toArray().length > 0; }
+  async reserve(id: string, digest: string, record: string, runId: string) {
     return this.ctx.storage.transactionSync(() => {
+      if (this.ctx.storage.sql.exec("SELECT run_id FROM retired_runs WHERE run_id = ?", runId).toArray().length) return null;
       const old = this.ctx.storage.sql.exec<{ digest: string; record: string; effect: number }>("SELECT digest, record, effect FROM operations WHERE id = ?", id).toArray()[0];
       if (old) return old.digest === digest ? old : null;
       this.ctx.storage.sql.exec("INSERT INTO operations (id, digest, record) VALUES (?, ?, ?)", id, digest, record);
       return { digest, record, effect: 0 };
     });
+  }
+  /** A legacy unassigned operation could belong to any run in this scope: hold rather than guess. */
+  async retire(runId: string) {
+    const result = this.ctx.storage.transactionSync(() => {
+      const sql = this.ctx.storage.sql;
+      if (sql.exec("SELECT run_id FROM retired_runs WHERE run_id = ?", runId).toArray().length) return true;
+      const assigned = `CASE WHEN json_valid(record) THEN COALESCE(json_extract(record, '$.runId'), json_extract(record, '$.decision.enrollment.runId'), json_extract(record, '$.enrollment.runId'), CASE WHEN json_valid(json_extract(record, '$.eventId')) THEN json_extract(json_extract(record, '$.eventId'), '$[1]') END) END`;
+      if (sql.exec(`SELECT id FROM operations WHERE (${assigned}) IS NULL LIMIT 1`).toArray().length) return false;
+      sql.exec("INSERT INTO retired_runs(run_id) VALUES (?)", runId);
+      sql.exec(`DELETE FROM operations WHERE (${assigned}) = ?`, runId);
+      return true;
+    });
+    await this.ctx.storage.sync();
+    return result;
   }
   async complete(id: string) { this.ctx.storage.sql.exec("UPDATE operations SET effect = 1 WHERE id = ? AND effect = 0", id); }
   async skipCapture(id: string, status: CaptureSkip) {
@@ -59,6 +76,7 @@ export async function managedAction(request: Request, env: Env, kind: "experienc
   if (kind === "conversion" && (typeof input.experienceOperationId !== "string" || !input.experienceOperationId)) return new Response("Invalid conversion", { status: 400 });
   if (kind === "experience" && input.userId !== undefined && typeof input.userId !== "string") return new Response("Invalid identity", { status: 400 });
   const store = env.FIXTURE_OPERATIONS.getByName(scopeName(config.project, config.environment));
+  if (await store.isRetired(config.runId)) return new Response("Run retired", { status: 410 });
   const requestInput = kind === "experience" ? input.userId ?? null : input.experienceOperationId!;
   const digest = await operationDigest([kind, requestInput]);
   let stored = await store.get(input.operationId);
@@ -68,12 +86,14 @@ export async function managedAction(request: Request, env: Env, kind: "experienc
     if (kind === "experience") {
       const decision = await evaluate(env.FLAGS, config, env.CFLAG_SUBJECT_SECRET, input.userId);
       if (!decision.enrollment) console.log(JSON.stringify({ event: "evaluation_baseline", runId: config.runId, reason: decision.reason }));
-      record = { kind, decision, conversionEvent: config.conversionEvent, eventId: eventId(input.operationId, config.runId, "exposure"), occurredAtMs: Date.now() };
+      record = { kind, runId: config.runId, decision, conversionEvent: config.conversionEvent, eventId: eventId(input.operationId, config.runId, "exposure"), occurredAtMs: Date.now() };
     } else {
       const prior = await store.get(input.experienceOperationId!);
       if (!prior?.effect) return new Response("Experience not completed", { status: 409 });
       const experience = JSON.parse(prior.record) as RecordData;
       if (experience.kind !== "experience") return new Response("Invalid experience", { status: 409 });
+      const priorRunId = experience.runId ?? (JSON.parse(experience.eventId) as [string, string])[1];
+      if (!priorRunId || await store.isRetired(priorRunId)) return new Response("Run retired", { status: 410 });
       const enrollment = experience.decision.enrollment;
       const occurredAtMs = Date.now();
       let metric = null;
@@ -84,12 +104,12 @@ export async function managedAction(request: Request, env: Env, kind: "experienc
           return new Response("Capture metadata unavailable", { status: 503 });
         }
       }
-      record = { kind, enrollment, metric, occurredAtMs,
+      record = { kind, runId: priorRunId, enrollment, metric, occurredAtMs,
         eventId: enrollment ? eventId(input.operationId, enrollment.runId, "outcome") : null,
         ...(!enrollment ? { captureStatus: "not_enrolled" as const } : !metric ? { captureStatus: "rejected" as const } : {}),
       };
     }
-    const reserved = await store.reserve(input.operationId, digest, JSON.stringify(record));
+    const reserved = await store.reserve(input.operationId, digest, JSON.stringify(record), record.runId ?? config.runId);
     if (!reserved) return new Response("Operation conflict", { status: 409 });
     stored = reserved;
   }

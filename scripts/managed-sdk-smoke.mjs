@@ -374,6 +374,27 @@ try {
   const crossSnapshot = await json(await req("/v1/runs/" + partial.runId + "/reports/latest"));
   assert.equal(crossSnapshot.snapshotId, crossDone.snapshotId);
   assert.equal(crossSnapshot.checks.crossoverSubjects, 1);
+  const retireTest = async (store, runId) => json(await fetch(`${base}/__poc/retire-test`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ store, runId, project: "cflag", environment: "local" }) }));
+  const shortEvent = { schemaVersion: 1, subjectKey: shortEnrollment.subjectKey, policyRevision: short.revision, arm: "control", kind: "exposure", eventId: shortExposure.eventId, occurredAtMs: shortExposure.occurredAtMs };
+  const adjacentBefore = await query("cflag-api-ExperimentFacts", `facts/cflag/local/${partial.runId}`, "SELECT * FROM facts ORDER BY seq");
+  const operationIdsBefore = (await operations()).map(row => row[0]);
+  await query("cflag-fixture-FixtureOperations", "cflag/local", `INSERT INTO operations(id,digest,record,effect) VALUES ('ambiguous-legacy', 'x', '{"kind":"conversion","eventId":null}', 1)`);
+  assert.equal(await retireTest("operations", short.runId), false);
+  assert((await operations()).some(row => row[0] === "short-exposure"));
+  await query("cflag-fixture-FixtureOperations", "cflag/local", "DELETE FROM operations WHERE id = 'ambiguous-legacy'");
+  assert.equal(await retireTest("operations", short.runId), true);
+  assert.equal(await retireTest("operations", short.runId), true);
+  const remaining = (await operations()).map(row => row[0]);
+  assert.deepEqual(remaining, operationIdsBefore.filter(id => !["short-exposure", "late-purchase"].includes(id)));
+  assert.equal(await retireTest("facts", short.runId), true);
+  assert.equal(await retireTest("facts", short.runId), true);
+  assert.deepEqual(await query("cflag-api-ExperimentFacts", `facts/cflag/local/${short.runId}`, "SELECT * FROM facts"), []);
+  assert.equal((await capture(short.runId, [shortEvent])).status, 404);
+  assert.deepEqual(await query("cflag-api-ExperimentFacts", `facts/cflag/local/${partial.runId}`, "SELECT * FROM facts ORDER BY seq"), adjacentBefore);
+  assert.deepEqual(await json(await req("/v1/runs/" + partial.runId + "/reports/latest")), crossSnapshot);
+  await stop(); await start();
+  assert.equal((await capture(short.runId, [shortEvent])).status, 404);
+  assert.deepEqual(await query("cflag-api-ExperimentFacts", `facts/cflag/local/${partial.runId}`, "SELECT * FROM facts ORDER BY seq"), adjacentBefore);
   await stop();
   env.CFLAG_TEST_FAULTS = "0";
   await start();
@@ -383,11 +404,12 @@ try {
     ["capture", { runId: partial.runId, events: crossover }],
     ["aggregate", { runId: partial.runId, asOfMs: Date.now(), maxSequence: 100 }],
     ["managed-aggregate", { runId: partial.runId, asOfMs: Date.now(), maxSequence: 100 }],
+    ["retire-test", { runId: short.runId, store: "facts", project: "cflag", environment: "local" }],
   ]) {
     const blocked = await fetch(base + "/__poc/" + path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
     assert.equal(blocked.status, 404, path);
   }
-  assert.deepEqual(await json(await action("conversion", latePurchase)), late);
+  assert.equal((await action("conversion", latePurchase)).status, 409);
   console.log("PASS alternate Flagship app, run rollover, baseline and late purchases, fixture isolation, manual cutoff, and published reports");
 } catch (error) {
   console.error(output);

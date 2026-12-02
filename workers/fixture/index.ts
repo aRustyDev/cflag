@@ -46,6 +46,12 @@ export default {
       await env.CFLAG_CAPTURE.setupFixture(body.runId);
       return Response.json({ ok: true });
     }
+    if (env.CFLAG_TEST_FAULTS && url.pathname === "/__poc/retire-test" && request.method === "POST") {
+      const body = await request.json() as { runId: string; store: string; project: string; environment: string };
+      if (body.store === "facts") return Response.json(await env.CFLAG_CAPTURE.testRetireFacts(body.runId));
+      if (body.store === "operations") return Response.json(await env.FIXTURE_OPERATIONS.getByName(`${body.project}/${body.environment}`).retire(body.runId));
+      return new Response("Invalid store", { status: 400 });
+    }
     if (env.CFLAG_TEST_FAULTS && url.pathname === "/__poc/capture-second" && request.method === "POST") {
       const body = await request.json() as { runId: string; events: unknown };
       return Response.json(await env.CFLAG_CAPTURE_SECOND.append(body.runId, body.events));
