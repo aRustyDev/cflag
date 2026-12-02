@@ -1,5 +1,6 @@
 import { bindings, defineConfig, defineWorker, exports, triggers } from "cf/config";
 import { localFlagshipAppId } from "./local-settings.ts";
+import { productionProfile } from "./production-profile.ts";
 
 const compatibilityDate = "2026-11-30";
 const project = process.env.CFLAG_PROJECT ?? "cflag";
@@ -9,8 +10,10 @@ const reportLagMs = Number(process.env.CFLAG_REPORT_LAG_MS ?? 60000);
 if (!Number.isSafeInteger(captureLagMs) || captureLagMs < 1 || !Number.isSafeInteger(reportLagMs) || reportLagMs < 1) {
   throw new Error("Diagnostic lag thresholds must be positive integer milliseconds");
 }
+if (/^(prod|production)(?:[-_].*)?$/i.test(environment.trim()) && environment !== "production") throw new Error("Use the explicit production environment");
+const production = environment === "production" ? productionProfile(process.env) : null;
 const staging = environment === "staging";
-const flagshipAppId = process.env.FLAGSHIP_APP_ID ?? (staging ? "" : localFlagshipAppId);
+const flagshipAppId = production?.flagshipAppId ?? process.env.FLAGSHIP_APP_ID ?? (staging ? "" : localFlagshipAppId);
 if (staging && (!flagshipAppId || flagshipAppId === localFlagshipAppId)) {
   throw new Error("Staging requires a distinct hosted FLAGSHIP_APP_ID");
 }
@@ -18,9 +21,9 @@ if (staging && (process.env.CFLAG_TEST_FAULTS === "1" || process.env.CFLAG_POC_F
   throw new Error("Staging cannot enable local fixtures or test endpoints");
 }
 const benchmarkRunId = staging ? process.env.CFLAG_BENCHMARK_RUN_ID ?? "" : "";
-const apiName = staging ? "cflag-staging-api" : "cflag-api";
-const reportName = staging ? "cflag-staging-report" : "cflag-report";
-const fixtureName = staging ? "cflag-staging-fixture" : "cflag-fixture";
+const apiName = production?.apiWorker ?? (staging ? "cflag-staging-api" : "cflag-api");
+const reportName = production?.reportWorker ?? (staging ? "cflag-staging-report" : "cflag-report");
+const fixtureName = production?.appWorker ?? (staging ? "cflag-staging-fixture" : "cflag-fixture");
 if ([project, environment].some(value => !value || value.includes("/"))) {
   throw new Error("CFLAG_PROJECT and CFLAG_ENVIRONMENT must be nonempty and cannot contain '/'");
 }
@@ -34,7 +37,7 @@ export const apiWorker = defineWorker({
   compatibilityDate,
   workersDev: false,
   previewUrls: false,
-  ...(staging ? { domains: ["cflag-stage-api.sow.foo"], observability: { enabled: true, traces: { enabled: true } } } : {}),
+  ...(production ? { ...(production.ingressEnabled ? { domains: [production.apiHost] } : {}), observability: { enabled: true, traces: { enabled: true } } } : staging ? { domains: ["cflag-stage-api.sow.foo"], observability: { enabled: true, traces: { enabled: true } } } : {}),
   exports: {
     ExperimentCatalog: exports.durableObject<undefined>({ storage: "sqlite" }),
     ExperimentFacts: exports.durableObject<undefined>({ storage: "sqlite" }),
@@ -66,8 +69,8 @@ export const apiWorker = defineWorker({
 
 export const reportWorker = defineWorker({
   name: reportName,
-  ...(staging ? { observability: { enabled: true, traces: { enabled: true } } } : {}),
-  triggers: [triggers.scheduled({ schedule: "*/15 * * * *" })],
+  ...(production || staging ? { observability: { enabled: true, traces: { enabled: true } } } : {}),
+  triggers: production && process.env.CFLAG_PRODUCTION_SCHEDULER_ENABLED !== "1" ? [] : [triggers.scheduled({ schedule: "*/15 * * * *" })],
   entrypoint: "./workers/report/index.ts",
   compatibilityDate,
   workersDev: false,
@@ -86,7 +89,7 @@ export const reportWorker = defineWorker({
 export default defineConfig({
   worker: {
     name: fixtureName,
-    ...(staging ? { domains: ["cflag-stage-app.sow.foo"], observability: { enabled: true, traces: { enabled: true } } } : {}),
+    ...(production ? { ...(production.ingressEnabled ? { domains: [production.appHost] } : {}), observability: { enabled: true, traces: { enabled: true } } } : staging ? { domains: ["cflag-stage-app.sow.foo"], observability: { enabled: true, traces: { enabled: true } } } : {}),
     entrypoint: "./workers/fixture/index.ts",
     compatibilityDate,
     exports: { FixtureOperations: exports.durableObject<undefined>({ storage: "sqlite" }) },
