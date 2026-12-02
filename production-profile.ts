@@ -39,7 +39,9 @@ export function productionProfile(env: NodeJS.ProcessEnv) {
   let issuerUrl: URL;
   try { issuerUrl = new URL(issuer); } catch { throw new Error("Invalid production ACCESS_ISSUER"); }
   if (issuerUrl.protocol !== "https:" || issuerUrl.origin !== issuer || issuerUrl.username || issuerUrl.password || issuerUrl.pathname !== "/" || issuerUrl.search || issuerUrl.hash) throw new Error("Production ACCESS_ISSUER must be an HTTPS origin");
-  required("ACCESS_AUDIENCE");
+  const audience = required("ACCESS_AUDIENCE");
+  const stagingAudience = required("CFLAG_STAGING_ACCESS_AUDIENCE");
+  if (audience === stagingAudience) throw new Error("Production Access audience must be distinct from staging");
   const bootstrap = required("CFLAG_AUTHORITY_BOOTSTRAP");
   if (bootstrap.startsWith("service:")) throw new Error("Production authority bootstrap must be a human subject");
   for (const key of ["CFLAG_TEST_JWKS", "FLAGSHIP_TEST_ORIGIN", "CFLAG_BENCHMARK_RUN_ID", "CFLAG_BENCHMARK_AUDIENCE", "CFLAG_BENCHMARK_ACTOR"]) {
