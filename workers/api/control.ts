@@ -16,13 +16,24 @@ export async function control(env: AdminEnv, catalog: DurableObjectStub<Experime
     const originalDigest = await digest(desired);
     if (originalDigest !== run.confirmedPolicy.digest) throw new Error("Run policy changed");
     const disabledDigest = await digest({ ...desired, enabled: false });
-    const wantEnabled = action === "resume";
-    const desiredDigest = wantEnabled ? originalDigest : disabledDigest;
+    let wantEnabled = action === "resume";
     const facts = factContract(run);
     const ledger = env.FACTS.getByName(scopedFactsName(facts.project, facts.environment, facts.runId));
     let receipt: LifecycleGateReceipt | null = null;
+    let expiredResume = false;
+    if (wantEnabled && Date.now() >= run.endsAtMs) {
+      const state = await ledger.inspectLifecycle(facts, operationId);
+      if (!state) throw new Error("Lifecycle gate unavailable");
+      if (state.receipt) receipt = state.receipt;
+      else if (state.gate.state === "paused" && state.gate.revision === revision) {
+        // No resume can cross its deadline now; first restore the disabled policy.
+        wantEnabled = false;
+        expiredResume = true;
+      } else throw new Error("Lifecycle gate conflict");
+    }
+    const desiredDigest = wantEnabled ? originalDigest : disabledDigest;
     // Close the fact-owner gate before changing a remote policy that can be stale at the edge.
-    if (!wantEnabled) {
+    if (action !== "resume") {
       receipt = await ledger.applyLifecycle(facts, action, revision + 1, operationId);
       if (!receipt) throw new Error("Lifecycle gate conflict");
     }
@@ -50,8 +61,12 @@ export async function control(env: AdminEnv, catalog: DurableObjectStub<Experime
       actual = await digest(observed(live));
     }
     if (actual !== desiredDigest) throw new Error("Flag observation pending");
+    if (expiredResume) {
+      if (!await catalog.cancelExpiredResume(runId, token)) throw new Error("Resume cancellation conflict");
+      return { status: 409 };
+    }
     // Resume only after the same scoped policy is observed and while the original window remains open.
-    if (wantEnabled) {
+    if (wantEnabled && !receipt) {
       receipt = await ledger.applyLifecycle(facts, action, revision + 1, operationId);
       if (!receipt) throw new Error("Lifecycle gate conflict");
     }

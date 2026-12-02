@@ -194,6 +194,16 @@ export class ExperimentFacts extends DurableObject {
     await this.ctx.storage.sync();
     return result;
   }
+  async inspectLifecycle(run: Run, operationId: string) {
+    return this.ctx.storage.transactionSync(() => {
+      const sql = this.ctx.storage.sql;
+      const contract = sql.exec<{ contract: string }>("SELECT contract FROM run_contract WHERE id = 1").toArray()[0];
+      if (!contract || contract.contract !== JSON.stringify(run)) return null;
+      const event = sql.exec<{ receipt: string }>("SELECT receipt FROM lifecycle_gate_events WHERE operation_id = ?", operationId).toArray()[0];
+      const gate = sql.exec<{ state: LifecycleGateState; revision: number }>("SELECT state, revision FROM lifecycle_gate WHERE id = 1").toArray()[0] ?? { state: "active", revision: 1 };
+      return { gate, receipt: event ? JSON.parse(event.receipt) as LifecycleGateReceipt : null };
+    });
+  }
   async append(run: Run, events: HashedFact[], interruptBeforeCommit = false, producerId = "cflag-fixture", initializeFixture = false, testReceiptTime?: number): Promise<CaptureResult> {
     const contract = JSON.stringify(run);
     try {

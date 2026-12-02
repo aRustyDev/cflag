@@ -93,6 +93,7 @@ export class ExperimentCatalog extends SmokeStore {
   async approveControl(actor: string, runId: string, action: LifecycleAction, revision: number, key: string) { return this.controls().approve(actor, runId, action, revision, key); }
   async claimControl(actor: string, runId: string, action: LifecycleAction, revision: number, approvalId: string, key: string) { return this.controls().claim(actor, runId, action, revision, approvalId, key); }
   async releaseControl(runId: string, token: string) { return this.controls().release(runId, token); }
+  async cancelExpiredResume(runId: string, token: string) { return this.controls().cancelExpiredResume(runId, token); }
   async finishControl(runId: string, token: string, receipt: LifecycleGateReceipt, observedDigest: string) { return this.controls().finish(runId, token, receipt, observedDigest); }
 
   async setGrant(actor: string, subject: string, roles: string[], key: string): Promise<number> {

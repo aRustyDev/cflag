@@ -30,7 +30,9 @@ export class LifecycleControls {
       const row = sql.exec<{ record: string }>("SELECT record FROM runs WHERE id = ?", runId).toArray()[0];
       if (!row) return { status: 404 };
       const run = JSON.parse(row.record) as DraftRun;
-      if (!allowed(run, action, revision) || sql.exec("SELECT run_id FROM control_intents WHERE run_id = ?", runId).toArray().length) return { status: 409 };
+      const intent = sql.exec<Intent>("SELECT * FROM control_intents WHERE run_id = ?", runId).toArray()[0];
+      const expiredResumeRecovery = intent?.action === "resume" && action === "resume" && intent.expected_revision === revision && run.lifecycle?.state === "paused" && run.lifecycle.revision === revision && Date.now() >= run.endsAtMs;
+      if ((!allowed(run, action, revision) && !expiredResumeRecovery) || (intent && (intent.action !== action || intent.expected_revision !== revision))) return { status: 409 };
       const grant = sql.exec<{ version: number }>("SELECT version FROM authority_grants WHERE actor = ?", actor).one();
       const approvalId = crypto.randomUUID();
       sql.exec("INSERT INTO control_approvals(id,run_id,action,expected_revision,policy_revision,policy_digest,app_id,approver,grant_version) VALUES (?,?,?,?,?,?,?,?,?)", approvalId, runId, action, revision, run.revision, run.confirmedPolicy!.digest, run.confirmedPolicy!.appId, actor, grant.version);
@@ -56,12 +58,22 @@ export class LifecycleControls {
       const prior = sql.exec<{ digest: string; response: string }>("SELECT digest,response FROM api_idempotency WHERE actor = ? AND action = 'execute-control' AND request_key = ?", actor, key).toArray()[0];
       if (prior) return prior.digest === requestDigest ? { status: 200, run: JSON.parse(prior.response) as DraftRun } : { status: 409 };
       const existing = sql.exec<Intent>("SELECT * FROM control_intents WHERE run_id = ?", runId).toArray()[0];
-      if (existing && (existing.action !== action || existing.expected_revision !== revision || existing.actor !== actor || existing.request_key !== key || existing.approval_id !== approvalId)) return { status: 409 };
+      if (existing && (existing.action !== action || existing.expected_revision !== revision)) return { status: 409 };
       if (!existing && !allowed(run, action, revision)) return { status: 409 };
       if (existing && existing.lease_until > Date.now()) return { status: 503 };
       const operationId = existing?.operation_id ?? crypto.randomUUID();
       const token = crypto.randomUUID();
-      if (existing) sql.exec("UPDATE control_intents SET lease_token = ?, lease_until = ? WHERE run_id = ?", token, Date.now() + 30000, runId);
+      if (existing) {
+        const sameRequest = existing.actor === actor && existing.request_key === key && existing.approval_id === approvalId;
+        if (!sameRequest) {
+          const oldApproval = sql.exec<Approval>("SELECT approver,grant_version,executor,request_key FROM control_approvals WHERE id = ?", existing.approval_id).one();
+          const oldGrant = sql.exec<{ version: number }>("SELECT version FROM authority_grants WHERE actor = ?", oldApproval.approver).toArray()[0];
+          if (this.hasRole(existing.actor, "operator") && this.hasRole(oldApproval.approver, "approver") && oldGrant?.version === oldApproval.grant_version) return { status: 409 };
+          sql.exec("UPDATE control_approvals SET executor = ?, request_key = ? WHERE id = ?", actor, key, approvalId);
+          sql.exec("INSERT INTO authority_audit(actor,action,subject,detail,at_ms) VALUES (?, 'reauthorize-control', ?, ?, ?)", actor, runId, approvalId, Date.now());
+        }
+        sql.exec("UPDATE control_intents SET actor = ?, request_key = ?, approval_id = ?, lease_token = ?, lease_until = ? WHERE run_id = ?", actor, key, approvalId, token, Date.now() + 30000, runId);
+      }
       else {
         sql.exec("INSERT INTO control_intents(run_id,operation_id,action,expected_revision,actor,request_key,approval_id,lease_token,lease_until) VALUES (?,?,?,?,?,?,?,?,?)", runId, operationId, action, revision, actor, key, approvalId, token, Date.now() + 30000);
         sql.exec("UPDATE control_approvals SET executor = ?, request_key = ? WHERE id = ?", actor, key, approvalId);
@@ -75,6 +87,21 @@ export class LifecycleControls {
   async release(runId: string, token: string) {
     this.storage.sql.exec("UPDATE control_intents SET lease_token = NULL, lease_until = 0 WHERE run_id = ? AND lease_token = ?", runId, token);
     await this.storage.sync();
+  }
+  async cancelExpiredResume(runId: string, token: string) {
+    const result = this.storage.transactionSync(() => {
+      const sql = this.storage.sql;
+      const intent = sql.exec<Intent>("SELECT * FROM control_intents WHERE run_id = ? AND lease_token = ? AND action = 'resume'", runId, token).toArray()[0];
+      const row = sql.exec<{ record: string }>("SELECT record FROM runs WHERE id = ?", runId).toArray()[0];
+      if (!intent || !row) return false;
+      const run = JSON.parse(row.record) as DraftRun;
+      if (Date.now() < run.endsAtMs || run.lifecycle?.state !== "paused" || run.lifecycle.revision !== intent.expected_revision) return false;
+      sql.exec("DELETE FROM control_intents WHERE run_id = ? AND operation_id = ?", runId, intent.operation_id);
+      sql.exec("INSERT INTO authority_audit(actor,action,subject,detail,at_ms) VALUES (?, 'expire-resume', ?, ?, ?)", intent.actor, runId, intent.approval_id, Date.now());
+      return true;
+    });
+    await this.storage.sync();
+    return result;
   }
   async finish(runId: string, token: string, receipt: LifecycleGateReceipt, observedDigest: string) {
     const result = this.storage.transactionSync(() => {
