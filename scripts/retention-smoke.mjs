@@ -104,10 +104,14 @@ try {
   assert.equal((await retire(old, { ...attest, externalCleanupComplete: false })).status, 400);
   assert.equal((await (await retire(old)).json()).reason, "retention_window_open");
   await catalog(`UPDATE retention_verifications SET verified_at = ${Date.now() - RETENTION_MS - 1000} WHERE run_id = '${old.runId}'`);
+  const eligibleRetry = await checked(await capture(old, oldFact, old.finalizeAtMs - 1));
+  assert.equal(eligibleRetry.duplicates, 1); assert.deepEqual(eligibleRetry.receipts, oldReceipt.receipts);
   assert.equal((await (await retire(old)).json()).reason, "pending_reports");
   const scheduled = await checked(await fetch(`${explorer}/local/scheduled?worker=cflag-report`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ cron: "*/15 * * * *", scheduled_time: Date.now() }) }));
   assert.equal(scheduled.result.outcome, "ok"); await complete(pending);
   await catalog(`INSERT INTO authority_audit(actor,action,subject,detail,at_ms) VALUES ('fixture-admin','approve-publish','${old.runId}','old',1),('fixture-admin','approve-publish','${active.runId}','active',1)`);
+  await catalog(`INSERT INTO publish_approvals(id,run_id,revision,digest,app_id,approver,grant_version) VALUES ('retention-approval','${old.runId}',1,'d','a','fixture-admin',1)`);
+  await catalog("INSERT INTO api_idempotency(actor,action,request_key,digest,response) VALUES ('fixture-admin','approve-publish','retention-approval','d','retention-approval')");
   await stop(); await cp(statePath, checkpointPath, { recursive: true }); await start();
   // Use synthetic operations: the legacy null event has no reliable run attribution.
   assert.equal(await checked(await fetch(`${base}/__poc/retire-test`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ store: "inspect", runId: old.runId, project: "cflag", environment: "local" }) })), false);
@@ -144,6 +148,12 @@ try {
   assert.equal((await catalog(`SELECT run_id FROM retention_intents WHERE run_id = '${old.runId}'`)).length, 0);
   assert.equal((await catalog(`SELECT id FROM authority_audit WHERE subject = '${old.runId}'`)).length, 0);
   assert.equal((await catalog(`SELECT id FROM authority_audit WHERE subject = '${active.runId}'`)).length, 1);
+  for (const table of ["publish_intents", "publish_audit", "admin_audit", "publish_approvals", "lifecycle_approvals", "control_approvals", "control_history", "report_latest"]) {
+    assert.equal((await catalog(`SELECT * FROM ${table} WHERE run_id = '${old.runId}'`)).length, 0, table);
+  }
+  for (const table of ["report_jobs", "report_snapshots"]) assert.equal((await catalog(`SELECT * FROM ${table} WHERE json_extract(record,'$.runId') = '${old.runId}'`)).length, 0, table);
+  assert.equal((await catalog(`SELECT * FROM api_idempotency WHERE instr(response,'${old.runId}') > 0 OR instr(digest,'${old.runId}') > 0 OR response = 'retention-approval'`)).length, 0);
+  assert.equal((await fetch(`${explorer}/flagship/apps/${appId}/flags/${active.flagKey}`)).status, 200);
   assert.equal(oldReceipt.inserted, 1);
   // A pre-deletion checkpoint can reintroduce data: quarantine it and reconcile against independent deletion evidence.
   await stop(); await rm(statePath, { recursive: true }); await cp(checkpointPath, statePath, { recursive: true }); await start();
