@@ -403,6 +403,31 @@ try {
   assert.equal((await capture(short.runId, [shortEvent])).status, 404);
   assert.deepEqual(await query("cflag-api-ExperimentFacts", `facts/cflag/local/${partial.runId}`, "SELECT * FROM facts ORDER BY seq"), adjacentBefore);
   assert.deepEqual(await json(await req("/v1/runs/" + partial.runId + "/reports/latest")), crossSnapshot);
+
+  // An existing scoped operation remains replayable across run rollover, but its scope cannot be relabeled.
+  const scopedRollover = await json(await action("experience", { ...rollover, runId: run.runId }));
+  assert.equal(scopedRollover.receipt.duplicates, 1);
+  assert.equal((await action("experience", { ...rollover, runId: partial.runId })).status, 409);
+  assert.equal((await action("experience", { operationId: "invalid-scope", userId: excluded, runId: "" })).status, 400);
+
+  // After any retirement, a missing operation ID without its original run scope is ambiguous.
+  const unscopedNew = { operationId: "after-retirement-unscoped", userId: excluded };
+  assert.equal((await action("experience", unscopedNew)).status, 409);
+  assert(!(await operations()).some(row => row[0] === unscopedNew.operationId));
+  const scopedNew = { operationId: "after-retirement-scoped", userId: excluded, runId: partial.runId };
+  const scopedBaseline = await json(await action("experience", scopedNew));
+  assert.equal(scopedBaseline.record.decision.reason, "ineligible");
+  assert.equal(scopedBaseline.receipt, null);
+  assert.deepEqual(await json(await action("experience", scopedNew)), scopedBaseline);
+  assert.deepEqual(await json(await action("conversion", baselinePurchase)), baselineResult);
+
+  // A delayed, formerly valid request cannot be rebound to the adjacent run after erasure.
+  assert.equal(await retireTest("operations", run.runId), true);
+  assert.equal(await retireTest("facts", run.runId), true);
+  assert.equal((await action("experience", rollover)).status, 409);
+  assert.equal((await action("experience", { ...rollover, runId: run.runId })).status, 409);
+  assert(!(await operations()).some(row => row[0] === rollover.operationId));
+  assert.deepEqual(await query("cflag-api-ExperimentFacts", `facts/cflag/local/${partial.runId}`, "SELECT * FROM facts ORDER BY seq"), adjacentBefore);
   await stop(); await start();
   assert.equal((await capture(short.runId, [shortEvent])).status, 404);
   assert.deepEqual(await query("cflag-api-ExperimentFacts", `facts/cflag/local/${partial.runId}`, "SELECT * FROM facts ORDER BY seq"), adjacentBefore);

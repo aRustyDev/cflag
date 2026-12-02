@@ -18,11 +18,15 @@ export class FixtureOperations extends DurableObject {
   }
   async get(id: string) { return this.ctx.storage.sql.exec<{ digest: string; record: string; effect: number }>("SELECT digest, record, effect FROM operations WHERE id = ?", id).toArray()[0] ?? null; }
   async isRetired(runId: string) { return this.ctx.storage.sql.exec("SELECT run_id FROM retired_runs WHERE run_id = ?", runId).toArray().length > 0; }
-  async reserve(id: string, digest: string, record: string, runId: string) {
+  async reserve(id: string, digest: string, record: string, runId: string, requestedRunId: string | null = null) {
     return this.ctx.storage.transactionSync(() => {
       if (this.ctx.storage.sql.exec("SELECT run_id FROM retired_runs WHERE run_id = ?", runId).toArray().length) return null;
       const old = this.ctx.storage.sql.exec<{ digest: string; record: string; effect: number }>("SELECT digest, record, effect FROM operations WHERE id = ?", id).toArray()[0];
       if (old) return old.digest === digest ? old : null;
+      // Once any operation history is erased, an unscoped new request could be a
+      // delayed retry from that history. Require the caller's original run scope.
+      if (requestedRunId === null && this.ctx.storage.sql.exec("SELECT run_id FROM retired_runs LIMIT 1").toArray().length) return null;
+      if (requestedRunId !== null && requestedRunId !== runId) return null;
       this.ctx.storage.sql.exec("INSERT INTO operations (id, digest, record) VALUES (?, ?, ?)", id, digest, record);
       return { digest, record, effect: 0 };
     });
@@ -68,15 +72,27 @@ async function matchesLegacyDigest(stored: { record: string; digest: string }, k
   return stored.digest === await operationDigest([kind, runId, input]);
 }
 
+function recordRunId(record: RecordData): string | null {
+  if (record.runId) return record.runId;
+  const enrollment = record.kind === "experience" ? record.decision.enrollment : record.enrollment;
+  if (enrollment?.runId) return enrollment.runId;
+  if (!record.eventId) return null;
+  try {
+    const parts: unknown = JSON.parse(record.eventId);
+    return Array.isArray(parts) && typeof parts[1] === "string" && parts[1] ? parts[1] : null;
+  } catch { return null; }
+}
+
 export async function managedAction(request: Request, env: Env, kind: "experience" | "conversion"): Promise<Response> {
   const config = env.CFLAG_MANAGED_RUN;
   if (!config) return new Response("Run not configured", { status: 503 });
   const correlationId = crypto.randomUUID();
   const sink: DiagnosticSink | undefined = env.CFLAG_TEST_FAULTS && request.headers.get("X-Cflag-Test-Telemetry") === "fail" ? () => { throw new Error("Injected diagnostic sink failure"); } : undefined;
   let scope: Scope = { project: config.project, environment: config.environment, runId: config.runId, policyRevision: config.policyRevision };
-  let input: { operationId?: string; userId?: string; experienceOperationId?: string };
+  let input: { operationId?: string; userId?: string; experienceOperationId?: string; runId?: string };
   try { input = await request.json(); } catch { return new Response("Invalid JSON", { status: 400 }); }
   if (!input || typeof input.operationId !== "string" || !input.operationId) return new Response("Invalid operation", { status: 400 });
+  if (input.runId !== undefined && (typeof input.runId !== "string" || !input.runId || input.runId.length > 256)) return new Response("Invalid run scope", { status: 400 });
   if (kind === "conversion" && (typeof input.experienceOperationId !== "string" || !input.experienceOperationId)) return new Response("Invalid conversion", { status: 400 });
   if (kind === "experience" && input.userId !== undefined && typeof input.userId !== "string") return new Response("Invalid identity", { status: 400 });
   const store = env.FIXTURE_OPERATIONS.getByName(scopeName(config.project, config.environment));
@@ -114,11 +130,12 @@ export async function managedAction(request: Request, env: Env, kind: "experienc
         ...(!enrollment ? { captureStatus: "not_enrolled" as const } : !metric ? { captureStatus: "rejected" as const } : {}),
       };
     }
-    const reserved = await store.reserve(input.operationId, digest, JSON.stringify(record), record.runId ?? config.runId);
+    const reserved = await store.reserve(input.operationId, digest, JSON.stringify(record), record.runId ?? config.runId, input.runId ?? null);
     if (!reserved) return new Response("Operation conflict", { status: 409 });
     stored = reserved;
   }
   const record = JSON.parse(stored.record) as RecordData;
+  if (input.runId !== undefined && recordRunId(record) !== input.runId) return new Response("Operation conflict", { status: 409 });
   const enrollment = record.kind === "experience" ? record.decision.enrollment : record.enrollment;
   if (enrollment) scope = { ...scope, runId: enrollment.runId, policyRevision: enrollment.policyRevision };
   const fault = env.CFLAG_TEST_FAULTS ? request.headers.get("X-Cflag-Test-Fault") : null;

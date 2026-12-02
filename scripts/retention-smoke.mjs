@@ -73,6 +73,8 @@ async function complete(job) {
 }
 const attest = { externalCleanupComplete: true, ingressQuiesced: true, noOutstandingObligations: true };
 async function retire(run, body = attest, assertion = token) { return req(`/v1/runs/${run.runId}/retention`, "POST", body, "retire", assertion); }
+const fixtureRun = run => JSON.stringify({ flagKey: run.flagKey, runId: run.runId, policyRevision: run.revision, startsAtMs: run.startsAtMs, endsAtMs: run.endsAtMs, coveragePct: run.coveragePct, conversionEvent: run.conversionEvent, project: run.project, environment: run.environment });
+const experience = input => fetch(`${base}/__managed/experience`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(input) });
 
 try {
   await start();
@@ -93,7 +95,13 @@ try {
   const activeFacts = await facts(active.runId, "SELECT * FROM facts ORDER BY seq");
   const pending = await submit(old, "pending-old", true);
   assert.equal((await checked(await req(pending.statusUrl))).state, "pending");
-  await stop(); env.CFLAG_AUTHORITY_ENABLED = "1"; env.CFLAG_AUTHORITY_BOOTSTRAP = "fixture-admin"; env.CFLAG_RETENTION_ENABLED = "1"; await start();
+  await stop(); env.CFLAG_MANAGED_RUN = fixtureRun(old); await start();
+  const delayedInput = { operationId: "retired-delayed-experience", userId: "synthetic-retired-subject" };
+  const delayedBefore = await checked(await experience(delayedInput));
+  assert.equal(delayedBefore.record.runId, old.runId);
+  assert.equal(delayedBefore.receipt, null);
+  await stop(); env.CFLAG_MANAGED_RUN = fixtureRun(active); env.CFLAG_AUTHORITY_ENABLED = "1"; env.CFLAG_AUTHORITY_BOOTSTRAP = "fixture-admin"; env.CFLAG_RETENTION_ENABLED = "1"; await start();
+  assert.deepEqual(await checked(await experience(delayedInput)), delayedBefore);
   assert.equal((await req("/v1/authority/grants", "PUT", { actor: "fixture-operator", roles: ["operator"] }, "operator-grant")).status, 200);
   assert.equal((await req(`/v1/runs/${old.runId}/retention-verification`, "POST", { snapshotId: oldSnapshot.snapshotId }, "v", operator)).status, 403);
   assert.equal((await req(`/v1/runs/${active.runId}/retention-verification`, "POST", { snapshotId: activeSnapshot.snapshotId })).status, 409);
@@ -134,7 +142,14 @@ try {
   await writeFile(evidencePath, JSON.stringify(deletionEvidence), { mode: 0o600 });
   assert.equal((await facts(old.runId, "SELECT * FROM facts")).length, 0);
   assert.equal((await ops("SELECT id FROM operations WHERE id='old-op'")).length, 0);
+  assert.equal((await ops("SELECT id FROM operations WHERE id='retired-delayed-experience'")).length, 0);
   assert.equal((await ops("SELECT id FROM operations WHERE id='active-op'")).length, 1);
+  assert.equal((await experience(delayedInput)).status, 409);
+  assert.equal((await experience({ ...delayedInput, runId: old.runId })).status, 409);
+  const scopedBaseline = await checked(await experience({ operationId: "new-scoped-baseline", runId: active.runId }));
+  assert.equal(scopedBaseline.record.runId, active.runId);
+  assert.equal(scopedBaseline.record.decision.reason, "missing_identity");
+  assert.equal(scopedBaseline.receipt, null);
   assert.equal((await req(oldJob.statusUrl)).status, 404);
   assert.equal((await req(`/v1/runs/${old.runId}/reports/latest`)).status, 404);
   assert.equal((await capture(old, oldFact, old.finalizeAtMs - 1)).status, 404);
