@@ -16,14 +16,8 @@ The following query is scoped to the existing Woven staging Workers. A threshold
 SELECT COUNT(*) AS value
 FROM logs.workersLogs
 WHERE accountTag = '4d90c2d31b480584f8f878d2f62848ab'
-  AND (
-    ((scriptName = 'cflag-staging-fixture' OR scriptName = 'cflag-staging-api')
-      AND (attributes['event'] = 'capture_failure' OR attributes['event'] = 'capture_lag'))
-    OR (scriptName = 'cflag-staging-report'
-      AND (attributes['event'] = 'report_failed' OR attributes['event'] = 'report_lag'))
-    OR (scriptName = 'cflag-staging-api'
-      AND attributes['event'] = 'report_dispatch_failed')
-  )
+  AND scriptName IN ('cflag-staging-fixture', 'cflag-staging-api', 'cflag-staging-report')
+  AND attributes['alert'] = TRUE
 ```
 
 A separate threshold monitor on `value = 0` with a 45-minute manual window can detect a missing successful scheduler heartbeat, allowing for the 15-minute Cron cadence. A heartbeat does not prove individual report correctness; use report job state and snapshots for that. Set the monitor only after the candidate Worker has emitted a heartbeat and check the chosen retention and sampling settings.

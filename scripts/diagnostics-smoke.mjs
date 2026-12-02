@@ -46,6 +46,9 @@ for (const prohibited of [user, secret, body]) assert(!noisy.includes(prohibited
 emitDiagnostic({ event: "capture_failure", scope: { ...config, runId: user }, correlationId: user, status: "unavailable", factBody: body }, sink);
 assert.equal(records.at(-1).runId, "unknown");
 assert.equal(records.at(-1).correlationId, "unknown");
+assert.equal(records.at(-1).alert, true);
+emitDiagnostic({ event: "capture_held", scope: config, status: "enrollment_held" }, sink);
+assert.equal(records.at(-1).alert, undefined);
 assert(!JSON.stringify(records).includes(user));
 assert.doesNotThrow(() => emitDiagnostic({ event: "capture_failure", scope: config }, () => { throw Error(secret); }));
 emitDiagnostic({ event: "capture_failure", scope: config }, () => Promise.reject(Error(secret)));

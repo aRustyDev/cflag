@@ -406,7 +406,7 @@ try {
   assert(diagnosticLines.some(line => line.includes('"event":"report_completed"') && line.includes(`"runId":"${run.runId}"`) && line.includes('"policyRevision":1')));
   assert(diagnosticLines.some(line => line.includes('"event":"report_lag"') && line.includes(`"jobId":"${lagJob.jobId}"`) && line.includes('"policyRevision":1')));
   assert(diagnosticLines.some(line => line.includes('"event":"report_scheduler_tick"')));
-  const allowedDiagnosticFields = new Set(["event", "project", "environment", "runId", "policyRevision", "correlationId", "jobId", "category", "observedRevision", "observedVariant", "status", "kind", "trigger", "phase", "durationMs", "queueLagMs", "attempt", "watermark"]);
+  const allowedDiagnosticFields = new Set(["event", "alert", "project", "environment", "runId", "policyRevision", "correlationId", "jobId", "category", "observedRevision", "observedVariant", "status", "kind", "trigger", "phase", "durationMs", "queueLagMs", "attempt", "watermark"]);
   for (const line of diagnosticLines) {
     for (const forbidden of [env.CFLAG_SUBJECT_SECRET, ...Object.values(identities), "synthetic-out-of-order", '"subjectKey"', '"eventId"', '"conversionEvent"']) assert(!line.includes(forbidden), `Unsafe diagnostic output: ${forbidden}`);
     const payload = JSON.parse(line.slice(line.indexOf("{"), line.lastIndexOf("}") + 1));

@@ -12,6 +12,7 @@ const categories = new Set<DiagnosticCategory>(["enrolled", "missing_identity", 
 const statuses = new Set<CaptureStatus>(["ok", "enrollment_held", "outside_outcome_window", "delivery_closed", "conflict", "invalid", "unknown_run", "unavailable", "not_enrolled", "rejected"]);
 const variants = new Set<SafeVariant>(["control", "treatment", "excluded", "unknown"]);
 const events = new Set(["evaluation_diagnostic", "capture_completed", "capture_failure", "capture_held", "capture_lag", "outcome_skipped", "report_completed", "report_failed", "report_dispatch_failed", "report_lag", "report_scheduler_tick"]);
+const actionableEvents = new Set(["capture_failure", "capture_lag", "report_failed", "report_dispatch_failed", "report_lag"]);
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const safeScope = (value: string) => /^[a-zA-Z0-9_-]{1,48}$/.test(value) ? value : "unknown";
 const safeId = (value: unknown) => typeof value === "string" && uuid.test(value) ? value : "unknown";
@@ -32,6 +33,7 @@ export function emitDiagnostic(input: {
       project: safeScope(input.scope.project), environment: safeScope(input.scope.environment),
       runId: safeId(input.scope.runId), policyRevision: safeNumber(input.scope.policyRevision),
     };
+    if (actionableEvents.has(input.event)) record.alert = true;
     if (input.correlationId !== undefined) record.correlationId = safeId(input.correlationId);
     if (input.jobId !== undefined) record.jobId = safeId(input.jobId);
     if (input.category !== undefined) record.category = categories.has(input.category) ? input.category : "evaluation_error";
