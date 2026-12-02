@@ -17,10 +17,10 @@ SELECT COUNT(*) AS value
 FROM logs.workersLogs
 WHERE accountTag = '4d90c2d31b480584f8f878d2f62848ab'
   AND (
-    (scriptName IN ('cflag-staging-fixture', 'cflag-staging-api')
-      AND attributes['event'] IN ('capture_failure', 'capture_lag'))
+    ((scriptName = 'cflag-staging-fixture' OR scriptName = 'cflag-staging-api')
+      AND (attributes['event'] = 'capture_failure' OR attributes['event'] = 'capture_lag'))
     OR (scriptName = 'cflag-staging-report'
-      AND attributes['event'] IN ('report_failed', 'report_lag'))
+      AND (attributes['event'] = 'report_failed' OR attributes['event'] = 'report_lag'))
     OR (scriptName = 'cflag-staging-api'
       AND attributes['event'] = 'report_dispatch_failed')
   )
