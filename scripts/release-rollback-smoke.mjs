@@ -91,7 +91,8 @@ const managed = async (action, body) => checked(await fetch(`${base}/__managed/$
 async function checkReplay(action, input, original) {
   const replay = await managed(action, input);
   assert.deepEqual(replay.record, original.record);
-  assert.deepEqual(replay.receipt.receipts, original.receipt.receipts);
+  if (original.receipt === null) assert.equal(replay.receipt, null);
+  else assert.deepEqual(replay.receipt.receipts, original.receipt.receipts);
 }
 try {
   await start(oldProject);
@@ -111,6 +112,14 @@ try {
   const oldConversionInput = { operationId: "before-upgrade-conversion", experienceOperationId: oldInput.operationId };
   const oldConversion = await managed("conversion", oldConversionInput);
   assert.equal(oldConversion.receipt.inserted, 1);
+  const oldBaselineInput = { operationId: "before-upgrade-no-identity" };
+  const oldBaseline = await managed("experience", oldBaselineInput);
+  assert.equal(oldBaseline.record.decision.reason, "missing_identity");
+  assert.equal(oldBaseline.receipt, null);
+  const oldBaselineConversionInput = { operationId: "before-upgrade-baseline-conversion", experienceOperationId: oldBaselineInput.operationId };
+  const oldBaselineConversion = await managed("conversion", oldBaselineConversionInput);
+  assert.equal(oldBaselineConversion.record.captureStatus, "not_enrolled");
+  assert.equal(oldBaselineConversion.receipt, null);
   const oldJob = await submit(run, "before-upgrade-report");
   await completed(oldJob);
   const oldSnapshot = await checked(await request(`/v1/runs/${run.runId}/reports/latest`));
@@ -126,12 +135,22 @@ try {
   assert.deepEqual(await catalog(`SELECT id, record FROM report_snapshots WHERE id = '${oldSnapshot.snapshotId}'`), oldSnapshotRows);
   await checkReplay("experience", oldInput, oldExperience);
   await checkReplay("conversion", oldConversionInput, oldConversion);
+  await checkReplay("experience", oldBaselineInput, oldBaseline);
+  await checkReplay("conversion", oldBaselineConversionInput, oldBaselineConversion);
   const newInput = { operationId: "during-upgrade", userId };
   const newExperience = await managed("experience", newInput);
   assert.equal(newExperience.receipt.inserted, 1);
   const newConversionInput = { operationId: "during-upgrade-conversion", experienceOperationId: newInput.operationId };
   const newConversion = await managed("conversion", newConversionInput);
   assert.equal(newConversion.receipt.inserted, 1);
+  const newBaselineInput = { operationId: "during-upgrade-no-identity" };
+  const newBaseline = await managed("experience", newBaselineInput);
+  assert.equal(newBaseline.record.decision.reason, "missing_identity");
+  assert.equal(newBaseline.receipt, null);
+  const newBaselineConversionInput = { operationId: "during-upgrade-baseline-conversion", experienceOperationId: newBaselineInput.operationId };
+  const newBaselineConversion = await managed("conversion", newBaselineConversionInput);
+  assert.equal(newBaselineConversion.record.captureStatus, "not_enrolled");
+  assert.equal(newBaselineConversion.receipt, null);
   const newJob = await submit(run, "during-upgrade-report");
   await completed(newJob);
   const newSnapshot = await checked(await request(`/v1/runs/${run.runId}/reports/latest`));
@@ -154,13 +173,17 @@ try {
   assert.deepEqual(await facts(run.runId, "SELECT producer_id,event_id,seq,digest FROM facts ORDER BY seq"), candidateFacts);
   await checkReplay("experience", oldInput, oldExperience);
   await checkReplay("conversion", oldConversionInput, oldConversion);
+  await checkReplay("experience", oldBaselineInput, oldBaseline);
+  await checkReplay("conversion", oldBaselineConversionInput, oldBaselineConversion);
   await checkReplay("experience", newInput, newExperience);
   await checkReplay("conversion", newConversionInput, newConversion);
+  await checkReplay("experience", newBaselineInput, newBaseline);
+  await checkReplay("conversion", newBaselineConversionInput, newBaselineConversion);
   assert.equal((await checked(await request(oldJob.statusUrl))).state, "complete");
   assert.equal((await checked(await request(newJob.statusUrl))).state, "complete");
   assert.equal(cleanRevision(oldProject), oldRevision);
   assert.equal(cleanRevision(candidateProject), candidateRevision);
-  console.log(JSON.stringify({ result: "PASS", baseline: oldRevision, candidate: candidateRevision, scope: "local upgrade/downgrade with retention disabled", retentionSchemaChecked: expectRetentionSchema, checks: ["policy", "experience and conversion receipt replay", "facts", "report jobs", "immutable snapshots"] }));
+  console.log(JSON.stringify({ result: "PASS", baseline: oldRevision, candidate: candidateRevision, scope: "local upgrade/downgrade with retention disabled", retentionSchemaChecked: expectRetentionSchema, checks: ["policy", "experience, conversion and missing-identity replay", "facts", "report jobs", "immutable snapshots"] }));
 } finally {
   await stop(); await new Promise(resolve => proxy.close(resolve)); await rm(root, { recursive: true, force: true });
 }
