@@ -150,8 +150,12 @@ async function route(request: Request, env: Env): Promise<Response> {
       const claim = await gate.testClaimRestore(body.caseId, body.generation, entry.name, actor);
       if (!claim || claim.bookmark !== entry.bookmark) return Response.json({ error: "restore_not_claimed" }, { status: 409 });
       const undo = entry.name === "catalog" ? await c.scheduleRestore(claim.bookmark) : await facts(env, "main").scheduleRestore(claim.bookmark);
-      if (!await gate.testMarkRestoreScheduled(body.caseId, body.generation, entry.name, claim.token, actor)) throw new Error("Synthetic restore schedule was not recorded");
+      if (!await gate.testMarkRestoreScheduled(body.caseId, body.generation, entry.name, claim.token, undo, actor)) throw new Error("Synthetic restore schedule was not recorded");
       return Response.json({ undo });
+    }
+    if (path === "/decision/restore-undo") {
+      if (typeof body.caseId !== "string" || typeof body.generation !== "number" || !["catalog", "main"].includes(String(body.name))) return new Response("invalid", { status: 400 });
+      return Response.json({ undo: await gate.testRestoreUndo(body.caseId, body.generation, String(body.name)) });
     }
     if (path === "/restart") {
       if (typeof body.caseId !== "string" || typeof body.generation !== "number" || !["catalog", "main"].includes(String(body.name))) return new Response("invalid", { status: 400 });
