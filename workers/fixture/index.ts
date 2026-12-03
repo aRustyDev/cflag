@@ -2,6 +2,7 @@ import type { Capture } from "../api";
 import type { LifecycleAction } from "../api/facts";
 import type { RecoveryAdmission } from "../recovery/admission";
 import type { AdmissionContext } from "../../packages/recovery-admission";
+import { withAdmission } from "../../packages/recovery-admission";
 import type { ReportRunner } from "../report";
 import { scopeName } from "../names";
 import { assign } from "./assignment";
@@ -34,6 +35,18 @@ interface Env {
   CFLAG_PROJECT?: string;
   CFLAG_ENVIRONMENT?: string;
   CFLAG_RECOVERY_REPORT?: Service<ReportRunner>;
+}
+
+async function admittedAction(request: Request, env: Env, action: () => Promise<Response>): Promise<Response> {
+  if (!env.CFLAG_RECOVERY_TEST_GATE) return action();
+  if (!env.RECOVERY_GATE || !env.CFLAG_PROJECT || !env.CFLAG_ENVIRONMENT) return new Response("Recovery admission unavailable", { status: 503 });
+  const gate = env.RECOVERY_GATE.getByName("recovery/" + scopeName(env.CFLAG_PROJECT, env.CFLAG_ENVIRONMENT));
+  const result = await withAdmission(gate, "control", async () => {
+    const response = await action();
+    if (env.CFLAG_TEST_FAULTS && env.CFLAG_ENVIRONMENT === "local" && request.headers.get("X-Cflag-Test-Fault") === "recovery-lost-fixture-result") throw new Error("Injected uncertain fixture result");
+    return response;
+  }, response => response.status >= 200 && response.status < 300);
+  return result.admitted ? result.value : new Response("Recovery hold", { status: 503 });
 }
 
 export default {
@@ -72,6 +85,10 @@ export default {
       const body = await request.json() as { runId?: unknown };
       if (typeof body.runId !== "string") return new Response("Invalid run", { status: 400 });
       return Response.json(await env.CFLAG_CAPTURE.testInitializeRecoveryFacts(body.runId));
+    }
+    if (env.CFLAG_TEST_FAULTS && env.CFLAG_RECOVERY_TEST_GATE && env.CFLAG_ENVIRONMENT === "local" && url.pathname === "/__poc/recovery-fixture-initialize" && request.method === "POST") {
+      if (!env.CFLAG_PROJECT) return new Response("Test binding unavailable", { status: 503 });
+      return Response.json(await env.FIXTURE_OPERATIONS.getByName(scopeName(env.CFLAG_PROJECT, env.CFLAG_ENVIRONMENT)).testInitializeRecoveryFixture());
     }
     if (env.CFLAG_TEST_FAULTS && env.CFLAG_RECOVERY_TEST_GATE && env.CFLAG_ENVIRONMENT === "local" && url.pathname === "/__poc/recovery-report" && request.method === "POST") {
       if (!env.CFLAG_RECOVERY_REPORT) return new Response("Test binding unavailable", { status: 503 });
@@ -120,10 +137,10 @@ export default {
       const body = await request.json() as { userId?: string };
       return Response.json(await evaluate(env.FLAGS, env.CFLAG_MANAGED_RUN, env.CFLAG_SUBJECT_SECRET, body.userId));
     }
-    if (request.method === "POST" && url.pathname === "/__managed/experience") return managedAction(request, env, "experience");
-    if (request.method === "POST" && url.pathname === "/__managed/conversion") return managedAction(request, env, "conversion");
-    if (request.method === "POST" && url.pathname === "/__poc/experience") return fixtureAction(request, env, "experience");
-    if (request.method === "POST" && url.pathname === "/__poc/conversion") return fixtureAction(request, env, "conversion");
+    if (request.method === "POST" && url.pathname === "/__managed/experience") return admittedAction(request, env, () => managedAction(request, env, "experience"));
+    if (request.method === "POST" && url.pathname === "/__managed/conversion") return admittedAction(request, env, () => managedAction(request, env, "conversion"));
+    if (request.method === "POST" && url.pathname === "/__poc/experience") return admittedAction(request, env, () => fixtureAction(request, env, "experience"));
+    if (request.method === "POST" && url.pathname === "/__poc/conversion") return admittedAction(request, env, () => fixtureAction(request, env, "conversion"));
     const managedAggregate = env.CFLAG_TEST_FAULTS && url.pathname === "/__poc/managed-aggregate";
     if ((url.pathname === "/__poc/aggregate" || managedAggregate) && request.method === "POST") {
       let input: unknown;
