@@ -22,6 +22,7 @@
     "smoke:managed-aggregate": "node scripts/managed-aggregate-smoke.mjs",
     "smoke:managed-sdk": "node scripts/managed-sdk-smoke.mjs",
     "smoke:report-jobs": "node scripts/report-jobs-smoke.mjs",
+    "smoke:report-budget": "node scripts/report-budget-smoke.mjs",
     "smoke:recovery": "node scripts/recovery-smoke.mjs",
     "smoke:release-rollback": "node scripts/release-rollback-smoke.mjs",
     "smoke:release-canary": "node scripts/release-canary-smoke.mjs",
