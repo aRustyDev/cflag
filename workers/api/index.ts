@@ -491,4 +491,16 @@ export class Capture extends WorkerEntrypoint<Env, { producerId: string }> {
   }
 }
 
-export default { fetch: handleAdmin } satisfies ExportedHandler<Env>;
+export default {
+  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+    if (!env.CFLAG_RECOVERY_TEST_GATE) return handleAdmin(request, env, ctx);
+    if (!env.RECOVERY_GATE) return new Response("Recovery admission unavailable", { status: 503 });
+    const gate = env.RECOVERY_GATE.getByName("recovery/" + scopeName(env.CFLAG_PROJECT, env.CFLAG_ENVIRONMENT));
+    const result = await withAdmission(gate, "control", async () => {
+      const response = await handleAdmin(request, env, ctx);
+      if (env.CFLAG_TEST_FAULTS && env.CFLAG_ENVIRONMENT === "local" && request.headers.get("X-Cflag-Test-Fault") === "recovery-lost-admin-result") throw new Error("Injected uncertain admin result");
+      return response;
+    }, response => response.status >= 200 && response.status < 300);
+    return result.admitted ? result.value : new Response("Recovery hold", { status: 503 });
+  },
+} satisfies ExportedHandler<Env>;
