@@ -9,6 +9,8 @@ import { assign } from "./assignment";
 import { fixtureAction } from "./actions";
 import { managedAction, FixtureOperations } from "./managed";
 import { pilotRequest } from "./pilot";
+import { authorizeApp } from "./access";
+import type { JSONWebKeySet } from "jose";
 import { evaluate, type RunConfig } from "../../packages/sdk";
 export { FixtureOperations };
 
@@ -33,6 +35,10 @@ interface Env {
   RECOVERY_GATE?: DurableObjectNamespace<RecoveryAdmission>;
   CFLAG_PROJECT?: string;
   CFLAG_ENVIRONMENT?: string;
+  CFLAG_APP_ACCESS_TEST_GATE?: boolean;
+  CFLAG_APP_ACCESS_ISSUER?: string;
+  CFLAG_APP_ACCESS_AUDIENCE?: string;
+  CFLAG_APP_ACCESS_TEST_JWKS?: JSONWebKeySet | null;
   CFLAG_RECOVERY_REPORT?: Service<ReportRunner>;
 }
 
@@ -50,6 +56,8 @@ async function admittedAction(request: Request, env: Env, action: () => Promise<
 
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
+    const denied = await authorizeApp(request, env);
+    if (denied) return denied;
     const url = new URL(request.url);
     if (url.pathname.startsWith("/__poc/") && !env.CFLAG_POC_FIXTURES && !env.CFLAG_TEST_FAULTS) {
       return new Response("Not found", { status: 404 });

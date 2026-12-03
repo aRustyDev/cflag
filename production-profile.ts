@@ -42,6 +42,10 @@ export function productionProfile(env: NodeJS.ProcessEnv) {
   const audience = required("ACCESS_AUDIENCE");
   const stagingAudience = required("CFLAG_STAGING_ACCESS_AUDIENCE");
   if (audience === stagingAudience) throw new Error("Production Access audience must be distinct from staging");
+  const appAudience = required("CFLAG_APP_ACCESS_AUDIENCE");
+  const stagingAppAudience = required("CFLAG_STAGING_APP_ACCESS_AUDIENCE");
+  if ([audience, stagingAudience, stagingAppAudience].includes(appAudience)) throw new Error("Production app Access audience must be distinct from API and staging audiences");
+  if (audience === stagingAppAudience || stagingAudience === stagingAppAudience) throw new Error("API and app Access audiences must be distinct across production and staging");
   const bootstrap = required("CFLAG_AUTHORITY_BOOTSTRAP");
   if (bootstrap.startsWith("service:")) throw new Error("Production authority bootstrap must be a human subject");
   for (const key of ["CFLAG_TEST_JWKS", "FLAGSHIP_TEST_ORIGIN", "CFLAG_BENCHMARK_RUN_ID", "CFLAG_BENCHMARK_AUDIENCE", "CFLAG_BENCHMARK_ACTOR"]) {
@@ -61,5 +65,5 @@ export function productionProfile(env: NodeJS.ProcessEnv) {
     try { run = JSON.parse(env.CFLAG_MANAGED_RUN); } catch { throw new Error("Invalid production managed run"); }
     if (!run || run.project !== project || run.environment !== "production") throw new Error("Production managed run scope does not match");
   }
-  return { apiWorker, reportWorker, appWorker, apiHost, appHost, flagshipAppId, ingressEnabled: env.CFLAG_PRODUCTION_INGRESS_ENABLED === "1" };
+  return { apiWorker, reportWorker, appWorker, apiHost, appHost, flagshipAppId, appAudience, ingressEnabled: env.CFLAG_PRODUCTION_INGRESS_ENABLED === "1" };
 }

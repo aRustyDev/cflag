@@ -6,6 +6,10 @@ const compatibilityDate = "2026-11-30";
 const project = process.env.CFLAG_PROJECT ?? "cflag";
 const environment = process.env.CFLAG_ENVIRONMENT ?? "local";
 const recoveryTestGate = process.env.CFLAG_RECOVERY_TEST_GATE ?? "0";
+const appAccessTestGate = process.env.CFLAG_APP_ACCESS_TEST_GATE ?? "0";
+if (!["0", "1"].includes(appAccessTestGate) || (appAccessTestGate === "1" && (environment !== "local" || process.env.CFLAG_TEST_FAULTS !== "1"))) {
+  throw new Error("App Access test gate requires local test faults and cannot be used in hosted environments");
+}
 if (!["0", "1"].includes(recoveryTestGate) || (recoveryTestGate === "1" && (environment !== "local" || process.env.CFLAG_TEST_FAULTS !== "1"))) {
   throw new Error("Recovery test gate requires local test faults and cannot be used in hosted environments");
 }
@@ -107,7 +111,10 @@ export default defineConfig({
     previewUrls: false,
     env: {
       CFLAG_TEST_FAULTS: bindings.json(process.env.CFLAG_TEST_FAULTS === "1"),
-      ...(recoveryWorker ? { CFLAG_RECOVERY_TEST_GATE: bindings.json(true), RECOVERY_GATE: recoveryGate, CFLAG_PROJECT: bindings.text(project), CFLAG_ENVIRONMENT: bindings.text(environment), CFLAG_RECOVERY_REPORT: bindings.worker({ worker: reportName, exportName: "ReportRunner" }) } : {}),
+      CFLAG_ENVIRONMENT: bindings.text(environment),
+      ...(production || appAccessTestGate === "1" ? { CFLAG_APP_ACCESS_ISSUER: bindings.text(process.env.ACCESS_ISSUER ?? ""), CFLAG_APP_ACCESS_AUDIENCE: bindings.text(production?.appAudience ?? process.env.CFLAG_APP_ACCESS_AUDIENCE ?? "") } : {}),
+      ...(appAccessTestGate === "1" ? { CFLAG_APP_ACCESS_TEST_GATE: bindings.json(true), CFLAG_APP_ACCESS_TEST_JWKS: bindings.json(process.env.CFLAG_TEST_JWKS ? JSON.parse(process.env.CFLAG_TEST_JWKS) : null) } : {}),
+      ...(recoveryWorker ? { CFLAG_RECOVERY_TEST_GATE: bindings.json(true), RECOVERY_GATE: recoveryGate, CFLAG_PROJECT: bindings.text(project), CFLAG_RECOVERY_REPORT: bindings.worker({ worker: reportName, exportName: "ReportRunner" }) } : {}),
       CFLAG_BENCHMARK_RUN_ID: bindings.text(benchmarkRunId),
       CFLAG_BENCHMARK_ISSUER: bindings.text(staging ? process.env.ACCESS_ISSUER ?? "" : ""),
       CFLAG_BENCHMARK_AUDIENCE: bindings.text(staging ? process.env.CFLAG_BENCHMARK_AUDIENCE ?? "" : ""),
