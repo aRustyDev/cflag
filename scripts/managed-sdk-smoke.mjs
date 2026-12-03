@@ -446,14 +446,17 @@ try {
     assert.equal(blocked.status, 404, path);
   }
   assert.equal((await action("conversion", latePurchase)).status, 409);
-  const diagnosticNames = ["evaluation_diagnostic", "capture_completed", "capture_failure", "capture_held", "capture_lag", "outcome_skipped", "report_completed", "report_failed", "report_dispatch_failed", "report_lag", "report_scheduler_tick"];
+  const diagnosticNames = ["evaluation_diagnostic", "capture_completed", "capture_failure", "capture_held", "capture_lag", "fact_storage_sample", "outcome_skipped", "report_completed", "report_failed", "report_dispatch_failed", "report_lag", "report_scheduler_tick"];
   const diagnosticLines = output.split("\n").filter(line => diagnosticNames.some(name => line.includes(`"event":"${name}"`)));
   assert(diagnosticLines.some(line => line.includes('"category":"revision_mismatch"') && line.includes(`"runId":"${run.runId}"`) && line.includes('"policyRevision":2') && line.includes('"observedRevision":1')));
   assert(diagnosticLines.some(line => line.includes('"category":"missing_identity"')));
   assert(diagnosticLines.some(line => line.includes('"event":"report_completed"') && line.includes(`"runId":"${run.runId}"`) && line.includes('"policyRevision":1')));
   assert(diagnosticLines.some(line => line.includes('"event":"report_lag"') && line.includes(`"jobId":"${lagJob.jobId}"`) && line.includes('"policyRevision":1')));
   assert(diagnosticLines.some(line => line.includes('"event":"report_scheduler_tick"')));
-  const allowedDiagnosticFields = new Set(["event", "alert", "project", "environment", "runId", "policyRevision", "correlationId", "jobId", "category", "observedRevision", "observedVariant", "status", "kind", "trigger", "phase", "durationMs", "queueLagMs", "attempt", "watermark"]);
+  const samples = diagnosticLines.filter(line => line.includes('"event":"fact_storage_sample"')).map(line => JSON.parse(line.slice(line.indexOf("{"), line.lastIndexOf("}") + 1)));
+  assert(samples.some(sample => sample.runId === run.runId && sample.policyRevision === run.revision && Number.isSafeInteger(sample.databaseBytes) && sample.databaseBytes > 0 && Number.isSafeInteger(sample.observedAtMs)));
+  assert(samples.some(sample => sample.runId === partial.runId && Number.isSafeInteger(sample.databaseBytes) && sample.databaseBytes > 0));
+  const allowedDiagnosticFields = new Set(["event", "alert", "project", "environment", "runId", "policyRevision", "correlationId", "jobId", "category", "observedRevision", "observedVariant", "status", "kind", "trigger", "phase", "durationMs", "queueLagMs", "attempt", "watermark", "databaseBytes", "observedAtMs"]);
   for (const line of diagnosticLines) {
     for (const forbidden of [env.CFLAG_SUBJECT_SECRET, ...Object.values(identities), "synthetic-out-of-order", '"subjectKey"', '"eventId"', '"conversionEvent"']) assert(!line.includes(forbidden), `Unsafe diagnostic output: ${forbidden}`);
     const payload = JSON.parse(line.slice(line.indexOf("{"), line.lastIndexOf("}") + 1));
