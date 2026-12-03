@@ -95,6 +95,11 @@ try {
   const quote = value => "'" + String(value).replaceAll("'", "''") + "'";
   await recoveryQuery(`INSERT INTO recovery_capture_evidence(cursor, operation_id, recorded_at_ms, generation, context, sequences) VALUES (2, ${quote(savedEvidence[0])}, ${savedEvidence[1]}, ${savedEvidence[2]}, ${quote(savedEvidence[3])}, ${quote(savedEvidence[4])})`);
   assert.equal((await gate("test-recovery-status", { caseId: recovery.id })).ready, true);
+  await recoveryQuery("UPDATE recovery_capture_evidence SET sequences = '[99]' WHERE cursor = 2");
+  assert.equal((await gate("test-recovery-status", { caseId: recovery.id })).ready, false);
+  assert.equal(await gate("test-approve-recovery", { caseId: recovery.id, generation: 2, actor: reviewer }), false);
+  await recoveryQuery(`UPDATE recovery_capture_evidence SET sequences = ${quote(savedEvidence[4])} WHERE cursor = 2`);
+  assert.equal((await gate("test-recovery-status", { caseId: recovery.id })).ready, true);
   await recoveryQuery("INSERT INTO recovery_capture_evidence(operation_id, recorded_at_ms, generation, context, sequences) SELECT '00000000-0000-4000-8000-000000000001', recorded_at_ms, generation, context, sequences FROM recovery_capture_evidence WHERE cursor = 3");
   assert.equal((await gate("test-recovery-status", { caseId: recovery.id })).ready, false);
   assert.equal(await gate("test-approve-recovery", { caseId: recovery.id, generation: 2, actor: reviewer }), false);
