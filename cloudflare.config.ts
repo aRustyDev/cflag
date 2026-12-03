@@ -101,6 +101,7 @@ export const reportWorker = defineWorker({
     CFLAG_REPORT_LAG_MS: bindings.json(reportLagMs),
     CFLAG_TEST_FAULTS: bindings.json(process.env.CFLAG_TEST_FAULTS === "1"),
     CFLAG_POC_FIXTURES: bindings.json(process.env.CFLAG_POC_FIXTURES === "1"),
+    ...(recoveryWorker ? { CFLAG_RECOVERY_TEST_GATE: bindings.json(true), RECOVERY_GATE: recoveryGate } : {}),
   },
 });
 
@@ -116,7 +117,7 @@ export default defineConfig({
     env: {
       CFLAG_TEST_FAULTS: bindings.json(process.env.CFLAG_TEST_FAULTS === "1"),
       CFLAG_CAPTURE_LAG_MS: bindings.json(captureLagMs),
-      ...(recoveryWorker ? { CFLAG_RECOVERY_TEST_GATE: bindings.json(true), RECOVERY_GATE: recoveryGate, CFLAG_PROJECT: bindings.text(project), CFLAG_ENVIRONMENT: bindings.text(environment) } : {}),
+      ...(recoveryWorker ? { CFLAG_RECOVERY_TEST_GATE: bindings.json(true), RECOVERY_GATE: recoveryGate, CFLAG_PROJECT: bindings.text(project), CFLAG_ENVIRONMENT: bindings.text(environment), CFLAG_RECOVERY_REPORT: bindings.worker({ worker: reportName, exportName: "ReportRunner" }) } : {}),
       CFLAG_BENCHMARK_RUN_ID: bindings.text(benchmarkRunId),
       CFLAG_BENCHMARK_ISSUER: bindings.text(staging ? process.env.ACCESS_ISSUER ?? "" : ""),
       CFLAG_BENCHMARK_AUDIENCE: bindings.text(staging ? process.env.CFLAG_BENCHMARK_AUDIENCE ?? "" : ""),
