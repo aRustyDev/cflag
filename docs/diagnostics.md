@@ -8,6 +8,10 @@ Capture emits `capture_failure` for actionable errors, `capture_held` for expect
 
 Cloudflare Logs and traces may be sampled and delayed. They are operational diagnostics and alert inputs, not an exact assignment or outcome ledger. Analytics Engine, if enabled separately, is for trends only. Continue to use committed receipts and report snapshots for exact counts and lineage. Configure both Logs and Traces for deployed Workers, account for their retention and cost, and do not promise alerting if a telemetry sink or the scheduler itself is unavailable.
 
+After a successful, synchronized capture, an active facts object emits a best-effort `fact_storage_sample` containing its scoped run, observation time, and total SQLite database size in bytes. It emits at most one sample per minute per object instance; a restart resets that interval. This is the size of the entire object database, not just its facts. Sampling does not read or wake idle objects and does not change the capture result if observation fails.
+
+These samples are not a complete object inventory: idle objects have no fresh sample, and logs may be missing, sampled, dropped, or delayed. Treat a missing or stale observation as unknown, not zero. Size thresholds, alert routing, complete inventory, and a recovery controller are separate requirements and are not supplied by this event. A sample alone does not establish checkpoint freshness or demonstrate either recovery target.
+
 ## Staging monitor queries
 
 The following query is scoped to the existing Woven staging Workers. A threshold monitor on `value >= 1` can alert on actionable capture failures, slow capture, report failure/dispatch failure, and report queue lag. Keep its current notification destinations and use the existing 15-minute execution interval; Cloudflare supplies the evaluation window in automatic time-range mode.
