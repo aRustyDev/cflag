@@ -1,6 +1,7 @@
 import type { Capture } from "../api";
 import type { LifecycleAction } from "../api/facts";
 import type { RecoveryAdmission } from "../recovery/admission";
+import type { AdmissionContext } from "../../packages/recovery-admission";
 import type { ReportRunner } from "../report";
 import { scopeName } from "../names";
 import { assign } from "./assignment";
@@ -45,13 +46,14 @@ export default {
     if (env.CFLAG_TEST_FAULTS && env.CFLAG_RECOVERY_TEST_GATE && env.CFLAG_ENVIRONMENT === "local" && url.pathname === "/__poc/recovery-admission" && request.method === "POST") {
       if (!env.RECOVERY_GATE || !env.CFLAG_PROJECT) return new Response("Test binding unavailable", { status: 503 });
       const gate = env.RECOVERY_GATE.getByName("recovery/" + scopeName(env.CFLAG_PROJECT, env.CFLAG_ENVIRONMENT));
-      const body = await request.json() as { action: string; generation?: number; id?: string };
+      const body = await request.json() as { action: string; generation?: number; id?: string; jobId?: string; after?: string; limit?: number; context?: AdmissionContext };
       if (body.action === "status") return Response.json(await gate.status());
       if (body.action === "hold") return Response.json(await gate.hold());
       if (body.action === "open") return Response.json(await gate.open(body.generation ?? -1));
-      if (body.action === "begin") return Response.json(await gate.begin("capture"));
+      if (body.action === "begin") return Response.json(await gate.begin("capture", body.context));
       if (body.action === "finish" && typeof body.id === "string") return Response.json(await gate.finish(body.id));
-      if (body.action === "outstanding") return Response.json(await gate.outstanding());
+      if (body.action === "select-job" && typeof body.id === "string" && typeof body.jobId === "string") return Response.json(await gate.selectScheduledJob(body.id, body.jobId));
+      if (body.action === "outstanding") return Response.json(await gate.outstanding(body.after, body.limit));
       return new Response("Invalid action", { status: 400 });
     }
     if (env.CFLAG_TEST_FAULTS && env.CFLAG_RECOVERY_TEST_GATE && env.CFLAG_ENVIRONMENT === "local" && url.pathname === "/__poc/recovery-report" && request.method === "POST") {

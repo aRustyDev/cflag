@@ -1,7 +1,11 @@
 export type AdmissionKind = "capture" | "control" | "report";
 export type AdmissionLease = { id: string; generation: number };
+export type AdmissionContext =
+  | { type: "capture"; runId: string; producerId: string }
+  | { type: "report-job"; jobId: string }
+  | { type: "report-schedule"; scheduledAtMs: number; jobId?: string };
 export interface AdmissionGate {
-  begin(kind: AdmissionKind): Promise<AdmissionLease | null>;
+  begin(kind: AdmissionKind, context?: AdmissionContext): Promise<AdmissionLease | null>;
   finish(id: string): Promise<boolean>;
 }
 export type AdmissionResult<T> =
@@ -18,8 +22,9 @@ export async function withAdmission<T>(
   kind: AdmissionKind,
   work: (lease: AdmissionLease) => Promise<T>,
   knownOutcome: (value: T) => boolean,
+  context?: AdmissionContext,
 ): Promise<AdmissionResult<T>> {
-  const lease = await gate.begin(kind);
+  const lease = await gate.begin(kind, context);
   if (!lease) return { admitted: false };
   const value = await work(lease);
   if (!knownOutcome(value)) return { admitted: true, value, retained: true };

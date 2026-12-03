@@ -402,7 +402,10 @@ export class Capture extends WorkerEntrypoint<Env, { producerId: string }> {
     if (!this.env.CFLAG_RECOVERY_TEST_GATE) return this.#append(runId, input, interruptBeforeCommit, testReceiptTime);
     if (!this.env.RECOVERY_GATE) throw new Error("Recovery admission unavailable");
     const gate = this.env.RECOVERY_GATE.getByName("recovery/" + scopeName(this.env.CFLAG_PROJECT, this.env.CFLAG_ENVIRONMENT));
-    const result = await withAdmission(gate, "capture", () => this.#append(runId, input, interruptBeforeCommit, testReceiptTime), () => true);
+    const producerId = this.ctx.props?.producerId;
+    const safeId = /^[A-Za-z0-9_.:-]{1,128}$/;
+    const context = producerId && safeId.test(runId) && safeId.test(producerId) ? { type: "capture" as const, runId, producerId } : undefined;
+    const result = await withAdmission(gate, "capture", () => this.#append(runId, input, interruptBeforeCommit, testReceiptTime), () => true, context);
     if (!result.admitted) throw new Error("Recovery hold");
     return result.value;
   }
