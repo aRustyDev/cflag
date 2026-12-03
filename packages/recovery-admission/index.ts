@@ -3,7 +3,8 @@ export type AdmissionLease = { id: string; generation: number };
 export type AdmissionContext =
   | { type: "capture"; runId: string; producerId: string }
   | { type: "report-job"; jobId: string }
-  | { type: "report-schedule"; scheduledAtMs: number; jobId?: string };
+  | { type: "report-schedule"; scheduledAtMs: number; jobId?: string }
+  | { type: "catalog-alarm" | "catalog-recovery" };
 export interface AdmissionGate {
   begin(kind: AdmissionKind, context?: AdmissionContext): Promise<AdmissionLease | null>;
   finish(id: string): Promise<boolean>;

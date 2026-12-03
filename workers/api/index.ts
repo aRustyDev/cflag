@@ -234,7 +234,37 @@ export class ExperimentCatalog extends SmokeStore {
       : { migrating: false as const, snapshot: jobs.latest(runId) };
   }
   async alarm() {
+    const env = this.env as Env;
+    if (!env.CFLAG_RECOVERY_TEST_GATE) {
+      if (new Jobs(this.ctx.storage).migrateLegacyBatch()) await this.ctx.storage.setAlarm(Date.now() + 100);
+      return;
+    }
+    if (!env.RECOVERY_GATE) throw new Error("Recovery admission unavailable");
+    const gate = env.RECOVERY_GATE.getByName("recovery/" + scopeName(env.CFLAG_PROJECT, env.CFLAG_ENVIRONMENT));
+    const lease = await gate.beginCatalogAlarm();
+    if (!lease) return;
     if (new Jobs(this.ctx.storage).migrateLegacyBatch()) await this.ctx.storage.setAlarm(Date.now() + 100);
+    await this.ctx.storage.sync();
+    if (!await gate.finish(lease.id)) throw new Error("Recovery alarm lease was not released");
+  }
+
+  async testRecoveryMigration(action: string, value: number): Promise<boolean> {
+    const env = this.env as Env;
+    if (!env.CFLAG_TEST_FAULTS || !env.CFLAG_RECOVERY_TEST_GATE || env.CFLAG_ENVIRONMENT !== "local" || !env.RECOVERY_GATE) throw new Error("Recovery test unavailable");
+    const gate = env.RECOVERY_GATE.getByName("recovery/" + scopeName(env.CFLAG_PROJECT, env.CFLAG_ENVIRONMENT));
+    if (action === "arm") {
+      if (!Number.isSafeInteger(value) || value < 100 || value > 60000) return false;
+      const result = await withAdmission(gate, "control", async () => { await this.ctx.storage.setAlarm(Date.now() + value); return true; }, known => known);
+      return result.admitted;
+    }
+    if (action === "resume") {
+      const recovery = await gate.beginCatalogRecovery(value);
+      if (!recovery) return false;
+      while (new Jobs(this.ctx.storage).migrateLegacyBatch()) { /* local synthetic fixture only */ }
+      await this.ctx.storage.sync();
+      return gate.completeCatalogRecovery(recovery.id, recovery.revision);
+    }
+    return false;
   }
   async enqueueReports(time: number) { new Jobs(this.ctx.storage).enqueueCron(time); await this.ctx.storage.sync(); }
   async eligibleReports(limit: number) { return new Jobs(this.ctx.storage).eligible(limit); }
@@ -385,6 +415,10 @@ export class ExperimentCatalog extends SmokeStore {
 }
 
 export class Capture extends WorkerEntrypoint<Env, { producerId: string }> {
+  async testRecoveryMigration(action: string, value: number): Promise<boolean> {
+    if (!this.env.CFLAG_TEST_FAULTS || !this.env.CFLAG_RECOVERY_TEST_GATE || this.env.CFLAG_ENVIRONMENT !== "local") throw new Error("Recovery test unavailable");
+    return this.env.CATALOG.getByName(scopedCatalogName(this.env.CFLAG_PROJECT, this.env.CFLAG_ENVIRONMENT)).testRecoveryMigration(action, value);
+  }
   async #confirmedDraft(runId: string): Promise<DraftRun | null> {
     const catalog = this.env.CATALOG.getByName(scopedCatalogName(this.env.CFLAG_PROJECT, this.env.CFLAG_ENVIRONMENT));
     const draft = await catalog.getDraft(runId);

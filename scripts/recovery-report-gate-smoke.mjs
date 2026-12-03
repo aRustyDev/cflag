@@ -123,5 +123,53 @@ try {
   await stop(); await start();
   assert.deepEqual((await gate("outstanding")).operations[0], scheduledPending);
   assert.equal((await job(fourth.jobId)).attempts, 0);
-  console.log("PASS local report service and scheduler honor held admission and retain uncertain work across restart");
+  // Test-only resolution follows inspection of the failed synthetic job.
+  assert.equal(await gate("finish", { id: scheduledPending.id }), true);
+  await query("DROP TRIGGER reject_recovery_snapshot");
+  assert.equal(await gate("open", { generation: 3 }), true);
+  await query("DELETE FROM report_latest");
+  await query("DELETE FROM report_snapshots");
+  await query("DELETE FROM report_migrations");
+  await query("UPDATE report_jobs SET record = json_remove(record, '$.snapshotId') WHERE json_extract(record, '$.state') = 'complete'");
+  const armed = await post("/__poc/recovery-migration", { action: "arm", value: 1500 });
+  assert.equal(armed.status, 200, await armed.clone().text()); assert.equal(await armed.json(), true);
+  assert.deepEqual(await gate("hold"), { state: "held", generation: 4, active: 0 });
+  let deferred = null;
+  for (let i = 0; i < 60 && !deferred; i++) { await delay(100); deferred = await gate("deferred-catalog"); }
+  assert(deferred && deferred.revision >= 1, "held alarm must be durably deferred");
+  assert.deepEqual(await query("SELECT name FROM report_migrations"), []);
+  assert.equal(await gate("open", { generation: 4 }), false);
+  await stop(); await start();
+  await delay(500); // A restart may schedule another alarm; it must also defer.
+  deferred = await gate("deferred-catalog");
+  assert(deferred && deferred.revision >= 1);
+  assert.equal(await gate("open", { generation: 4 }), false);
+  const recovery = await gate("begin-catalog-recovery", { generation: 4 });
+  assert(recovery?.id);
+  assert.equal(await gate("simulate-catalog-alarm"), null);
+  assert.equal(await gate("complete-catalog-recovery", { id: recovery.id, revision: recovery.revision }), false);
+  assert.equal(await gate("open", { generation: 4 }), false);
+  assert.equal(await gate("finish", { id: recovery.id }), true);
+  const resumed = await post("/__poc/recovery-migration", { action: "resume", value: 4 });
+  assert.equal(resumed.status, 200, await resumed.clone().text()); assert.equal(await resumed.json(), true);
+  assert.equal((await query("SELECT name FROM report_migrations")).length, 1);
+  assert((await query("SELECT id FROM report_snapshots")).length > 0);
+  assert.equal(await gate("deferred-catalog"), null);
+  assert.deepEqual(await gate("status"), { state: "held", generation: 4, active: 0 });
+  assert.equal(await gate("open", { generation: 4 }), true);
+  await query("DELETE FROM report_latest");
+  await query("DELETE FROM report_snapshots");
+  await query("DELETE FROM report_migrations");
+  await query("UPDATE report_jobs SET record = json_remove(record, '$.snapshotId') WHERE json_extract(record, '$.state') = 'complete'");
+  const normalAlarm = await post("/__poc/recovery-migration", { action: "arm", value: 200 });
+  assert.equal(await normalAlarm.json(), true);
+  let migrated = [];
+  for (let i = 0; i < 60 && !migrated.length; i++) { await delay(100); migrated = await query("SELECT name FROM report_migrations"); }
+  assert.equal(migrated.length, 1, "an admitted alarm must resume migration");
+  assert((await query("SELECT id FROM report_snapshots")).length > 0);
+  assert.equal(await gate("deferred-catalog"), null);
+  let normalStatus = await gate("status");
+  for (let i = 0; normalStatus.active && i < 30; i++) { await delay(100); normalStatus = await gate("status"); }
+  assert.deepEqual(normalStatus, { state: "open", generation: 4, active: 0 });
+  console.log("PASS local report admission, durable alarm deferral, guarded resume and restart");
 } finally { await stop(); await rm(root, { recursive: true, force: true }); }
