@@ -80,6 +80,25 @@ export class RecoveryAdmission extends DurableObject {
     return this.ctx.storage.transactionSync(() => this.heldForDecision(generation) ? this.testDecisions().recoveryManifest(caseId, generation) : null);
   }
 
+  async testClaimRestore(caseId: string, generation: number, name: string, actor: string) {
+    const result = this.ctx.storage.transactionSync(() => this.heldForDecision(generation) ? this.testDecisions().claimRestore(caseId, generation, name, actor) : null);
+    await this.ctx.storage.sync(); return result;
+  }
+
+  async testMarkRestoreScheduled(caseId: string, generation: number, name: string, token: string, actor: string): Promise<boolean> {
+    const result = this.ctx.storage.transactionSync(() => this.heldForDecision(generation) && this.testDecisions().markRestoreScheduled(caseId, generation, name, token, actor));
+    await this.ctx.storage.sync(); return result;
+  }
+
+  async testRestoreScheduled(caseId: string, generation: number, name: string): Promise<boolean> {
+    return this.ctx.storage.transactionSync(() => this.heldForDecision(generation) && this.testDecisions().restoreScheduled(caseId, generation, name));
+  }
+
+  async testVerifyRestore(caseId: string, generation: number, name: string, actor: string): Promise<boolean> {
+    const result = this.ctx.storage.transactionSync(() => this.heldForDecision(generation) && this.testDecisions().verifyRestore(caseId, generation, name, actor));
+    await this.ctx.storage.sync(); return result;
+  }
+
   async testBeginRecovery(generation: number, checkpointId: string, actor: string) {
     const result = this.ctx.storage.transactionSync(() => {
       if (!this.heldForDecision(generation)) return null;
