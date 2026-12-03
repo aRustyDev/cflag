@@ -17,6 +17,8 @@ const base = {
   ACCESS_ISSUER: "https://team.cloudflareaccess.com",
   ACCESS_AUDIENCE: "example-audience",
   CFLAG_STAGING_ACCESS_AUDIENCE: "staging-example-audience",
+  CFLAG_APP_ACCESS_AUDIENCE: "app-example-audience",
+  CFLAG_STAGING_APP_ACCESS_AUDIENCE: "staging-app-example-audience",
   CFLAG_AUTHORITY_BOOTSTRAP: "human-subject",
   CFLAG_PRODUCERS: JSON.stringify(["cflag-fixture"]),
 };
@@ -33,7 +35,7 @@ function rejected(overrides, pattern) {
   assert.match(result.stderr, pattern);
 }
 
-for (const key of ["CFLAG_PROJECT", "CFLAG_PRODUCTION_API_WORKER", "CFLAG_PRODUCTION_REPORT_WORKER", "CFLAG_PRODUCTION_APP_WORKER", "CFLAG_PRODUCTION_API_HOST", "CFLAG_PRODUCTION_APP_HOST", "FLAGSHIP_ACCOUNT_ID", "FLAGSHIP_APP_ID", "CFLAG_STAGING_FLAGSHIP_APP_ID", "ACCESS_ISSUER", "ACCESS_AUDIENCE", "CFLAG_STAGING_ACCESS_AUDIENCE", "CFLAG_AUTHORITY_BOOTSTRAP", "CFLAG_PRODUCERS"]) {
+for (const key of ["CFLAG_PROJECT", "CFLAG_PRODUCTION_API_WORKER", "CFLAG_PRODUCTION_REPORT_WORKER", "CFLAG_PRODUCTION_APP_WORKER", "CFLAG_PRODUCTION_API_HOST", "CFLAG_PRODUCTION_APP_HOST", "FLAGSHIP_ACCOUNT_ID", "FLAGSHIP_APP_ID", "CFLAG_STAGING_FLAGSHIP_APP_ID", "ACCESS_ISSUER", "ACCESS_AUDIENCE", "CFLAG_STAGING_ACCESS_AUDIENCE", "CFLAG_APP_ACCESS_AUDIENCE", "CFLAG_STAGING_APP_ACCESS_AUDIENCE", "CFLAG_AUTHORITY_BOOTSTRAP", "CFLAG_PRODUCERS"]) {
   rejected({ [key]: undefined }, /Production requires|Production requires a JSON producer list/);
 }
 for (const alias of ["prod", "Production", "production ", "prod-east"]) rejected({ CFLAG_ENVIRONMENT: alias }, /explicit production environment/);
@@ -46,6 +48,11 @@ rejected({ FLAGSHIP_APP_ID: base.CFLAG_STAGING_FLAGSHIP_APP_ID }, /distinct from
 rejected({ FLAGSHIP_APP_ID: "0000000000000000000000000000cf10" }, /distinct from local and staging/);
 rejected({ ACCESS_ISSUER: "http://team.cloudflareaccess.com" }, /HTTPS origin/);
 rejected({ ACCESS_AUDIENCE: base.CFLAG_STAGING_ACCESS_AUDIENCE }, /Access audience must be distinct/);
+for (const audience of [base.ACCESS_AUDIENCE, base.CFLAG_STAGING_ACCESS_AUDIENCE, base.CFLAG_STAGING_APP_ACCESS_AUDIENCE]) rejected({ CFLAG_APP_ACCESS_AUDIENCE: audience }, /app Access audience must be distinct/);
+for (const audience of [base.ACCESS_AUDIENCE, base.CFLAG_STAGING_ACCESS_AUDIENCE]) rejected({ CFLAG_STAGING_APP_ACCESS_AUDIENCE: audience }, /API and app Access audiences must be distinct/);
+rejected({ CFLAG_APP_ACCESS_TEST_GATE: "1", CFLAG_TEST_FAULTS: "1" }, /App Access test gate requires local test faults/);
+rejected({ CFLAG_ENVIRONMENT: "staging", FLAGSHIP_APP_ID: base.CFLAG_STAGING_FLAGSHIP_APP_ID, CFLAG_APP_ACCESS_TEST_GATE: "1", CFLAG_TEST_FAULTS: "1" }, /App Access test gate requires local test faults/);
+rejected({ CFLAG_ENVIRONMENT: "local", CFLAG_APP_ACCESS_TEST_GATE: "1" }, /App Access test gate requires local test faults/);
 rejected({ CFLAG_AUTHORITY_BOOTSTRAP: "service:machine" }, /human subject/);
 for (const key of ["CFLAG_TEST_FAULTS", "CFLAG_POC_FIXTURES", "CFLAG_LOCAL_ADMIN", "CFLAG_RETENTION_ENABLED"]) rejected({ [key]: "1" }, /Production cannot enable/);
 for (const key of ["CFLAG_TEST_JWKS", "FLAGSHIP_TEST_ORIGIN", "CFLAG_BENCHMARK_RUN_ID", "CFLAG_BENCHMARK_AUDIENCE", "CFLAG_BENCHMARK_ACTOR"]) rejected({ [key]: "test" }, /Production cannot enable/);
@@ -79,6 +86,11 @@ assert.equal(api.env.FLAGSHIP_API_TOKEN.type, "secret");
 assert.equal(app.env.CFLAG_SUBJECT_SECRET.type, "secret");
 assert.equal(api.env.CFLAG_AUTHORITY_ENABLED.value, true);
 assert.equal(app.env.CFLAG_MANAGED_RUN.value, null);
+assert.equal(app.env.CFLAG_ENVIRONMENT.value, "production");
+assert.equal(app.env.CFLAG_APP_ACCESS_ISSUER.value, base.ACCESS_ISSUER);
+assert.equal(app.env.CFLAG_APP_ACCESS_AUDIENCE.value, base.CFLAG_APP_ACCESS_AUDIENCE);
+assert.equal(app.env.CFLAG_APP_ACCESS_TEST_GATE, undefined);
+assert.equal(app.env.CFLAG_APP_ACCESS_TEST_JWKS, undefined);
 assert.deepEqual(report.triggers, []);
 for (const worker of [api, report, app]) {
   assert.equal(worker.workersDev, false);
