@@ -6,6 +6,7 @@ import type { BinaryAggregateV1 } from "../api/facts";
 import { emitDiagnostic } from "../../packages/diagnostics";
 import { runWithBudget } from "../../packages/report-budget";
 import { withAdmission } from "../../packages/recovery-admission";
+import { productionReleaseHeld } from "../../packages/release-hold";
 import type { AdmissionContext, AdmissionLease } from "../../packages/recovery-admission";
 import type { RecoveryAdmission } from "../recovery/admission";
 
@@ -20,6 +21,7 @@ interface Env {
   CFLAG_POC_FIXTURES: boolean;
   CFLAG_TEST_FAULTS: boolean;
   CFLAG_RECOVERY_TEST_GATE?: boolean;
+  CFLAG_PRODUCTION_RELEASE_HOLD?: boolean;
   RECOVERY_GATE?: DurableObjectNamespace<RecoveryAdmission>;
 }
 
@@ -64,10 +66,12 @@ async function admitted(env: Env, work: (lease?: AdmissionLease, gate?: DurableO
 
 export class ReportRunner extends WorkerEntrypoint<Env> {
   async run(jobId: string): Promise<void> {
+    if (productionReleaseHeld(this.env)) throw new Error("Production release hold");
     const context = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(jobId) ? { type: "report-job" as const, jobId } : undefined;
     await admitted(this.env, () => runJob(this.env, jobId), context);
   }
   async aggregate(runId: string, asOfMs: number, maxSequence: number): Promise<AggregateResult> {
+    if (productionReleaseHeld(this.env)) throw new Error("Production release hold");
     if (!Number.isSafeInteger(asOfMs) || asOfMs < 0 || !Number.isSafeInteger(maxSequence) || maxSequence < 0) return { ok: false as const, error: "invalid" as const };
     const fixture = this.env.CFLAG_POC_FIXTURES ? fixtureRuns.find((candidate) => candidate.runId === runId && candidate.project === this.env.CFLAG_PROJECT && candidate.environment === this.env.CFLAG_ENVIRONMENT) : undefined;
     if (!fixture) return { ok: false, error: "unknown_run" };
@@ -87,6 +91,7 @@ export class ReportRunner extends WorkerEntrypoint<Env> {
 // The marker supports the existing local topology smoke test.
 export default {
   async scheduled(controller: ScheduledController, env: Env): Promise<void> {
+    if (productionReleaseHeld(env)) throw new Error("Production release hold");
     const context = Number.isSafeInteger(controller.scheduledTime) && controller.scheduledTime >= 0 ? { type: "report-schedule" as const, scheduledAtMs: controller.scheduledTime } : undefined;
     await admitted(env, async (lease, gate) => {
       const startedAt = Date.now();

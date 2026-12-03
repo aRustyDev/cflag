@@ -93,6 +93,7 @@ assert.equal(app.env.CFLAG_APP_ACCESS_TEST_GATE, undefined);
 assert.equal(app.env.CFLAG_APP_ACCESS_TEST_JWKS, undefined);
 assert.deepEqual(report.triggers, []);
 for (const worker of [api, report, app]) {
+  assert.equal(worker.env.CFLAG_PRODUCTION_RELEASE_HOLD.value, true);
   assert.equal(worker.workersDev, false);
   assert.equal(worker.previewUrls, false);
   assert.equal(worker.observability.enabled, true);
