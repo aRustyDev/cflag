@@ -4,6 +4,8 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { createHash } from "node:crypto";
+import { compareCaptureEvidence } from "../packages/recovery-admission/reconcile.ts";
 
 const root = await mkdtemp(join(tmpdir(), "cflag-recovery-capture-"));
 const origin = "http://127.0.0.1:18813";
@@ -36,7 +38,8 @@ async function gate(action, args = {}) {
   assert.equal(response.status, 200, await response.clone().text());
   return response.json();
 }
-const event = id => ({ schemaVersion: 1, eventId: id, occurredAtMs: Date.now(), kind: "exposure", subjectKey: "synthetic-subject", policyRevision: 1, arm: "control" });
+const eventTime = Date.now();
+const event = id => ({ schemaVersion: 1, eventId: id, occurredAtMs: eventTime, kind: "exposure", subjectKey: "synthetic-subject", policyRevision: 1, arm: "control" });
 async function capture(id, fault, second = false) {
   return post(second ? "capture-second" : "capture", { runId: "poc-full", events: [event(id)], fault });
 }
@@ -63,6 +66,12 @@ try {
   const invalidContext = await post("recovery-admission", { action: "begin", context: { type: "capture", runId: "poc-full", producerId: "cflag-fixture", subjectKey: "must-not-be-stored" } });
   assert.equal(invalidContext.status, 500);
   assert.equal((await gate("status")).active, 0);
+  const fake = await gate("begin", { context: { type: "capture", runId: "poc-full", producerId: "cflag-fixture", events: [{ eventRef: "a".repeat(64), factDigest: "b".repeat(64) }] } });
+  assert.equal(await gate("complete-capture", { id: fake.id, sequences: [0] }), false);
+  assert.equal(await gate("complete-capture", { id: fake.id, sequences: [1, 2] }), false);
+  assert.equal((await gate("status")).active, 1);
+  assert.deepEqual((await gate("capture-evidence")).records, []);
+  assert.equal(await gate("finish", { id: fake.id }), true);
   // Older barrier records have no detail row; keep them visible and blocking.
   const legacy = await gate("begin");
   const legacyQuery = await fetch(`${origin}/cdn-cgi/local/explorer/api/workers/durable_objects/namespaces/cflag-recovery-test-RecoveryAdmission/query`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ durable_object_name: "recovery/cflag/local", queries: [{ sql: `DELETE FROM recovery_operation_details WHERE id = '${legacy.id}'` }] }) });
@@ -88,6 +97,12 @@ try {
   const first = await (await capture("first")).json();
   assert.equal(first.inserted, 1);
   assert.deepEqual(await rows(), [[1, "first"]]);
+  const firstEvidence = await gate("capture-evidence");
+  assert.equal(firstEvidence.records.length, 1);
+  assert.deepEqual(firstEvidence.records[0].sequences, [1]);
+  assert.equal(firstEvidence.records[0].context.events[0].eventRef, createHash("sha256").update(JSON.stringify(["cflag-fixture", "first"])).digest("hex"));
+  assert.equal(firstEvidence.records[0].context.events[0].factDigest, (await factQuery("SELECT digest FROM facts WHERE event_id = 'first'"))[0][0]);
+  assert.equal(JSON.stringify(firstEvidence).includes("synthetic-subject"), false);
 
   // A transaction interruption is observed as an unknown RPC outcome by the
   // wrapper, even though this test can independently inspect its rollback.
@@ -98,7 +113,10 @@ try {
   assert.equal(pending.operations[0].kind, "capture");
   assert.equal(pending.operations[0].generation, 0);
   assert(Number.isSafeInteger(pending.operations[0].startedAtMs));
-  assert.deepEqual(pending.operations[0].context, { type: "capture", runId: "poc-full", producerId: "cflag-fixture" });
+  assert.equal(pending.operations[0].context.type, "capture");
+  assert.equal(pending.operations[0].context.runId, "poc-full");
+  assert.equal(pending.operations[0].context.producerId, "cflag-fixture");
+  assert.equal(pending.operations[0].context.events.length, 1);
   await factQuery("DROP INDEX facts_attribution");
   assert.deepEqual(await gate("hold"), { state: "draining", generation: 1, active: 1 });
   assert.equal((await capture("blocked-draining")).status, 503);
@@ -107,6 +125,7 @@ try {
   await start();
   assert.deepEqual(await gate("status"), { state: "draining", generation: 1, active: 1 });
   assert.deepEqual(await gate("outstanding"), pending);
+  assert.deepEqual(await gate("capture-evidence"), firstEvidence);
   assert.deepEqual(await rows(), [[1, "first"]]);
   assert.equal(await initializeFacts(), false);
   assert.deepEqual(await factQuery("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'facts_attribution'"), []);
@@ -125,7 +144,63 @@ try {
   const blockedSecond = await capture("blocked-second", undefined, true);
   assert(blockedSecond.status >= 500);
   assert.deepEqual(await rows(), [[1, "first"], [2, "second"]]);
-  console.log("PASS local service-bound capture respects held and draining admission, and uncertain work survives restart");
+  assert.equal(await gate("open", { generation: 2 }), true);
+  assert.equal((await capture("committed-before-evidence", "before-evidence")).status, 503);
+  assert.deepEqual(await rows(), [[1, "first"], [2, "second"], [3, "committed-before-evidence"]]);
+  const uncertainJournal = await gate("capture-evidence");
+  assert.equal(uncertainJournal.records.length, 2);
+  const uncertainLease = (await gate("outstanding")).operations[0];
+  assert.equal(uncertainLease.context.events[0].eventRef, createHash("sha256").update(JSON.stringify(["cflag-fixture", "committed-before-evidence"])).digest("hex"));
+  assert.deepEqual(await gate("hold"), { state: "draining", generation: 3, active: 1 });
+  await stop(); await start();
+  assert.deepEqual(await gate("capture-evidence"), uncertainJournal);
+  assert.deepEqual((await gate("outstanding")).operations[0], uncertainLease);
+  assert.equal((await factQuery("SELECT seq FROM facts WHERE event_id = 'committed-before-evidence'"))[0][0], 3);
+  // Synthetic inspection established the committed fact; real recovery must
+  // also establish that no work remains in flight before resolving the lease.
+  assert.equal(await gate("finish", { id: uncertainLease.id }), true);
+  assert.equal(await gate("open", { generation: 3 }), true);
+  const retry = await (await capture("committed-before-evidence")).json();
+  assert.equal(retry.duplicates, 1); assert.equal(retry.receipts[0].sequence, 3);
+  assert.equal((await gate("capture-evidence")).records.length, 3);
+  assert.equal((await capture("lost-after-evidence", "after-evidence")).status, 503);
+  assert.equal((await gate("status")).active, 0);
+  assert.equal((await gate("capture-evidence")).records.length, 4);
+  const lostRetry = await (await capture("lost-after-evidence")).json();
+  assert.equal(lostRetry.duplicates, 1); assert.equal(lostRetry.receipts[0].sequence, 4);
+  const batchResponse = await post("capture", { runId: "poc-full", events: [event("batch-a"), event("first"), event("batch-b")] });
+  assert.equal(batchResponse.status, 200, await batchResponse.clone().text());
+  const batch = await batchResponse.json();
+  assert.equal(batch.inserted, 2); assert.equal(batch.duplicates, 1);
+  assert.deepEqual(batch.receipts.map(receipt => receipt.sequence), [5, 1, 6]);
+  const evidence = [];
+  let cursor = 0;
+  do {
+    const page = await gate("capture-evidence", { afterEvidence: cursor, limit: 1 });
+    evidence.push(...page.records); cursor = page.next;
+  } while (cursor !== null);
+  assert.equal(evidence.length, 6);
+  assert.deepEqual(evidence.slice(0, 5).map(record => record.sequences[0]), [1, 2, 3, 4, 4]);
+  assert.deepEqual(evidence[5].sequences, [5, 1, 6]);
+  assert.deepEqual(evidence[5].context.events.map(item => item.eventRef), ["batch-a", "first", "batch-b"].map(id => createHash("sha256").update(JSON.stringify(["cflag-fixture", id])).digest("hex")));
+  async function observedFor(producerId) {
+    const data = await factQuery("SELECT producer_id, event_id, digest, seq FROM facts ORDER BY seq");
+    return data.filter(row => row[0] === producerId).map(row => ({ eventRef: createHash("sha256").update(JSON.stringify([row[0], row[1]])).digest("hex"), factDigest: row[2], sequence: row[3] }));
+  }
+  for (const record of evidence) assert.equal(compareCaptureEvidence(record, record.context, await observedFor(record.context.producerId), true).matched, true);
+  assert.deepEqual(await gate("hold"), { state: "held", generation: 4, active: 0 });
+  // Synthetic test-only loss simulates one fact missing after a restore. It is
+  // not a PITR operation or proof that production recovery is isolated.
+  await factQuery("DELETE FROM facts WHERE seq = 4");
+  const unmatched = [];
+  for (const record of evidence) {
+    const result = compareCaptureEvidence(record, record.context, await observedFor(record.context.producerId), true);
+    if (!result.matched) unmatched.push({ cursor: record.cursor, issues: result.issues });
+  }
+  assert.deepEqual(unmatched, evidence.slice(3, 5).map(record => ({ cursor: record.cursor, issues: [{ index: 0, reason: "missing" }] })));
+  assert.deepEqual(await gate("capture-evidence"), { records: evidence, next: null });
+  assert.deepEqual(await gate("status"), { state: "held", generation: 4, active: 0 });
+  console.log("PASS local capture admission and receipt evidence survive uncertain commits and retries");
 } finally {
   await stop();
   await rm(root, { recursive: true, force: true });

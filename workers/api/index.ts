@@ -3,7 +3,7 @@ import type { BinaryAggregateV1 } from "./facts";
 import { handleAdmin, type AdminEnv, type DraftRun } from "./admin";
 import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
 import { catalogName, factsName, scopedCatalogName, scopedFactsName, scopeName } from "../names";
-import { withAdmission } from "../../packages/recovery-admission";
+import { captureEventReference, withAdmission } from "../../packages/recovery-admission";
 import type { RecoveryAdmission } from "../recovery/admission";
 import type { ReportRunner, AggregateResult } from "../report";
 import { ExperimentFacts, fixtureRuns, hashFacts, normalizeFacts } from "./facts";
@@ -456,16 +456,29 @@ export class Capture extends WorkerEntrypoint<Env, { producerId: string }> {
     return { ok: true, aggregate: await facts.aggregate(asOfMs, maxSequence) };
   }
 
-  async append(runId: string, input: unknown, interruptBeforeCommit = false, testReceiptTime?: number): Promise<CaptureResult> {
+  async append(runId: string, input: unknown, interruptBeforeCommit = false, testReceiptTime?: number, testEvidenceFault?: string): Promise<CaptureResult> {
     if (!this.env.CFLAG_RECOVERY_TEST_GATE) return this.#append(runId, input, interruptBeforeCommit, testReceiptTime);
     if (!this.env.RECOVERY_GATE) throw new Error("Recovery admission unavailable");
     const gate = this.env.RECOVERY_GATE.getByName("recovery/" + scopeName(this.env.CFLAG_PROJECT, this.env.CFLAG_ENVIRONMENT));
     const producerId = this.ctx.props?.producerId;
     const safeId = /^[A-Za-z0-9_.:-]{1,128}$/;
-    const context = producerId && safeId.test(runId) && safeId.test(producerId) ? { type: "capture" as const, runId, producerId } : undefined;
-    const result = await withAdmission(gate, "capture", () => this.#append(runId, input, interruptBeforeCommit, testReceiptTime), () => true, context);
-    if (!result.admitted) throw new Error("Recovery hold");
-    return result.value;
+    const normalized = normalizeFacts(input);
+    const fingerprints = producerId && normalized ? await Promise.all((await hashFacts(normalized)).map(async ({ fact, digest }) => ({ eventRef: await captureEventReference(producerId, fact.eventId), factDigest: digest }))) : undefined;
+    const context = producerId && safeId.test(runId) && safeId.test(producerId) ? { type: "capture" as const, runId, producerId, ...(fingerprints ? { events: fingerprints } : {}) } : undefined;
+    const lease = await gate.begin("capture", context);
+    if (!lease) throw new Error("Recovery hold");
+    // Use the normalized snapshot that produced the evidence, rather than a
+    // potentially changed input object after the admission RPC.
+    const result = await this.#append(runId, normalized ?? input, interruptBeforeCommit, testReceiptTime);
+    if (!result.ok) {
+      if (!await gate.finish(lease.id)) throw new Error("Recovery capture lease was not released");
+      return result;
+    }
+    if (this.env.CFLAG_TEST_FAULTS && this.env.CFLAG_ENVIRONMENT === "local" && testEvidenceFault === "before-evidence") throw new Error("Injected uncertainty before capture evidence");
+    if (!producerId || !normalized || !fingerprints || !context?.events || result.receipts.length !== normalized.length || result.receipts.some((receipt, i) => receipt.producerId !== producerId || receipt.eventId !== normalized[i].eventId || !Number.isSafeInteger(receipt.sequence) || receipt.sequence < 1)) throw new Error("Capture evidence does not match receipts");
+    if (!await gate.completeCapture(lease.id, result.receipts.map(receipt => receipt.sequence))) throw new Error("Capture evidence was not recorded");
+    if (this.env.CFLAG_TEST_FAULTS && this.env.CFLAG_ENVIRONMENT === "local" && testEvidenceFault === "after-evidence") throw new Error("Injected uncertainty after capture evidence");
+    return result;
   }
 
   async #append(runId: string, input: unknown, interruptBeforeCommit: boolean, testReceiptTime?: number): Promise<CaptureResult> {

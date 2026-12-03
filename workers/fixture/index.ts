@@ -58,7 +58,7 @@ export default {
     if (env.CFLAG_TEST_FAULTS && env.CFLAG_RECOVERY_TEST_GATE && env.CFLAG_ENVIRONMENT === "local" && url.pathname === "/__poc/recovery-admission" && request.method === "POST") {
       if (!env.RECOVERY_GATE || !env.CFLAG_PROJECT) return new Response("Test binding unavailable", { status: 503 });
       const gate = env.RECOVERY_GATE.getByName("recovery/" + scopeName(env.CFLAG_PROJECT, env.CFLAG_ENVIRONMENT));
-      const body = await request.json() as { action: string; generation?: number; id?: string; jobId?: string; revision?: number; after?: string; limit?: number; context?: AdmissionContext };
+      const body = await request.json() as { action: string; generation?: number; id?: string; jobId?: string; revision?: number; after?: string; afterEvidence?: number; limit?: number; context?: AdmissionContext; sequences?: number[] };
       if (body.action === "status") return Response.json(await gate.status());
       if (body.action === "hold") return Response.json(await gate.hold());
       if (body.action === "open") return Response.json(await gate.open(body.generation ?? -1));
@@ -66,6 +66,8 @@ export default {
       if (body.action === "finish" && typeof body.id === "string") return Response.json(await gate.finish(body.id));
       if (body.action === "select-job" && typeof body.id === "string" && typeof body.jobId === "string") return Response.json(await gate.selectScheduledJob(body.id, body.jobId));
       if (body.action === "outstanding") return Response.json(await gate.outstanding(body.after, body.limit));
+      if (body.action === "capture-evidence") return Response.json(await gate.captureEvidence(body.afterEvidence, body.limit));
+      if (body.action === "complete-capture" && typeof body.id === "string" && Array.isArray(body.sequences)) return Response.json(await gate.completeCapture(body.id, body.sequences));
       if (body.action === "deferred-catalog") return Response.json(await gate.deferredCatalog());
       if (body.action === "simulate-catalog-alarm") return Response.json(await gate.beginCatalogAlarm());
       if (body.action === "begin-catalog-recovery" && typeof body.generation === "number") return Response.json(await gate.beginCatalogRecovery(body.generation));
@@ -150,7 +152,8 @@ export default {
       const fault = "fault" in input ? input.fault : undefined;
       try {
         const testTime = "testReceiptTime" in input && typeof input.testReceiptTime === "number" ? input.testReceiptTime : undefined;
-        const result = await env.CFLAG_CAPTURE.append(input.runId, input.events, fault === "before_commit", testTime);
+        const evidenceFault = fault === "before-evidence" || fault === "after-evidence" ? fault : undefined;
+        const result = await env.CFLAG_CAPTURE.append(input.runId, input.events, fault === "before_commit", testTime, evidenceFault);
         if (fault === "lost_reply") return new Response("Injected lost reply", { status: 503 });
         const status = result.ok ? 200 : result.error === "unknown_run" ? 404 : result.error === "conflict" ? 409 : 400;
         return Response.json(result, { status });

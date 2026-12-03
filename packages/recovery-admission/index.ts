@@ -1,10 +1,18 @@
 export type AdmissionKind = "capture" | "control" | "report";
 export type AdmissionLease = { id: string; generation: number };
+export type CaptureFingerprint = { eventRef: string; factDigest: string };
 export type AdmissionContext =
-  | { type: "capture"; runId: string; producerId: string }
+  | { type: "capture"; runId: string; producerId: string; events?: CaptureFingerprint[] }
   | { type: "report-job"; jobId: string }
   | { type: "report-schedule"; scheduledAtMs: number; jobId?: string }
   | { type: "catalog-alarm" | "catalog-recovery" };
+
+/** This fingerprint is pseudonymous, not a privacy or authorization boundary. */
+export async function captureEventReference(producerId: string, eventId: string): Promise<string> {
+  const bytes = new TextEncoder().encode(JSON.stringify([producerId, eventId]));
+  const digest = await crypto.subtle.digest("SHA-256", bytes);
+  return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("");
+}
 export interface AdmissionGate {
   begin(kind: AdmissionKind, context?: AdmissionContext): Promise<AdmissionLease | null>;
   finish(id: string): Promise<boolean>;
