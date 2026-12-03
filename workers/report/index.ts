@@ -4,6 +4,7 @@ import { catalogName, factsName, scopedCatalogName, scopedFactsName } from "../n
 import { fixtureRuns } from "../api/facts";
 import type { BinaryAggregateV1 } from "../api/facts";
 import { emitDiagnostic } from "../../packages/diagnostics";
+import { runWithBudget } from "../../packages/report-budget";
 
 export type AggregateResult = { ok: true; aggregate: BinaryAggregateV1 } | { ok: false; error: "unknown_run" | "invalid" };
 
@@ -26,25 +27,20 @@ async function runJob(env: Env, jobId: string): Promise<void> {
   const scope = { project: env.CFLAG_PROJECT, environment: env.CFLAG_ENVIRONMENT, runId: job.runId, policyRevision: job.revision };
   const queueLagMs = Math.max(0, startedAt - job.requestedAtMs);
   if (queueLagMs > env.CFLAG_REPORT_LAG_MS) emitDiagnostic({ event: "report_lag", scope, jobId, trigger: job.trigger, phase: job.phase, queueLagMs, attempt: job.attempts });
-  try {
-    const execute = async () => {
-      let watermark = job.watermark;
-      if (watermark === null) {
-        watermark = await env.FACTS.getByName(scopedFactsName(env.CFLAG_PROJECT, env.CFLAG_ENVIRONMENT, job.runId)).watermark(job.phase === "final");
-        if (!await catalog.updateReport(jobId, token, "watermark", watermark)) return;
-      }
-      const aggregate = await env.FACTS.getByName(scopedFactsName(env.CFLAG_PROJECT, env.CFLAG_ENVIRONMENT, job.runId)).aggregate(job.asOfMs, watermark);
-      const completed = await catalog.updateReport(jobId, token, "complete", aggregate);
-      if (completed) emitDiagnostic({ event: "report_completed", scope, jobId, trigger: job.trigger, phase: job.phase, durationMs: Date.now() - startedAt, queueLagMs, watermark });
-    };
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    try {
-      await Promise.race([execute(), new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("Report budget exceeded")), 10000); })]);
-    } finally { if (timer !== undefined) clearTimeout(timer); }
-  } catch {
+  const execute = async () => {
+    let watermark = job.watermark;
+    if (watermark === null) {
+      watermark = await env.FACTS.getByName(scopedFactsName(env.CFLAG_PROJECT, env.CFLAG_ENVIRONMENT, job.runId)).watermark(job.phase === "final");
+      if (!await catalog.updateReport(jobId, token, "watermark", watermark)) return;
+    }
+    const aggregate = await env.FACTS.getByName(scopedFactsName(env.CFLAG_PROJECT, env.CFLAG_ENVIRONMENT, job.runId)).aggregate(job.asOfMs, watermark);
+    const completed = await catalog.updateReport(jobId, token, "complete", aggregate);
+    if (completed) emitDiagnostic({ event: "report_completed", scope, jobId, trigger: job.trigger, phase: job.phase, durationMs: Date.now() - startedAt, queueLagMs, watermark });
+  };
+  await runWithBudget(execute, 10000, async () => {
     emitDiagnostic({ event: "report_failed", scope, jobId, trigger: job.trigger, phase: job.phase, attempt: job.attempts, durationMs: Date.now() - startedAt, queueLagMs });
     await catalog.updateReport(jobId, token, "failure", null);
-  }
+  });
 }
 
 export class ReportRunner extends WorkerEntrypoint<Env> {
