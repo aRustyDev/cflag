@@ -24,6 +24,7 @@ export default defineConfig({
       CFLAG_AUTHORITY_ENABLED: bindings.json(true),
       CFLAG_AUTHORITY_BOOTSTRAP: bindings.text("rehearsal-admin"),
       CFLAG_TEST_FAULTS: bindings.json(false),
+      CFLAG_RECOVERY_TEST_CONTROLS: bindings.json(true),
     },
   },
 });
