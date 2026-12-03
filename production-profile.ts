@@ -59,6 +59,9 @@ export function productionProfile(env: NodeJS.ProcessEnv) {
   if (!Array.isArray(producers) || !producers.includes("cflag-fixture") || producers.some(p => typeof p !== "string" || !p || ["cflag-benchmark", "fixture-second", "unconfigured"].includes(p))) throw new Error("Invalid production producer list");
   for (const key of ["CFLAG_PRODUCTION_SCHEDULER_ENABLED", "CFLAG_PRODUCTION_INGRESS_ENABLED"]) {
     if (env[key] && !["0", "1"].includes(env[key]!)) throw new Error(`Invalid production setting: ${key}`);
+    // Recovery and rollout qualification are not implemented for this candidate.
+    // Enabling either trigger requires a reviewed code change after those gates pass.
+    if (env[key] === "1") throw new Error(`Production release gate holds ${key}`);
   }
   if (env.CFLAG_MANAGED_RUN) {
     let run: { project?: unknown; environment?: unknown };
