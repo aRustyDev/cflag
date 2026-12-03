@@ -64,6 +64,9 @@ export default {
       if (typeof body.action !== "string" || typeof body.value !== "number") return new Response("Invalid action", { status: 400 });
       return Response.json(await env.CFLAG_CAPTURE.testRecoveryMigration(body.action, body.value));
     }
+    if (env.CFLAG_TEST_FAULTS && env.CFLAG_RECOVERY_TEST_GATE && env.CFLAG_ENVIRONMENT === "local" && url.pathname === "/__poc/recovery-catalog-initialize" && request.method === "POST") {
+      return Response.json(await env.CFLAG_CAPTURE.testInitializeRecoveryCatalog());
+    }
     if (env.CFLAG_TEST_FAULTS && env.CFLAG_RECOVERY_TEST_GATE && env.CFLAG_ENVIRONMENT === "local" && url.pathname === "/__poc/recovery-report" && request.method === "POST") {
       if (!env.CFLAG_RECOVERY_REPORT) return new Response("Test binding unavailable", { status: 503 });
       const body = await request.json() as { jobId?: unknown };
