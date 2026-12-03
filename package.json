@@ -35,6 +35,7 @@
     "smoke:release-rollback": "node scripts/release-rollback-smoke.mjs",
     "smoke:release-canary": "node scripts/release-canary-smoke.mjs",
     "smoke:production-profile": "node scripts/production-profile-smoke.mjs",
+    "smoke:app-access": "node scripts/app-access-smoke.mjs",
     "smoke:inference": "node scripts/inference-smoke.mjs",
     "smoke:staging-capacity": "node scripts/staging-capacity.mjs",
     "smoke:pilot": "node scripts/pilot-smoke.mjs",
