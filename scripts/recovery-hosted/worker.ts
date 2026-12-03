@@ -77,7 +77,7 @@ async function route(request: Request, env: Env): Promise<Response> {
     if (path === "/gate/begin") return Response.json({ operation: await gate.begin("capture") });
     if (path === "/gate/finish") return Response.json({ finished: typeof body.id === "string" && await gate.finish(body.id) });
     if (path === "/gate/restart") { await gate.restart(); return new Response(null, { status: 204 }); }
-    if (path === "/decision/checkpoint" && typeof body.generation === "number") return Response.json(await gate.testCheckpoint(body.generation, actor));
+    if (path === "/decision/checkpoint-start" && typeof body.generation === "number") return Response.json(await gate.testStartCheckpoint(body.generation, actor));
     if (path === "/decision/begin" && typeof body.generation === "number" && typeof body.checkpointId === "string") return Response.json(await gate.testBeginRecovery(body.generation, body.checkpointId, actor));
     if (path === "/decision/status" && typeof body.caseId === "string") return Response.json(await gate.testRecoveryStatus(body.caseId));
     if (path === "/decision/accept" && typeof body.generation === "number" && typeof body.caseId === "string" && typeof body.cursor === "number") return Response.json(await gate.testAcceptLoss(body.caseId, body.generation, body.cursor, "rehearsal-reviewer"));
@@ -127,14 +127,23 @@ async function route(request: Request, env: Env): Promise<Response> {
           !await c.updateReport(job.jobId, job.leaseToken, "complete", aggregate)) throw new Error("report completion failed");
       return Response.json({ run, baseline, adjacent, report: await c.latestReport(runId) });
     }
-    if (path === "/checkpoint") return Response.json({ catalog: await c.bookmark(), facts: await facts(env, "main").bookmark() });
+    if (path === "/checkpoint") {
+      if (typeof body.generation !== "number" || typeof body.id !== "string") return new Response("invalid", { status: 400 });
+      const manifest = [{ name: "catalog", bookmark: await c.bookmark() }, { name: "main", bookmark: await facts(env, "main").bookmark() }];
+      if (!await gate.testSealCheckpoint(body.generation, body.id, manifest, actor)) return Response.json({ error: "checkpoint_not_sealed" }, { status: 409 });
+      return Response.json({ sealed: true, names: manifest.map(item => item.name) });
+    }
     if (path === "/later") return Response.json({ receipt: await append(env, "main", "later"), revoked: await c.setGrant("rehearsal-admin", actor, [], "revoke") });
     if (path === "/read") return Response.json({ run: await c.getDraft(runId), authorized: await c.authorized(actor, "operator"), main: await facts(env, "main").benchmarkStats(), adjacent: await facts(env, "adjacent").benchmarkStats(), report: await c.latestReport(runId) });
     if (path === "/replay") return Response.json({ receipt: await append(env, "main", "baseline") });
     if (path === "/restore") {
-      if (typeof body.bookmark !== "string" || body.bookmark.length > 512) return new Response("invalid", { status: 400 });
-      if (body.name === "catalog") return Response.json({ undo: await c.scheduleRestore(body.bookmark) });
-      if (body.name === "main") return Response.json({ undo: await facts(env, "main").scheduleRestore(body.bookmark) });
+      if (body.bookmark !== undefined || typeof body.caseId !== "string" || typeof body.generation !== "number" || !["catalog", "main"].includes(String(body.name))) return new Response("invalid", { status: 400 });
+      const manifest = await gate.testRecoveryManifest(body.caseId, body.generation);
+      if (!manifest || manifest.length !== 2 || !manifest.some(item => item.name === "catalog") || !manifest.some(item => item.name === "main")) return Response.json({ error: "missing_manifest" }, { status: 409 });
+      const entry = manifest.find(item => item.name === body.name);
+      if (!entry) return new Response("invalid", { status: 400 });
+      if (body.name === "catalog") return Response.json({ undo: await c.scheduleRestore(entry.bookmark) });
+      if (body.name === "main") return Response.json({ undo: await facts(env, "main").scheduleRestore(entry.bookmark) });
       return new Response("invalid", { status: 400 });
     }
     if (path === "/restart") {
