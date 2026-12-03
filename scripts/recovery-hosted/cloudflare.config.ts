@@ -15,10 +15,12 @@ export default defineConfig({
     exports: {
       RecoveryCatalog: exports.durableObject<undefined>({ storage: "sqlite" }),
       RecoveryFacts: exports.durableObject<undefined>({ storage: "sqlite" }),
+      RecoveryBarrier: exports.durableObject<undefined>({ storage: "sqlite" }),
     },
     env: {
       CATALOG: bindings.durableObject({ worker: name, exportName: "RecoveryCatalog" }),
       FACTS: bindings.durableObject({ worker: name, exportName: "RecoveryFacts" }),
+      GATE: bindings.durableObject({ worker: name, exportName: "RecoveryBarrier" }),
       CFLAG_AUTHORITY_ENABLED: bindings.json(true),
       CFLAG_AUTHORITY_BOOTSTRAP: bindings.text("rehearsal-admin"),
       CFLAG_TEST_FAULTS: bindings.json(false),
