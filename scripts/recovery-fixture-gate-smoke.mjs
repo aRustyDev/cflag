@@ -111,6 +111,15 @@ try {
   assert.deepEqual(await gate("outstanding"), nested);
   for (const operation of nested.operations) assert.equal(await gate("finish", { id: operation.id }), true);
   assert.equal(await gate("open", { generation: 3 }), true);
+  const retry = await post("/__managed/experience", { operationId: "nested-interruption", userId: "synthetic-enrolled" });
+  assert.equal(retry.status, 200, await retry.clone().text());
+  const retried = await retry.json();
+  assert.equal(retried.receipt.ok, true); assert.equal(retried.receipt.inserted, 1);
+  const replayed = await (await post("/__managed/experience", { operationId: "nested-interruption", userId: "synthetic-enrolled" })).json();
+  assert.deepEqual(replayed.receipt.receipts, retried.receipt.receipts);
+  assert.equal(replayed.receipt.duplicates, 1);
+  assert.deepEqual(await fixtureQuery("SELECT effect FROM operations WHERE id = 'nested-interruption'"), [[1]]);
+  assert.deepEqual(await query("cflag-api-ExperimentFacts", "facts/cflag/local/poc-full", "SELECT COUNT(*) FROM facts"), [[factsBefore[0][0] + 1]]);
   const invalid = await post("/__managed/experience", {});
   assert.equal(invalid.status, 400);
   assert.equal((await gate("outstanding")).operations.length, 1);
