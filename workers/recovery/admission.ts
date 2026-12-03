@@ -2,6 +2,7 @@ import { DurableObject } from "cloudflare:workers";
 
 export type RecoveryAdmissionState = "open" | "draining" | "held";
 export type RecoveryAdmissionStatus = { state: RecoveryAdmissionState; generation: number; active: number };
+export type RecoveryOutstandingOperation = { id: string; kind: "capture" | "control" | "report" };
 
 /**
  * A durable admission barrier. This is not an authorization or reconciliation
@@ -28,6 +29,19 @@ export class RecoveryAdmission extends DurableObject {
 
   async status(): Promise<RecoveryAdmissionStatus> {
     return this.ctx.storage.transactionSync(() => this.statusSync());
+  }
+
+  /** Enumerate opaque operation IDs for reconciliation; this does not clear them. */
+  async outstanding(after = "", limit = 50): Promise<{ operations: RecoveryOutstandingOperation[]; next: string | null }> {
+    if (after !== "" && !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(after)) throw new Error("Invalid recovery operation cursor");
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) throw new Error("Invalid recovery operation page size");
+    return this.ctx.storage.transactionSync(() => {
+      const rows = this.ctx.storage.sql.exec<RecoveryOutstandingOperation>(
+        "SELECT id, kind FROM recovery_operations WHERE id > ? ORDER BY id LIMIT ?", after, limit + 1,
+      ).toArray();
+      const operations = rows.slice(0, limit);
+      return { operations, next: rows.length > limit ? operations[operations.length - 1].id : null };
+    });
   }
 
   async begin(kind: "capture" | "control" | "report"): Promise<{ id: string; generation: number } | null> {

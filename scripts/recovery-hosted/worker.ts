@@ -2,6 +2,7 @@ import { ExperimentCatalog } from "../../workers/api/index";
 import { ExperimentFacts, hashFacts, type Fact, type RunContract } from "../../workers/api/facts";
 import type { DraftRun } from "../../workers/api/admin";
 import { RecoveryAdmission } from "../../workers/recovery/admission";
+import { withAdmission } from "../../packages/recovery-admission";
 
 // These subclasses belong only to this isolated rehearsal Worker. They are not
 // exported by the application Worker or bound to existing staging namespaces.
@@ -47,10 +48,14 @@ async function append(env: Env, name: FactName, eventId: string) {
 async function route(request: Request, env: Env): Promise<Response> {
     if (request.method !== "POST") return new Response("not found", { status: 404 });
     const path = new URL(request.url).pathname;
-    const body = await request.json() as { name?: unknown; bookmark?: unknown; id?: unknown; generation?: unknown };
+    const body = await request.json() as { name?: unknown; bookmark?: unknown; id?: unknown; generation?: unknown; after?: unknown; limit?: unknown };
     const c = catalog(env);
     const gate = env.GATE.getByName("rehearsal-barrier");
     if (path === "/gate/status") return Response.json(await gate.status());
+    if (path === "/gate/outstanding") {
+      if ((body.after !== undefined && typeof body.after !== "string") || (body.limit !== undefined && typeof body.limit !== "number")) return new Response("invalid", { status: 400 });
+      return Response.json(await gate.outstanding(body.after, body.limit));
+    }
     if (path === "/gate/hold") return Response.json(await gate.hold());
     if (path === "/gate/open") return Response.json({ opened: typeof body.generation === "number" && await gate.open(body.generation) });
     if (path === "/gate/begin") return Response.json({ operation: await gate.begin("capture") });
@@ -113,17 +118,7 @@ export default {
     const path = new URL(request.url).pathname;
     if (!["/seed", "/later", "/replay"].includes(path)) return route(request, env);
     const gate = env.GATE.getByName("rehearsal-barrier");
-    const operation = await gate.begin(path === "/seed" ? "control" : "capture");
-    if (!operation) return Response.json({ error: "recovery_hold" }, { status: 503 });
-    // An exception can leave an external or Durable Object effect uncertain.
-    // Preserve its lease for reconciliation instead of declaring it drained.
-    let completed = false;
-    try {
-      const response = await route(request, env);
-      completed = true;
-      return response;
-    } finally {
-      if (completed) await gate.finish(operation.id);
-    }
+    const result = await withAdmission(gate, path === "/seed" ? "control" : "capture", () => route(request, env), response => response.status < 500);
+    return result.admitted ? result.value : Response.json({ error: "recovery_hold" }, { status: 503 });
   },
 };
