@@ -59,7 +59,7 @@ export default {
     if (env.CFLAG_TEST_FAULTS && env.CFLAG_RECOVERY_TEST_GATE && env.CFLAG_ENVIRONMENT === "local" && url.pathname === "/__poc/recovery-admission" && request.method === "POST") {
       if (!env.RECOVERY_GATE || !env.CFLAG_PROJECT) return new Response("Test binding unavailable", { status: 503 });
       const gate = env.RECOVERY_GATE.getByName("recovery/" + scopeName(env.CFLAG_PROJECT, env.CFLAG_ENVIRONMENT));
-      const body = await request.json() as { action: string; generation?: number; id?: string; jobId?: string; revision?: number; after?: string; afterEvidence?: number; limit?: number; context?: AdmissionContext; sequences?: number[] };
+      const body = await request.json() as { action: string; generation?: number; id?: string; jobId?: string; revision?: number; after?: string; afterEvidence?: number; limit?: number; context?: AdmissionContext; sequences?: number[]; actor?: string; checkpointId?: string; caseId?: string; cursor?: number; verdict?: "matched" | "missing" | "conflict" };
       if (body.action === "status") return Response.json(await gate.status());
       if (body.action === "hold") return Response.json(await gate.hold());
       if (body.action === "open") return Response.json(await gate.open(body.generation ?? -1));
@@ -73,6 +73,12 @@ export default {
       if (body.action === "simulate-catalog-alarm") return Response.json(await gate.beginCatalogAlarm());
       if (body.action === "begin-catalog-recovery" && typeof body.generation === "number") return Response.json(await gate.beginCatalogRecovery(body.generation));
       if (body.action === "complete-catalog-recovery" && typeof body.id === "string" && typeof body.revision === "number") return Response.json(await gate.completeCatalogRecovery(body.id, body.revision));
+      if (body.action === "test-checkpoint" && typeof body.generation === "number" && typeof body.actor === "string") return Response.json(await gate.testCheckpoint(body.generation, body.actor));
+      if (body.action === "test-begin-recovery" && typeof body.generation === "number" && typeof body.checkpointId === "string" && typeof body.actor === "string") return Response.json(await gate.testBeginRecovery(body.generation, body.checkpointId, body.actor));
+      if (body.action === "test-record-evidence" && typeof body.caseId === "string" && typeof body.generation === "number" && typeof body.cursor === "number" && body.verdict && typeof body.actor === "string") return Response.json(await gate.testRecordEvidence(body.caseId, body.generation, body.cursor, body.verdict, body.actor));
+      if (body.action === "test-accept-loss" && typeof body.caseId === "string" && typeof body.generation === "number" && typeof body.cursor === "number" && typeof body.actor === "string") return Response.json(await gate.testAcceptLoss(body.caseId, body.generation, body.cursor, body.actor));
+      if (body.action === "test-approve-recovery" && typeof body.caseId === "string" && typeof body.generation === "number" && typeof body.actor === "string") return Response.json(await gate.testApproveRecovery(body.caseId, body.generation, body.actor));
+      if (body.action === "test-recovery-status" && typeof body.caseId === "string") return Response.json(await gate.testRecoveryStatus(body.caseId));
       return new Response("Invalid action", { status: 400 });
     }
     if (env.CFLAG_TEST_FAULTS && env.CFLAG_RECOVERY_TEST_GATE && env.CFLAG_ENVIRONMENT === "local" && url.pathname === "/__poc/recovery-migration" && request.method === "POST") {
