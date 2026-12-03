@@ -4,6 +4,7 @@ import type { AdmissionContext, AdmissionKind } from "../../packages/recovery-ad
 export type RecoveryAdmissionState = "open" | "draining" | "held";
 export type RecoveryAdmissionStatus = { state: RecoveryAdmissionState; generation: number; active: number };
 export type RecoveryOutstandingOperation = { id: string; kind: AdmissionKind; generation: number | null; startedAtMs: number | null; context: AdmissionContext | null };
+export type CaptureEvidence = { cursor: number; operationId: string; recordedAtMs: number; generation: number; context: Extract<AdmissionContext, { type: "capture" }>; sequences: number[] };
 
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const safeIdentifier = /^[A-Za-z0-9_.:-]{1,128}$/;
@@ -11,7 +12,15 @@ function validContext(kind: AdmissionKind, context: unknown): context is Admissi
   if (!context || typeof context !== "object" || Array.isArray(context)) return false;
   const value = context as Record<string, unknown>;
   const keys = Object.keys(value);
-  if (kind === "capture" && value.type === "capture") return keys.length === 3 && typeof value.runId === "string" && safeIdentifier.test(value.runId) && typeof value.producerId === "string" && safeIdentifier.test(value.producerId);
+  if (kind === "capture" && value.type === "capture") {
+    if (!(keys.length === 3 || keys.length === 4) || !keys.every(key => ["type", "runId", "producerId", "events"].includes(key)) || typeof value.runId !== "string" || !safeIdentifier.test(value.runId) || typeof value.producerId !== "string" || !safeIdentifier.test(value.producerId)) return false;
+    if (!("events" in value)) return true;
+    return Array.isArray(value.events) && value.events.length >= 1 && value.events.length <= 50 && value.events.every((item: unknown) => {
+      if (!item || typeof item !== "object" || Array.isArray(item)) return false;
+      const event = item as Record<string, unknown>;
+      return Object.keys(event).length === 2 && typeof event.eventRef === "string" && /^[0-9a-f]{64}$/.test(event.eventRef) && typeof event.factDigest === "string" && /^[0-9a-f]{64}$/.test(event.factDigest);
+    });
+  }
   if (kind === "report" && value.type === "report-job") return keys.length === 2 && typeof value.jobId === "string" && uuid.test(value.jobId);
   if (kind === "report" && value.type === "report-schedule") return (keys.length === 2 || (keys.length === 3 && typeof value.jobId === "string" && uuid.test(value.jobId))) && Number.isSafeInteger(value.scheduledAtMs) && (value.scheduledAtMs as number) >= 0 && keys.every(key => ["type", "scheduledAtMs", "jobId"].includes(key));
   if (kind === "control" && (value.type === "catalog-alarm" || value.type === "catalog-recovery")) return keys.length === 1;
@@ -36,6 +45,7 @@ export class RecoveryAdmission extends DurableObject {
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS recovery_operations (id TEXT PRIMARY KEY, kind TEXT NOT NULL)");
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS recovery_operation_details (id TEXT PRIMARY KEY, generation INTEGER NOT NULL, started_at_ms INTEGER NOT NULL, context TEXT)");
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS recovery_catalog_deferred (id INTEGER PRIMARY KEY CHECK(id = 1), revision INTEGER NOT NULL)");
+    ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS recovery_capture_evidence (cursor INTEGER PRIMARY KEY AUTOINCREMENT, operation_id TEXT NOT NULL UNIQUE, recorded_at_ms INTEGER NOT NULL, generation INTEGER NOT NULL, context TEXT NOT NULL, sequences TEXT NOT NULL)");
   }
 
   private statusSync(): RecoveryAdmissionStatus {
@@ -74,6 +84,32 @@ export class RecoveryAdmission extends DurableObject {
     });
     await this.ctx.storage.sync();
     return result;
+  }
+
+  /** Persist receipt evidence before releasing a successful capture lease. */
+  async completeCapture(id: string, sequences: number[]): Promise<boolean> {
+    if (!uuid.test(id) || !Array.isArray(sequences) || sequences.length < 1 || sequences.length > 50 || sequences.some(sequence => !Number.isSafeInteger(sequence) || sequence < 1)) return false;
+    const result = this.ctx.storage.transactionSync(() => {
+      const row = this.ctx.storage.sql.exec<{ generation: number; context: string | null }>("SELECT d.generation, d.context FROM recovery_operation_details d JOIN recovery_operations o ON o.id = d.id WHERE o.id = ? AND o.kind = 'capture'", id).toArray()[0];
+      if (!row?.context) return false;
+      const context: unknown = JSON.parse(row.context);
+      if (!validContext("capture", context) || context.type !== "capture" || !context.events || context.events.length !== sequences.length) return false;
+      this.ctx.storage.sql.exec("INSERT INTO recovery_capture_evidence(operation_id, recorded_at_ms, generation, context, sequences) VALUES (?, ?, ?, ?, ?)", id, Date.now(), row.generation, row.context, JSON.stringify(sequences));
+      this.ctx.storage.sql.exec("DELETE FROM recovery_operations WHERE id = ?", id);
+      this.ctx.storage.sql.exec("DELETE FROM recovery_operation_details WHERE id = ?", id);
+      const current = this.statusSync();
+      if (current.state === "draining" && current.active === 0) this.ctx.storage.sql.exec("UPDATE recovery_admission SET state = 'held' WHERE id = 1");
+      return true;
+    });
+    await this.ctx.storage.sync();
+    return result;
+  }
+
+  async captureEvidence(after = 0, limit = 50): Promise<{ records: CaptureEvidence[]; next: number | null }> {
+    if (!Number.isSafeInteger(after) || after < 0 || !Number.isSafeInteger(limit) || limit < 1 || limit > 100) throw new Error("Invalid capture evidence cursor or page size");
+    const rows = this.ctx.storage.sql.exec<{ cursor: number; operation_id: string; recorded_at_ms: number; generation: number; context: string; sequences: string }>("SELECT cursor, operation_id, recorded_at_ms, generation, context, sequences FROM recovery_capture_evidence WHERE cursor > ? ORDER BY cursor LIMIT ?", after, limit + 1).toArray();
+    const records = rows.slice(0, limit).map(row => ({ cursor: row.cursor, operationId: row.operation_id, recordedAtMs: row.recorded_at_ms, generation: row.generation, context: JSON.parse(row.context) as Extract<AdmissionContext, { type: "capture" }>, sequences: JSON.parse(row.sequences) as number[] }));
+    return { records, next: rows.length > limit ? records[records.length - 1].cursor : null };
   }
 
   /** Admit an alarm or durably record that its migration needs reconciliation. */
