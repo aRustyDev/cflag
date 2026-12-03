@@ -74,6 +74,9 @@ try {
   const checkpoints = await post("/checkpoint");
   assert(typeof checkpoints.catalog === "string" && checkpoints.catalog.length > 10);
   assert(typeof checkpoints.facts === "string" && checkpoints.facts.length > 10);
+  const marker = await post("/decision/checkpoint", { generation: 2 });
+  assert.equal(marker.evidenceCursor, 1);
+  evidence.observations.syntheticCheckpointMarker = marker;
   evidence.observations.checkpoints = checkpoints; await save();
   assert.equal((await post("/gate/open", { generation: 2 })).opened, true);
   const later = await post("/later");
@@ -88,6 +91,10 @@ try {
   const started = performance.now();
   assert.deepEqual(await post("/gate/hold"), { state: "held", generation: 3, active: 0 });
   await expectStatus("/later", 503);
+  const recovery = await post("/decision/begin", { generation: 3, checkpointId: marker.id });
+  assert.equal(recovery.endCursor, 2);
+  assert.equal((await post("/gate/open", { generation: 3 })).opened, false);
+  evidence.observations.syntheticRecoveryCase = recovery; await save();
   for (const [name, bookmark] of [["catalog", checkpoints.catalog], ["main", checkpoints.facts]]) {
     const result = await post("/restore", { name, bookmark });
     assert(typeof result.undo === "string" && result.undo.length > 10);
@@ -105,17 +112,26 @@ try {
   assert.equal(restored.adjacent.total, 1); assert.deepEqual(restored.report, seed.report);
   await expectStatus("/replay", 503);
   evidence.observations.restored = restored; await save();
-  // The real application is not bound to this gate. Only the synthetic
-  // fixture is held; its loss decision and reopening are simulations.
+  const comparison = await post("/decision/reconcile", { generation: 3, caseId: recovery.id });
+  assert.deepEqual(comparison.checks.map(check => [check.cursor, check.verdict]), [[1, "matched"], [2, "missing"]]);
+  assert.equal(await post("/decision/accept", { generation: 3, caseId: recovery.id, cursor: 1 }), false);
+  assert.equal(await post("/decision/approve", { generation: 3, caseId: recovery.id }), false);
+  assert.equal((await post("/gate/open", { generation: 3 })).opened, false);
+  evidence.observations.syntheticEvidenceComparison = comparison; await save();
+  // The application is not bound to this gate. Review and acceptance here use
+  // fixed, unauthenticated synthetic actors and do not authorize real recovery.
   const reconciled = await post("/reconcile-authority"); assert.equal(reconciled.status, 200);
   const final = await post("/read");
   assert.equal(final.authorized, false); assert.equal(final.main.total, 1); assert.equal(final.adjacent.total, 1);
   assert.deepEqual(final.report, seed.report);
   evidence.observations.final = final;
-  evidence.observations.syntheticLossDecision = { receipt: later.receipt.receipts[0], disposition: "outside_checkpoint_accepted_for_test_only" };
+  assert.equal(await post("/decision/accept", { generation: 3, caseId: recovery.id, cursor: 2 }), true);
+  assert.equal(await post("/decision/approve", { generation: 3, caseId: recovery.id }), true);
+  evidence.observations.syntheticLossDecision = { receipt: later.receipt.receipts[0], cursor: 2, disposition: "outside_checkpoint_accepted_for_test_only" };
   await save();
   assert.equal((await post("/gate/open", { generation: 2 })).opened, false, "a stale hold decision must not reopen the gate");
   assert.equal((await post("/gate/open", { generation: 3 })).opened, true);
+  assert.equal((await post("/decision/status", { caseId: recovery.id })).state, "completed");
   const replay = await post("/replay");
   assert.equal(replay.receipt.duplicates, 1); assert.deepEqual(replay.receipt.receipts, seed.baseline.receipts);
   evidence.observations.replay = replay;

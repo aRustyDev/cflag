@@ -2,7 +2,8 @@ import { ExperimentCatalog } from "../../workers/api/index";
 import { ExperimentFacts, hashFacts, type Fact, type RunContract } from "../../workers/api/facts";
 import type { DraftRun } from "../../workers/api/admin";
 import { RecoveryAdmission } from "../../workers/recovery/admission";
-import { withAdmission } from "../../packages/recovery-admission";
+import { captureEventReference, withAdmission } from "../../packages/recovery-admission";
+import { compareCaptureEvidence } from "../../packages/recovery-admission/reconcile";
 
 // These subclasses belong only to this isolated rehearsal Worker. They are not
 // exported by the application Worker or bound to existing staging namespaces.
@@ -15,6 +16,11 @@ export class RecoveryFacts extends ExperimentFacts {
   async bookmark() { await this.ctx.storage.sync(); return this.ctx.storage.getCurrentBookmark(); }
   async scheduleRestore(bookmark: string) { return this.ctx.storage.onNextSessionRestoreBookmark(bookmark); }
   async restart() { this.ctx.abort("recovery rehearsal restart"); }
+  async syntheticObservations() {
+    const rows = this.ctx.storage.sql.exec<{ producer_id: string; event_id: string; digest: string; seq: number }>("SELECT producer_id, event_id, digest, seq FROM facts ORDER BY seq LIMIT 11").toArray();
+    if (rows.length > 10 || rows.some(row => row.producer_id !== producer)) throw new Error("Unexpected synthetic facts");
+    return Promise.all(rows.map(async row => ({ eventRef: await captureEventReference(row.producer_id, row.event_id), factDigest: row.digest, sequence: row.seq })));
+  }
 }
 export class RecoveryBarrier extends RecoveryAdmission {
   async restart() { this.ctx.abort("recovery admission rehearsal restart"); }
@@ -42,13 +48,23 @@ async function append(env: Env, name: FactName, eventId: string) {
   const run = await contract(env);
   const fact: Fact = { schemaVersion: 1, eventId, occurredAtMs: run.startsAtMs + 1,
     subjectKey: `synthetic-${eventId}`, policyRevision: run.policyRevision, kind: "exposure", arm: "control" };
-  return facts(env, name).append(run, await hashFacts([fact]), false, producer);
+  const hashed = await hashFacts([fact]);
+  if (name === "adjacent") return facts(env, name).append(run, hashed, false, producer);
+  const gate = env.GATE.getByName("rehearsal-barrier");
+  const lease = await gate.begin("capture", { type: "capture", runId, producerId: producer,
+    events: [{ eventRef: await captureEventReference(producer, eventId), factDigest: hashed[0].digest }] });
+  if (!lease) throw new Error("Synthetic capture not admitted");
+  const result = await facts(env, name).append(run, hashed, false, producer);
+  if (!result.ok) { if (!await gate.finish(lease.id)) throw new Error("Synthetic lease release failed"); return result; }
+  const receipt = result.receipts[0];
+  if (result.receipts.length !== 1 || receipt.producerId !== producer || receipt.eventId !== eventId || !Number.isSafeInteger(receipt.sequence) || receipt.sequence < 1 || !await gate.completeCapture(lease.id, [receipt.sequence])) throw new Error("Synthetic evidence failed");
+  return result;
 }
 
 async function route(request: Request, env: Env): Promise<Response> {
     if (request.method !== "POST") return new Response("not found", { status: 404 });
     const path = new URL(request.url).pathname;
-    const body = await request.json() as { name?: unknown; bookmark?: unknown; id?: unknown; generation?: unknown; after?: unknown; limit?: unknown };
+    const body = await request.json() as { name?: unknown; bookmark?: unknown; id?: unknown; generation?: unknown; after?: unknown; limit?: unknown; checkpointId?: unknown; caseId?: unknown; cursor?: unknown };
     const c = catalog(env);
     const gate = env.GATE.getByName("rehearsal-barrier");
     if (path === "/gate/status") return Response.json(await gate.status());
@@ -61,6 +77,24 @@ async function route(request: Request, env: Env): Promise<Response> {
     if (path === "/gate/begin") return Response.json({ operation: await gate.begin("capture") });
     if (path === "/gate/finish") return Response.json({ finished: typeof body.id === "string" && await gate.finish(body.id) });
     if (path === "/gate/restart") { await gate.restart(); return new Response(null, { status: 204 }); }
+    if (path === "/decision/checkpoint" && typeof body.generation === "number") return Response.json(await gate.testCheckpoint(body.generation, actor));
+    if (path === "/decision/begin" && typeof body.generation === "number" && typeof body.checkpointId === "string") return Response.json(await gate.testBeginRecovery(body.generation, body.checkpointId, actor));
+    if (path === "/decision/status" && typeof body.caseId === "string") return Response.json(await gate.testRecoveryStatus(body.caseId));
+    if (path === "/decision/accept" && typeof body.generation === "number" && typeof body.caseId === "string" && typeof body.cursor === "number") return Response.json(await gate.testAcceptLoss(body.caseId, body.generation, body.cursor, "rehearsal-reviewer"));
+    if (path === "/decision/approve" && typeof body.generation === "number" && typeof body.caseId === "string") return Response.json(await gate.testApproveRecovery(body.caseId, body.generation, "rehearsal-reviewer"));
+    if (path === "/decision/reconcile" && typeof body.generation === "number" && typeof body.caseId === "string") {
+      const evidence = await gate.captureEvidence(0, 10);
+      if (evidence.next !== null || evidence.records.some(record => record.context.runId !== runId || record.context.producerId !== producer)) throw new Error("Unexpected synthetic evidence");
+      const observed = await facts(env, "main").syntheticObservations();
+      const checks = [];
+      for (const record of evidence.records) {
+        const comparison = compareCaptureEvidence(record, { runId, producerId: producer }, observed, true);
+        const verdict = comparison.matched ? "matched" : comparison.issues.every(issue => issue.reason === "missing") ? "missing" : "conflict";
+        if (!await gate.testRecordEvidence(body.caseId, body.generation, record.cursor, verdict, actor)) throw new Error("Synthetic comparison was not recorded");
+        checks.push({ cursor: record.cursor, verdict, issues: comparison.issues });
+      }
+      return Response.json({ checks });
+    }
     if (["/checkpoint", "/restore", "/restart", "/reconcile-authority"].includes(path)) {
       const status = await gate.status();
       if (status.state !== "held" || status.active !== 0) return Response.json({ error: "not_quiescent" }, { status: 409 });
