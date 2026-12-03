@@ -67,6 +67,11 @@ export default {
     if (env.CFLAG_TEST_FAULTS && env.CFLAG_RECOVERY_TEST_GATE && env.CFLAG_ENVIRONMENT === "local" && url.pathname === "/__poc/recovery-catalog-initialize" && request.method === "POST") {
       return Response.json(await env.CFLAG_CAPTURE.testInitializeRecoveryCatalog());
     }
+    if (env.CFLAG_TEST_FAULTS && env.CFLAG_RECOVERY_TEST_GATE && env.CFLAG_ENVIRONMENT === "local" && url.pathname === "/__poc/recovery-facts-initialize" && request.method === "POST") {
+      const body = await request.json() as { runId?: unknown };
+      if (typeof body.runId !== "string") return new Response("Invalid run", { status: 400 });
+      return Response.json(await env.CFLAG_CAPTURE.testInitializeRecoveryFacts(body.runId));
+    }
     if (env.CFLAG_TEST_FAULTS && env.CFLAG_RECOVERY_TEST_GATE && env.CFLAG_ENVIRONMENT === "local" && url.pathname === "/__poc/recovery-report" && request.method === "POST") {
       if (!env.CFLAG_RECOVERY_REPORT) return new Response("Test binding unavailable", { status: 503 });
       const body = await request.json() as { jobId?: unknown };

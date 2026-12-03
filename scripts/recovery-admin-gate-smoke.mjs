@@ -90,6 +90,7 @@ try {
   const replay = await create(lostBody, "lost");
   assert.equal(replay.status, 201, await replay.clone().text());
   assert.equal((await query("SELECT flag_key FROM runs WHERE flag_key = 'committed-uncertain'")).length, 1);
+  assert.equal(await (await post("/__poc/recovery-facts-initialize", { runId: firstRun.runId })).json(), true);
   assert.equal((await post("/__poc/setup-ledger", { runId: firstRun.runId })).status, 200);
   const dispatched = await post(`/v1/runs/${firstRun.runId}/report-jobs`, {}, { "Cf-Access-Jwt-Assertion": token, "Idempotency-Key": "async-report" });
   assert.equal(dispatched.status, 202, await dispatched.clone().text());

@@ -1,5 +1,16 @@
 import { DurableObject } from "cloudflare:workers";
 import runs from "../fixture/runs.json";
+import { scopeName } from "../names";
+import { withAdmission } from "../../packages/recovery-admission";
+import type { RecoveryAdmission } from "../recovery/admission";
+
+interface RecoveryTestEnv {
+  CFLAG_TEST_FAULTS: boolean;
+  CFLAG_RECOVERY_TEST_GATE?: boolean;
+  CFLAG_PROJECT: string;
+  CFLAG_ENVIRONMENT: string;
+  RECOVERY_GATE?: DurableObjectNamespace<RecoveryAdmission>;
+}
 
 export type Fact = {
   schemaVersion: 1;
@@ -71,6 +82,11 @@ export interface BinaryAggregateV1 {
 export class ExperimentFacts extends DurableObject {
   constructor(ctx: DurableObjectState, env: Cloudflare.Env) {
     super(ctx, env);
+    if ((env as RecoveryTestEnv).CFLAG_RECOVERY_TEST_GATE) return;
+    this.initializeStorage();
+  }
+  private initializeStorage(): void {
+    const ctx = this.ctx;
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS topology_smoke (id INTEGER PRIMARY KEY, marker TEXT NOT NULL)");
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS run_contract (id INTEGER PRIMARY KEY CHECK(id = 1), contract TEXT NOT NULL)");
     ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS facts (
@@ -83,6 +99,17 @@ export class ExperimentFacts extends DurableObject {
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS lifecycle_gate_events (operation_id TEXT PRIMARY KEY, action TEXT NOT NULL, revision INTEGER NOT NULL, receipt TEXT NOT NULL)");
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS enrollment_holds (start_ms INTEGER NOT NULL, start_sequence INTEGER NOT NULL, end_ms INTEGER)");
     ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS facts_attribution ON facts(kind, subject_key, occurred_at_ms, seq)");
+  }
+  async testInitializeRecoveryFacts(): Promise<boolean> {
+    const env = this.env as RecoveryTestEnv;
+    if (!env.CFLAG_TEST_FAULTS || !env.CFLAG_RECOVERY_TEST_GATE || env.CFLAG_ENVIRONMENT !== "local" || !env.RECOVERY_GATE) throw new Error("Recovery test unavailable");
+    const gate = env.RECOVERY_GATE.getByName("recovery/" + scopeName(env.CFLAG_PROJECT, env.CFLAG_ENVIRONMENT));
+    const result = await withAdmission(gate, "control", async () => {
+      this.initializeStorage();
+      await this.ctx.storage.sync();
+      return true;
+    }, known => known);
+    return result.admitted;
   }
   async writeMarker(marker: string): Promise<void> {
     this.ctx.storage.sql.exec("INSERT OR REPLACE INTO topology_smoke (id, marker) VALUES (1, ?)", marker);

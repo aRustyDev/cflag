@@ -419,6 +419,10 @@ export class ExperimentCatalog extends SmokeStore {
 }
 
 export class Capture extends WorkerEntrypoint<Env, { producerId: string }> {
+  async testInitializeRecoveryFacts(runId: string): Promise<boolean> {
+    if (!this.env.CFLAG_TEST_FAULTS || !this.env.CFLAG_RECOVERY_TEST_GATE || this.env.CFLAG_ENVIRONMENT !== "local" || !/^[A-Za-z0-9_.:-]{1,128}$/.test(runId)) throw new Error("Recovery test unavailable");
+    return this.env.FACTS.getByName(scopedFactsName(this.env.CFLAG_PROJECT, this.env.CFLAG_ENVIRONMENT, runId)).testInitializeRecoveryFacts();
+  }
   async testInitializeRecoveryCatalog(): Promise<boolean> {
     if (!this.env.CFLAG_TEST_FAULTS || !this.env.CFLAG_RECOVERY_TEST_GATE || this.env.CFLAG_ENVIRONMENT !== "local") throw new Error("Recovery test unavailable");
     return this.env.CATALOG.getByName(scopedCatalogName(this.env.CFLAG_PROJECT, this.env.CFLAG_ENVIRONMENT)).testInitializeRecoveryCatalog();
