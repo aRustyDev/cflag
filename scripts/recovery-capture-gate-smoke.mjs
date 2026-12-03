@@ -40,17 +40,26 @@ const event = id => ({ schemaVersion: 1, eventId: id, occurredAtMs: Date.now(), 
 async function capture(id, fault, second = false) {
   return post(second ? "capture-second" : "capture", { runId: "poc-full", events: [event(id)], fault });
 }
-async function rows() {
-  const response = await fetch(`${origin}/cdn-cgi/local/explorer/api/workers/durable_objects/namespaces/cflag-api-ExperimentFacts/query`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ durable_object_name: "facts/cflag/local/poc-full", queries: [{ sql: "SELECT seq, event_id FROM facts ORDER BY seq" }] }) });
+async function factQuery(sql) {
+  const response = await fetch(`${origin}/cdn-cgi/local/explorer/api/workers/durable_objects/namespaces/cflag-api-ExperimentFacts/query`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ durable_object_name: "facts/cflag/local/poc-full", queries: [{ sql }] }) });
   assert.equal(response.status, 200, await response.clone().text());
   return (await response.json()).result[0].rows;
 }
+async function rows() { return factQuery("SELECT seq, event_id FROM facts ORDER BY seq"); }
+async function initializeFacts() { return (await post("recovery-facts-initialize", { runId: "poc-full" })).json(); }
 try {
   await start();
   assert.deepEqual(await gate("status"), { state: "held", generation: 0, active: 0 });
   assert.equal((await capture("blocked-initially")).status, 503);
+  assert.equal(await initializeFacts(), false);
+  assert.deepEqual(await factQuery("SELECT name FROM sqlite_master WHERE type IN ('table','index') AND name IN ('facts','run_contract','facts_attribution')"), []);
+  await stop(); await start();
+  assert.equal(await initializeFacts(), false);
+  assert.deepEqual(await factQuery("SELECT name FROM sqlite_master WHERE type IN ('table','index') AND name IN ('facts','run_contract','facts_attribution')"), []);
   assert.equal(await gate("open", { generation: 0 }), true);
   assert.equal(await (await post("recovery-catalog-initialize", {})).json(), true);
+  assert.equal(await initializeFacts(), true);
+  assert.equal(await initializeFacts(), true);
   const invalidContext = await post("recovery-admission", { action: "begin", context: { type: "capture", runId: "poc-full", producerId: "cflag-fixture", subjectKey: "must-not-be-stored" } });
   assert.equal(invalidContext.status, 500);
   assert.equal((await gate("status")).active, 0);
@@ -90,6 +99,7 @@ try {
   assert.equal(pending.operations[0].generation, 0);
   assert(Number.isSafeInteger(pending.operations[0].startedAtMs));
   assert.deepEqual(pending.operations[0].context, { type: "capture", runId: "poc-full", producerId: "cflag-fixture" });
+  await factQuery("DROP INDEX facts_attribution");
   assert.deepEqual(await gate("hold"), { state: "draining", generation: 1, active: 1 });
   assert.equal((await capture("blocked-draining")).status, 503);
   assert.equal(await gate("open", { generation: 1 }), false);
@@ -98,6 +108,8 @@ try {
   assert.deepEqual(await gate("status"), { state: "draining", generation: 1, active: 1 });
   assert.deepEqual(await gate("outstanding"), pending);
   assert.deepEqual(await rows(), [[1, "first"]]);
+  assert.equal(await initializeFacts(), false);
+  assert.deepEqual(await factQuery("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'facts_attribution'"), []);
   // This release is test-only: the rollback was inspected above. A production
   // operator must reconcile the effect before resolving an outstanding lease.
   assert.equal(await gate("finish", { id: pending.operations[0].id }), true);
@@ -105,6 +117,8 @@ try {
   assert.equal((await capture("blocked-held")).status, 503);
   assert.equal(await gate("open", { generation: 0 }), false);
   assert.equal(await gate("open", { generation: 1 }), true);
+  assert.equal(await initializeFacts(), true);
+  assert.deepEqual(await factQuery("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'facts_attribution'"), [["facts_attribution"]]);
   assert.equal((await (await capture("second", undefined, true)).json()).inserted, 1);
   assert.deepEqual(await rows(), [[1, "first"], [2, "second"]]);
   assert.deepEqual(await gate("hold"), { state: "held", generation: 2, active: 0 });
