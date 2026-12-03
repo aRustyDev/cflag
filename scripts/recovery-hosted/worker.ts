@@ -77,7 +77,7 @@ async function route(request: Request, env: Env): Promise<Response> {
     if (path === "/gate/begin") return Response.json({ operation: await gate.begin("capture") });
     if (path === "/gate/finish") return Response.json({ finished: typeof body.id === "string" && await gate.finish(body.id) });
     if (path === "/gate/restart") { await gate.restart(); return new Response(null, { status: 204 }); }
-    if (path === "/decision/checkpoint-start" && typeof body.generation === "number") return Response.json(await gate.testStartCheckpoint(body.generation, actor));
+    if (path === "/decision/checkpoint-start" && typeof body.generation === "number") return Response.json(await gate.testStartCheckpoint(body.generation, actor, ["catalog", "main"]));
     if (path === "/decision/begin" && typeof body.generation === "number" && typeof body.checkpointId === "string") return Response.json(await gate.testBeginRecovery(body.generation, body.checkpointId, actor));
     if (path === "/decision/status" && typeof body.caseId === "string") return Response.json(await gate.testRecoveryStatus(body.caseId));
     if (path === "/decision/accept" && typeof body.generation === "number" && typeof body.caseId === "string" && typeof body.cursor === "number") return Response.json(await gate.testAcceptLoss(body.caseId, body.generation, body.cursor, "rehearsal-reviewer"));

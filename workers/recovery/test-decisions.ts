@@ -22,12 +22,25 @@ function validManifest(value: unknown): value is TestCheckpointEntry[] {
   return true;
 }
 
+function validInventory(value: unknown): value is string[] {
+  return Array.isArray(value) && value.length > 0 && value.length <= 50 &&
+    value.every(name => typeof name === "string" && actorPattern.test(name)) && new Set(value).size === value.length;
+}
+
+function matchesInventory(manifest: TestCheckpointEntry[], inventory: string[]): boolean {
+  const names = new Set(inventory);
+  return manifest.length === names.size && manifest.every(entry => names.has(entry.name));
+}
+
 export class TestRecoveryDecisions {
   constructor(private storage: DurableObjectStorage) {}
   prepare(): void {
     const sql = this.storage.sql;
     sql.exec("CREATE TABLE IF NOT EXISTS recovery_test_checkpoints (id TEXT PRIMARY KEY, generation INTEGER NOT NULL, captured_at_ms INTEGER NOT NULL, evidence_cursor INTEGER NOT NULL)");
     sql.exec("CREATE TABLE IF NOT EXISTS recovery_test_checkpoint_build (singleton INTEGER PRIMARY KEY CHECK(singleton = 1), id TEXT NOT NULL, generation INTEGER NOT NULL, captured_at_ms INTEGER NOT NULL, evidence_cursor INTEGER NOT NULL)");
+    sql.exec("CREATE TABLE IF NOT EXISTS recovery_test_build_inventory (singleton INTEGER PRIMARY KEY CHECK(singleton = 1), names TEXT NOT NULL)");
+    sql.exec("CREATE TABLE IF NOT EXISTS recovery_test_checkpoint_inventory (checkpoint_id TEXT PRIMARY KEY, names TEXT NOT NULL)");
+    sql.exec("CREATE TABLE IF NOT EXISTS recovery_test_case_inventory (case_id TEXT PRIMARY KEY, names TEXT NOT NULL)");
     sql.exec("CREATE TABLE IF NOT EXISTS recovery_test_checkpoint_manifests (checkpoint_id TEXT PRIMARY KEY, manifest TEXT NOT NULL)");
     sql.exec("CREATE TABLE IF NOT EXISTS recovery_test_case_manifests (case_id TEXT PRIMARY KEY, manifest TEXT NOT NULL, checkpoint_generation INTEGER NOT NULL, captured_at_ms INTEGER NOT NULL, evidence_cursor INTEGER NOT NULL)");
     sql.exec("CREATE TABLE IF NOT EXISTS recovery_test_cases (id TEXT PRIMARY KEY, generation INTEGER NOT NULL, checkpoint_id TEXT NOT NULL, started_at_ms INTEGER NOT NULL, end_cursor INTEGER NOT NULL, state TEXT NOT NULL, approved_by TEXT)");
@@ -54,7 +67,10 @@ export class TestRecoveryDecisions {
     const checkpoint = this.checkpoint(record.checkpoint_id);
     if (!checkpoint || checkpoint.evidence_cursor > record.end_cursor || record.started_at_ms < checkpoint.captured_at_ms || record.started_at_ms - checkpoint.captured_at_ms > hourMs || now < record.started_at_ms || now - record.started_at_ms > hourMs || this.evidenceCursor() !== record.end_cursor) return false;
     const manifest = this.storage.sql.exec<{ manifest: string; expected: string; generation: number; captured_at_ms: number; evidence_cursor: number }>("SELECT m.manifest, e.manifest AS expected, e.checkpoint_generation AS generation, e.captured_at_ms, e.evidence_cursor FROM recovery_test_checkpoint_manifests m JOIN recovery_test_case_manifests e ON e.case_id = ? WHERE m.checkpoint_id = ?", record.id, record.checkpoint_id).toArray()[0];
-    return !!manifest && manifest.manifest === manifest.expected && !!this.parseManifest(manifest.manifest) && manifest.generation === checkpoint.generation && manifest.captured_at_ms === checkpoint.captured_at_ms && manifest.evidence_cursor === checkpoint.evidence_cursor;
+    const inventory = this.storage.sql.exec<{ names: string; expected: string }>("SELECT i.names, e.names AS expected FROM recovery_test_checkpoint_inventory i JOIN recovery_test_case_inventory e ON e.case_id = ? WHERE i.checkpoint_id = ?", record.id, record.checkpoint_id).toArray()[0];
+    const entries = manifest && this.parseManifest(manifest.manifest);
+    const names = inventory && this.parseInventory(inventory.names);
+    return !!manifest && manifest.manifest === manifest.expected && !!entries && !!inventory && inventory.names === inventory.expected && !!names && matchesInventory(entries, names) && manifest.generation === checkpoint.generation && manifest.captured_at_ms === checkpoint.captured_at_ms && manifest.evidence_cursor === checkpoint.evidence_cursor;
   }
   private evidenceUnchanged(record: CaseRow): boolean {
     const expected = this.storage.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM recovery_test_expected WHERE case_id = ?", record.id).one().n;
@@ -79,10 +95,14 @@ export class TestRecoveryDecisions {
   private parseManifest(value: string): TestCheckpointEntry[] | null {
     try { const parsed: unknown = JSON.parse(value); return validManifest(parsed) ? parsed : null; } catch { return null; }
   }
-  startCheckpoint(generation: number, actor: string): { id: string; capturedAtMs: number; evidenceCursor: number } | null {
-    if (!safeActor(actor) || this.active() || this.checkpointInProgress()) return null;
+  private parseInventory(value: string): string[] | null {
+    try { const parsed: unknown = JSON.parse(value); return validInventory(parsed) ? parsed : null; } catch { return null; }
+  }
+  startCheckpoint(generation: number, actor: string, inventory: unknown): { id: string; capturedAtMs: number; evidenceCursor: number } | null {
+    if (!safeActor(actor) || !validInventory(inventory) || this.active() || this.checkpointInProgress()) return null;
     const id = crypto.randomUUID(), capturedAtMs = Date.now(), evidenceCursor = this.evidenceCursor();
     this.storage.sql.exec("INSERT INTO recovery_test_checkpoint_build(singleton, id, generation, captured_at_ms, evidence_cursor) VALUES (1, ?, ?, ?, ?)", id, generation, capturedAtMs, evidenceCursor);
+    this.storage.sql.exec("INSERT INTO recovery_test_build_inventory(singleton, names) VALUES (1, ?)", JSON.stringify(inventory));
     this.audit(null, "checkpoint-start", null, actor);
     return { id, capturedAtMs, evidenceCursor };
   }
@@ -90,10 +110,14 @@ export class TestRecoveryDecisions {
     if (!safeUuid(id) || !safeActor(actor) || !validManifest(manifest) || this.active()) return false;
     const build = this.storage.sql.exec<BuildingRow>("SELECT id, generation, captured_at_ms, evidence_cursor FROM recovery_test_checkpoint_build WHERE singleton = 1").toArray()[0];
     const now = Date.now();
-    if (!build || build.id !== id || build.generation !== generation || build.evidence_cursor !== this.evidenceCursor() || now < build.captured_at_ms || now - build.captured_at_ms > hourMs) return false;
+    const row = this.storage.sql.exec<{ names: string }>("SELECT names FROM recovery_test_build_inventory WHERE singleton = 1").toArray()[0];
+    const names = row && this.parseInventory(row.names);
+    if (!build || build.id !== id || build.generation !== generation || build.evidence_cursor !== this.evidenceCursor() || now < build.captured_at_ms || now - build.captured_at_ms > hourMs || !names || !matchesInventory(manifest, names)) return false;
     this.storage.sql.exec("INSERT INTO recovery_test_checkpoints(id, generation, captured_at_ms, evidence_cursor) VALUES (?, ?, ?, ?)", id, generation, build.captured_at_ms, build.evidence_cursor);
     this.storage.sql.exec("INSERT INTO recovery_test_checkpoint_manifests(checkpoint_id, manifest) VALUES (?, ?)", id, JSON.stringify(manifest));
+    this.storage.sql.exec("INSERT INTO recovery_test_checkpoint_inventory(checkpoint_id, names) VALUES (?, ?)", id, row.names);
     this.storage.sql.exec("DELETE FROM recovery_test_checkpoint_build WHERE singleton = 1");
+    this.storage.sql.exec("DELETE FROM recovery_test_build_inventory WHERE singleton = 1");
     this.audit(null, "checkpoint-seal", null, actor);
     return true;
   }
@@ -101,6 +125,7 @@ export class TestRecoveryDecisions {
     if (!safeUuid(id) || !safeActor(actor) || this.active()) return false;
     const result = this.storage.sql.exec("DELETE FROM recovery_test_checkpoint_build WHERE singleton = 1 AND id = ? AND generation = ?", id, generation);
     if (!result.rowsWritten) return false;
+    this.storage.sql.exec("DELETE FROM recovery_test_build_inventory WHERE singleton = 1");
     this.audit(null, "checkpoint-cancel", null, actor);
     return true;
   }
@@ -109,10 +134,13 @@ export class TestRecoveryDecisions {
     const checkpoint = this.checkpoint(checkpointId);
     const now = Date.now();
     const manifest = this.storage.sql.exec<{ manifest: string }>("SELECT manifest FROM recovery_test_checkpoint_manifests WHERE checkpoint_id = ?", checkpointId).toArray()[0];
-    if (!checkpoint || checkpoint.generation >= generation || !Number.isSafeInteger(holdStartedAtMs) || holdStartedAtMs < checkpoint.captured_at_ms || holdStartedAtMs - checkpoint.captured_at_ms > hourMs || now < holdStartedAtMs || now - holdStartedAtMs > hourMs || !manifest || !this.parseManifest(manifest.manifest)) return null;
+    const inventory = this.storage.sql.exec<{ names: string }>("SELECT names FROM recovery_test_checkpoint_inventory WHERE checkpoint_id = ?", checkpointId).toArray()[0];
+    const entries = manifest && this.parseManifest(manifest.manifest), names = inventory && this.parseInventory(inventory.names);
+    if (!checkpoint || checkpoint.generation >= generation || !Number.isSafeInteger(holdStartedAtMs) || holdStartedAtMs < checkpoint.captured_at_ms || holdStartedAtMs - checkpoint.captured_at_ms > hourMs || now < holdStartedAtMs || now - holdStartedAtMs > hourMs || !manifest || !entries || !inventory || !names || !matchesInventory(entries, names)) return null;
     const id = crypto.randomUUID(), endCursor = this.evidenceCursor();
     this.storage.sql.exec("INSERT INTO recovery_test_cases(id, generation, checkpoint_id, started_at_ms, end_cursor, state) VALUES (?, ?, ?, ?, ?, 'reconciling')", id, generation, checkpointId, holdStartedAtMs, endCursor);
     this.storage.sql.exec("INSERT INTO recovery_test_case_manifests(case_id, manifest, checkpoint_generation, captured_at_ms, evidence_cursor) VALUES (?, ?, ?, ?, ?)", id, manifest.manifest, checkpoint.generation, checkpoint.captured_at_ms, checkpoint.evidence_cursor);
+    this.storage.sql.exec("INSERT INTO recovery_test_case_inventory(case_id, names) VALUES (?, ?)", id, inventory.names);
     this.storage.sql.exec("INSERT INTO recovery_test_expected(case_id, cursor, operation_id, recorded_at_ms, generation, context, sequences) SELECT ?, cursor, operation_id, recorded_at_ms, generation, context, sequences FROM recovery_capture_evidence WHERE cursor <= ?", id, endCursor);
     this.audit(id, "begin", null, actor);
     return { id, endCursor };

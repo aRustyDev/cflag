@@ -61,8 +61,8 @@ export class RecoveryAdmission extends DurableObject {
     return current.state === "held" && current.active === 0 && current.generation === generation && !this.ctx.storage.sql.exec("SELECT id FROM recovery_catalog_deferred WHERE id = 1").toArray().length;
   }
 
-  async testStartCheckpoint(generation: number, actor: string) {
-    const result = this.ctx.storage.transactionSync(() => this.heldForDecision(generation) ? this.testDecisions().startCheckpoint(generation, actor) : null);
+  async testStartCheckpoint(generation: number, actor: string, inventory: unknown) {
+    const result = this.ctx.storage.transactionSync(() => this.heldForDecision(generation) ? this.testDecisions().startCheckpoint(generation, actor, inventory) : null);
     await this.ctx.storage.sync(); return result;
   }
 
