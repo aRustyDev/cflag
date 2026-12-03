@@ -115,7 +115,15 @@ export default {
     const gate = env.GATE.getByName("rehearsal-barrier");
     const operation = await gate.begin(path === "/seed" ? "control" : "capture");
     if (!operation) return Response.json({ error: "recovery_hold" }, { status: 503 });
-    try { return await route(request, env); }
-    finally { await gate.finish(operation.id); }
+    // An exception can leave an external or Durable Object effect uncertain.
+    // Preserve its lease for reconciliation instead of declaring it drained.
+    let completed = false;
+    try {
+      const response = await route(request, env);
+      completed = true;
+      return response;
+    } finally {
+      if (completed) await gate.finish(operation.id);
+    }
   },
 };
