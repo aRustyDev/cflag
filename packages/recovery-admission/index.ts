@@ -1,6 +1,7 @@
 export type AdmissionKind = "capture" | "control" | "report";
+export type AdmissionLease = { id: string; generation: number };
 export interface AdmissionGate {
-  begin(kind: AdmissionKind): Promise<{ id: string; generation: number } | null>;
+  begin(kind: AdmissionKind): Promise<AdmissionLease | null>;
   finish(id: string): Promise<boolean>;
 }
 export type AdmissionResult<T> =
@@ -15,12 +16,12 @@ export type AdmissionResult<T> =
 export async function withAdmission<T>(
   gate: AdmissionGate,
   kind: AdmissionKind,
-  work: () => Promise<T>,
+  work: (lease: AdmissionLease) => Promise<T>,
   knownOutcome: (value: T) => boolean,
 ): Promise<AdmissionResult<T>> {
   const lease = await gate.begin(kind);
   if (!lease) return { admitted: false };
-  const value = await work();
+  const value = await work(lease);
   if (!knownOutcome(value)) return { admitted: true, value, retained: true };
   if (!await gate.finish(lease.id)) throw new Error("Recovery admission lease was not released");
   return { admitted: true, value, retained: false };

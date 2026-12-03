@@ -7,7 +7,8 @@ export type RecoveryOutstandingOperation = { id: string; kind: "capture" | "cont
 /**
  * A durable admission barrier. This is not an authorization or reconciliation
  * system: a caller may open it only after independently verifying the recovery
- * decision. It is not bound to the application Workers yet.
+ * decision. Its application binding is local and test-only; it is not a
+ * complete production hold.
  *
  * Leases never expire automatically. An interrupted operation therefore keeps
  * the barrier draining until an operator resolves its outcome; allowing a

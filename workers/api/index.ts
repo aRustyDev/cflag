@@ -2,7 +2,9 @@ import { Jobs } from "./jobs";
 import type { BinaryAggregateV1 } from "./facts";
 import { handleAdmin, type AdminEnv, type DraftRun } from "./admin";
 import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
-import { catalogName, factsName, scopedCatalogName, scopedFactsName } from "../names";
+import { catalogName, factsName, scopedCatalogName, scopedFactsName, scopeName } from "../names";
+import { withAdmission } from "../../packages/recovery-admission";
+import type { RecoveryAdmission } from "../recovery/admission";
 import type { ReportRunner, AggregateResult } from "../report";
 import { ExperimentFacts, fixtureRuns, hashFacts, normalizeFacts } from "./facts";
 import type { CaptureResult, LifecycleAction, RunContract } from "./facts";
@@ -29,6 +31,8 @@ interface Env extends AdminEnv {
   CFLAG_POC_FIXTURES: boolean;
   CFLAG_PRODUCERS: string[];
   CFLAG_BENCHMARK_RUN_ID: string;
+  CFLAG_RECOVERY_TEST_GATE?: boolean;
+  RECOVERY_GATE?: DurableObjectNamespace<RecoveryAdmission>;
 }
 
 class SmokeStore extends DurableObject {
@@ -395,6 +399,15 @@ export class Capture extends WorkerEntrypoint<Env, { producerId: string }> {
   }
 
   async append(runId: string, input: unknown, interruptBeforeCommit = false, testReceiptTime?: number): Promise<CaptureResult> {
+    if (!this.env.CFLAG_RECOVERY_TEST_GATE) return this.#append(runId, input, interruptBeforeCommit, testReceiptTime);
+    if (!this.env.RECOVERY_GATE) throw new Error("Recovery admission unavailable");
+    const gate = this.env.RECOVERY_GATE.getByName("recovery/" + scopeName(this.env.CFLAG_PROJECT, this.env.CFLAG_ENVIRONMENT));
+    const result = await withAdmission(gate, "capture", () => this.#append(runId, input, interruptBeforeCommit, testReceiptTime), () => true);
+    if (!result.admitted) throw new Error("Recovery hold");
+    return result.value;
+  }
+
+  async #append(runId: string, input: unknown, interruptBeforeCommit: boolean, testReceiptTime?: number): Promise<CaptureResult> {
     const producerId = this.ctx.props?.producerId;
     if (!producerId || !this.#allowsRun(producerId, runId)) return { ok: false, error: "unknown_run" };
     const fixture = this.env.CFLAG_POC_FIXTURES ? fixtureRuns.find((candidate) => candidate.runId === runId && candidate.project === this.env.CFLAG_PROJECT && candidate.environment === this.env.CFLAG_ENVIRONMENT) : undefined;

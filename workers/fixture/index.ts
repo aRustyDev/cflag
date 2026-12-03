@@ -1,5 +1,7 @@
 import type { Capture } from "../api";
 import type { LifecycleAction } from "../api/facts";
+import type { RecoveryAdmission } from "../recovery/admission";
+import { scopeName } from "../names";
 import { assign } from "./assignment";
 import { fixtureAction } from "./actions";
 import { managedAction, FixtureOperations } from "./managed";
@@ -25,6 +27,10 @@ interface Env {
   CFLAG_BENCHMARK_ISSUER: string;
   CFLAG_BENCHMARK_AUDIENCE: string;
   CFLAG_BENCHMARK_ACTOR: string;
+  CFLAG_RECOVERY_TEST_GATE?: boolean;
+  RECOVERY_GATE?: DurableObjectNamespace<RecoveryAdmission>;
+  CFLAG_PROJECT?: string;
+  CFLAG_ENVIRONMENT?: string;
 }
 
 export default {
@@ -34,6 +40,18 @@ export default {
       return new Response("Not found", { status: 404 });
     }
     if (url.pathname.startsWith("/__pilot/")) return pilotRequest(request, env);
+    if (env.CFLAG_TEST_FAULTS && env.CFLAG_RECOVERY_TEST_GATE && env.CFLAG_ENVIRONMENT === "local" && url.pathname === "/__poc/recovery-admission" && request.method === "POST") {
+      if (!env.RECOVERY_GATE || !env.CFLAG_PROJECT) return new Response("Test binding unavailable", { status: 503 });
+      const gate = env.RECOVERY_GATE.getByName("recovery/" + scopeName(env.CFLAG_PROJECT, env.CFLAG_ENVIRONMENT));
+      const body = await request.json() as { action: string; generation?: number; id?: string };
+      if (body.action === "status") return Response.json(await gate.status());
+      if (body.action === "hold") return Response.json(await gate.hold());
+      if (body.action === "open") return Response.json(await gate.open(body.generation ?? -1));
+      if (body.action === "begin") return Response.json(await gate.begin("capture"));
+      if (body.action === "finish" && typeof body.id === "string") return Response.json(await gate.finish(body.id));
+      if (body.action === "outstanding") return Response.json(await gate.outstanding());
+      return new Response("Invalid action", { status: 400 });
+    }
     if (env.CFLAG_TEST_FAULTS && url.pathname === "/__poc/report-test" && request.method === "POST") {
       const body = await request.json() as { action: string; id: string; token?: string; value?: number };
       return Response.json(await env.CFLAG_CAPTURE.testReport(body.action, body.id, body.token, body.value));
