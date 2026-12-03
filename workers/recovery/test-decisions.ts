@@ -15,7 +15,7 @@ export class TestRecoveryDecisions {
     sql.exec("CREATE TABLE IF NOT EXISTS recovery_test_checkpoints (id TEXT PRIMARY KEY, generation INTEGER NOT NULL, captured_at_ms INTEGER NOT NULL, evidence_cursor INTEGER NOT NULL)");
     sql.exec("CREATE TABLE IF NOT EXISTS recovery_test_cases (id TEXT PRIMARY KEY, generation INTEGER NOT NULL, checkpoint_id TEXT NOT NULL, started_at_ms INTEGER NOT NULL, end_cursor INTEGER NOT NULL, state TEXT NOT NULL, approved_by TEXT)");
     sql.exec("CREATE TABLE IF NOT EXISTS recovery_test_checks (case_id TEXT NOT NULL, cursor INTEGER NOT NULL, verdict TEXT NOT NULL, loss_accepted INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(case_id, cursor))");
-    sql.exec("CREATE TABLE IF NOT EXISTS recovery_test_expected (case_id TEXT NOT NULL, cursor INTEGER NOT NULL, PRIMARY KEY(case_id, cursor))");
+    sql.exec("CREATE TABLE IF NOT EXISTS recovery_test_expected (case_id TEXT NOT NULL, cursor INTEGER NOT NULL, operation_id TEXT NOT NULL, recorded_at_ms INTEGER NOT NULL, generation INTEGER NOT NULL, context TEXT NOT NULL, sequences TEXT NOT NULL, PRIMARY KEY(case_id, cursor))");
     sql.exec("CREATE TABLE IF NOT EXISTS recovery_test_audit (id INTEGER PRIMARY KEY AUTOINCREMENT, case_id TEXT, action TEXT NOT NULL, cursor INTEGER, actor TEXT NOT NULL, at_ms INTEGER NOT NULL)");
   }
   private active(): CaseRow | null {
@@ -42,7 +42,7 @@ export class TestRecoveryDecisions {
     const incomplete = this.storage.sql.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM recovery_test_expected x
       LEFT JOIN recovery_capture_evidence e ON e.cursor = x.cursor
       LEFT JOIN recovery_test_checks c ON c.case_id = x.case_id AND c.cursor = x.cursor
-      WHERE x.case_id = ? AND (e.cursor IS NULL OR c.cursor IS NULL OR c.verdict NOT IN ('matched', 'missing') OR (c.verdict = 'missing' AND (x.cursor <= ? OR c.loss_accepted != 1)))`, record.id, checkpoint.evidence_cursor).one().n;
+      WHERE x.case_id = ? AND (e.cursor IS NULL OR e.operation_id != x.operation_id OR e.recorded_at_ms != x.recorded_at_ms OR e.generation != x.generation OR e.context != x.context OR e.sequences != x.sequences OR c.cursor IS NULL OR c.verdict NOT IN ('matched', 'missing') OR (c.verdict = 'missing' AND (x.cursor <= ? OR c.loss_accepted != 1)))`, record.id, checkpoint.evidence_cursor).one().n;
     return incomplete === 0;
   }
   checkpointNow(generation: number, actor: string): { id: string; capturedAtMs: number; evidenceCursor: number } | null {
@@ -58,7 +58,7 @@ export class TestRecoveryDecisions {
     if (!checkpoint || checkpoint.generation > generation) return null;
     const id = crypto.randomUUID(), endCursor = this.evidenceCursor();
     this.storage.sql.exec("INSERT INTO recovery_test_cases(id, generation, checkpoint_id, started_at_ms, end_cursor, state) VALUES (?, ?, ?, ?, ?, 'reconciling')", id, generation, checkpointId, Date.now(), endCursor);
-    this.storage.sql.exec("INSERT INTO recovery_test_expected(case_id, cursor) SELECT ?, cursor FROM recovery_capture_evidence WHERE cursor <= ?", id, endCursor);
+    this.storage.sql.exec("INSERT INTO recovery_test_expected(case_id, cursor, operation_id, recorded_at_ms, generation, context, sequences) SELECT ?, cursor, operation_id, recorded_at_ms, generation, context, sequences FROM recovery_capture_evidence WHERE cursor <= ?", id, endCursor);
     this.audit(id, "begin", null, actor);
     return { id, endCursor };
   }
