@@ -59,6 +59,7 @@ async function submit(runId, key) {
 }
 try {
   await start();
+  assert.equal(await gate("open", { generation: 0 }), true);
   const now = Date.now();
   const create = await post("/v1/runs", { flagKey: "recovery-report", startsAtMs: now - 1800000, endsAtMs: now + 3600000, attributionMs: 1000, deliveryGraceMs: 1000, conversionEvent: "purchase" }, { "Cf-Access-Jwt-Assertion": token, "Idempotency-Key": "create" });
   assert.equal(create.status, 201, await create.clone().text());
@@ -67,15 +68,16 @@ try {
   const first = await submit(run.runId, "first");
   const before = await job(first.jobId);
   assert.equal(before.state, "pending");
+  assert.deepEqual(await gate("hold"), { state: "held", generation: 1, active: 0 });
   assert.equal((await report(first.jobId)).status, 503);
   const heldSchedule = await schedule();
   assert.equal(heldSchedule.status, 200, await heldSchedule.clone().text());
   assert.notEqual((await heldSchedule.json()).result.outcome, "ok");
   assert.deepEqual(await job(first.jobId), before);
-  assert.equal(await gate("open", { generation: 0 }), true);
+  assert.equal(await gate("open", { generation: 1 }), true);
   assert.equal((await report(first.jobId)).status, 200);
   assert.equal((await job(first.jobId)).state, "complete");
-  assert.deepEqual(await gate("status"), { state: "open", generation: 0, active: 0 });
+  assert.deepEqual(await gate("status"), { state: "open", generation: 1, active: 0 });
 
   const second = await submit(run.runId, "uncertain");
   await query("CREATE TRIGGER reject_recovery_snapshot BEFORE UPDATE ON report_jobs WHEN json_extract(NEW.record, '$.state') = 'complete' BEGIN SELECT RAISE(ABORT, 'synthetic failure'); END");
@@ -84,21 +86,21 @@ try {
   assert.equal(failed.state, "pending"); assert.equal(failed.error, "report_unavailable");
   const pending = await gate("outstanding");
   assert.equal(pending.operations.length, 1); assert.equal(pending.operations[0].kind, "report");
-  assert.equal(pending.operations[0].generation, 0);
+  assert.equal(pending.operations[0].generation, 1);
   assert.deepEqual(pending.operations[0].context, { type: "report-job", jobId: second.jobId });
   assert.equal(await gate("select-job", { id: pending.operations[0].id, jobId: first.jobId }), false);
   assert.deepEqual(await gate("outstanding"), pending);
-  assert.deepEqual(await gate("hold"), { state: "draining", generation: 1, active: 1 });
+  assert.deepEqual(await gate("hold"), { state: "draining", generation: 2, active: 1 });
   assert.equal((await report(second.jobId)).status, 503);
   await stop(); await start();
   assert.deepEqual(await gate("outstanding"), pending);
-  assert.deepEqual(await gate("status"), { state: "draining", generation: 1, active: 1 });
+  assert.deepEqual(await gate("status"), { state: "draining", generation: 2, active: 1 });
   assert.equal((await job(second.jobId)).state, "pending");
   // Local-only resolution after inspecting the synthetic failure and job state.
   assert.equal(await gate("finish", { id: pending.operations[0].id }), true);
   await query("DROP TRIGGER reject_recovery_snapshot");
   await query(`UPDATE report_jobs SET record = json_patch(record, '{"retryAtMs":0}') WHERE id = '${second.jobId}'`);
-  assert.equal(await gate("open", { generation: 1 }), true);
+  assert.equal(await gate("open", { generation: 2 }), true);
   const scheduled = await schedule();
   assert.equal(scheduled.status, 200, await scheduled.clone().text());
   assert.equal((await scheduled.json()).result.outcome, "ok");
@@ -112,7 +114,7 @@ try {
   assert.equal((await failedTick.json()).result.outcome, "ok");
   assert.equal((await job(third.jobId)).error, "report_unavailable");
   assert.equal((await job(fourth.jobId)).attempts, 0);
-  assert.deepEqual(await gate("hold"), { state: "draining", generation: 2, active: 1 });
+  assert.deepEqual(await gate("hold"), { state: "draining", generation: 3, active: 1 });
   const scheduledPending = (await gate("outstanding")).operations[0];
   assert.equal(scheduledPending.kind, "report");
   assert.equal(scheduledPending.context.type, "report-schedule");
