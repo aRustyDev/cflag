@@ -4,6 +4,7 @@ import type { DraftRun } from "../../workers/api/admin";
 import { RecoveryAdmission } from "../../workers/recovery/admission";
 import { captureEventReference, withAdmission } from "../../packages/recovery-admission";
 import { compareCaptureEvidence } from "../../packages/recovery-admission/reconcile";
+import { storeManifest, manifestMatches } from "./evidence";
 
 // These subclasses belong only to this isolated rehearsal Worker. They are not
 // exported by the application Worker or bound to existing staging namespaces.
@@ -26,7 +27,7 @@ export class RecoveryBarrier extends RecoveryAdmission {
   async restart() { this.ctx.abort("recovery admission rehearsal restart"); }
 }
 
-type Env = { CATALOG: DurableObjectNamespace<RecoveryCatalog>; FACTS: DurableObjectNamespace<RecoveryFacts>; GATE: DurableObjectNamespace<RecoveryBarrier> };
+type Env = { CATALOG: DurableObjectNamespace<RecoveryCatalog>; FACTS: DurableObjectNamespace<RecoveryFacts>; GATE: DurableObjectNamespace<RecoveryBarrier>; EVIDENCE: R2Bucket };
 const runId = "rehearsal-run";
 const actor = "rehearsal-operator";
 const producer = "rehearsal-producer";
@@ -64,7 +65,7 @@ async function append(env: Env, name: FactName, eventId: string) {
 async function route(request: Request, env: Env): Promise<Response> {
     if (request.method !== "POST") return new Response("not found", { status: 404 });
     const path = new URL(request.url).pathname;
-    const body = await request.json() as { name?: unknown; bookmark?: unknown; id?: unknown; generation?: unknown; after?: unknown; limit?: unknown; checkpointId?: unknown; caseId?: unknown; cursor?: unknown };
+    const body = await request.json() as { name?: unknown; bookmark?: unknown; id?: unknown; generation?: unknown; after?: unknown; limit?: unknown; checkpointId?: unknown; caseId?: unknown; cursor?: unknown; testMissingEvidence?: unknown };
     const c = catalog(env);
     const gate = env.GATE.getByName("rehearsal-barrier");
     if (path === "/gate/status") return Response.json(await gate.status());
@@ -130,8 +131,10 @@ async function route(request: Request, env: Env): Promise<Response> {
     if (path === "/checkpoint") {
       if (typeof body.generation !== "number" || typeof body.id !== "string") return new Response("invalid", { status: 400 });
       const manifest = [{ name: "catalog", bookmark: await c.bookmark() }, { name: "main", bookmark: await facts(env, "main").bookmark() }];
+      const evidenceDigest = await storeManifest(env.EVIDENCE, manifest);
+      if (!evidenceDigest || !await manifestMatches(env.EVIDENCE, manifest)) return Response.json({ error: "checkpoint_evidence_unavailable" }, { status: 409 });
       if (!await gate.testSealCheckpoint(body.generation, body.id, manifest, actor)) return Response.json({ error: "checkpoint_not_sealed" }, { status: 409 });
-      return Response.json({ sealed: true, names: manifest.map(item => item.name) });
+      return Response.json({ sealed: true, names: manifest.map(item => item.name), evidenceDigest });
     }
     if (path === "/later") return Response.json({ receipt: await append(env, "main", "later"), revoked: await c.setGrant("rehearsal-admin", actor, [], "revoke") });
     if (path === "/read") return Response.json({ run: await c.getDraft(runId), authorized: await c.authorized(actor, "operator"), main: await facts(env, "main").benchmarkStats(), adjacent: await facts(env, "adjacent").benchmarkStats(), report: await c.latestReport(runId) });
@@ -140,17 +143,35 @@ async function route(request: Request, env: Env): Promise<Response> {
       if (body.bookmark !== undefined || typeof body.caseId !== "string" || typeof body.generation !== "number" || !["catalog", "main"].includes(String(body.name))) return new Response("invalid", { status: 400 });
       const manifest = await gate.testRecoveryManifest(body.caseId, body.generation);
       if (!manifest || manifest.length !== 2 || !manifest.some(item => item.name === "catalog") || !manifest.some(item => item.name === "main")) return Response.json({ error: "missing_manifest" }, { status: 409 });
+      if (body.testMissingEvidence !== undefined && body.testMissingEvidence !== true) return new Response("invalid", { status: 400 });
+      if (!await manifestMatches(env.EVIDENCE, manifest, body.testMissingEvidence === true)) return Response.json({ error: "checkpoint_evidence_unavailable" }, { status: 409 });
       const entry = manifest.find(item => item.name === body.name);
       if (!entry) return new Response("invalid", { status: 400 });
-      if (body.name === "catalog") return Response.json({ undo: await c.scheduleRestore(entry.bookmark) });
-      if (body.name === "main") return Response.json({ undo: await facts(env, "main").scheduleRestore(entry.bookmark) });
-      return new Response("invalid", { status: 400 });
+      const claim = await gate.testClaimRestore(body.caseId, body.generation, entry.name, actor);
+      if (!claim || claim.bookmark !== entry.bookmark) return Response.json({ error: "restore_not_claimed" }, { status: 409 });
+      const undo = entry.name === "catalog" ? await c.scheduleRestore(claim.bookmark) : await facts(env, "main").scheduleRestore(claim.bookmark);
+      if (!await gate.testMarkRestoreScheduled(body.caseId, body.generation, entry.name, claim.token, actor)) throw new Error("Synthetic restore schedule was not recorded");
+      return Response.json({ undo });
     }
     if (path === "/restart") {
+      if (typeof body.caseId !== "string" || typeof body.generation !== "number" || !["catalog", "main"].includes(String(body.name))) return new Response("invalid", { status: 400 });
+      if (!await gate.testRestoreScheduled(body.caseId, body.generation, String(body.name))) return Response.json({ error: "restore_not_scheduled" }, { status: 409 });
       if (body.name === "catalog") await c.restart();
-      else if (fixed(body.name) && body.name === "main") await facts(env, "main").restart();
-      else return new Response("invalid", { status: 400 });
+      else await facts(env, "main").restart();
       return Response.json({ restarted: true });
+    }
+    if (path === "/decision/verify-restore") {
+      if (typeof body.caseId !== "string" || typeof body.generation !== "number" || !["catalog", "main"].includes(String(body.name))) return new Response("invalid", { status: 400 });
+      if (!await gate.testRestoreScheduled(body.caseId, body.generation, String(body.name))) return Response.json({ error: "restore_not_scheduled" }, { status: 409 });
+      if (body.name === "catalog") {
+        const run = await c.getDraft(runId);
+        const report = await c.latestReport(runId);
+        if (!run || run.runId !== runId || run.revision !== 1 || run.confirmedPolicy?.digest !== "synthetic-policy" || !await c.authorized(actor, "operator") || report?.snapshot?.factWatermark !== 1) return Response.json({ error: "restore_not_verified" }, { status: 409 });
+      } else {
+        const stats = await facts(env, "main").benchmarkStats();
+        if (stats.total !== 1 || stats.exposures !== 1 || stats.outcomes !== 0 || stats.watermark !== 1) return Response.json({ error: "restore_not_verified" }, { status: 409 });
+      }
+      return Response.json({ verified: await gate.testVerifyRestore(body.caseId, body.generation, String(body.name), actor) });
     }
     if (path === "/reconcile-authority") return Response.json({ status: await c.setGrant("rehearsal-admin", actor, [], "reconcile") });
     return new Response("not found", { status: 404 });
