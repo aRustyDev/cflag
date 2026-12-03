@@ -1,9 +1,11 @@
 import { WorkerEntrypoint } from "cloudflare:workers";
 import type { ExperimentCatalog, ExperimentFacts } from "../api";
-import { catalogName, factsName, scopedCatalogName, scopedFactsName } from "../names";
+import { catalogName, factsName, scopedCatalogName, scopedFactsName, scopeName } from "../names";
 import { fixtureRuns } from "../api/facts";
 import type { BinaryAggregateV1 } from "../api/facts";
 import { runWithBudget } from "../../packages/report-budget";
+import { withAdmission } from "../../packages/recovery-admission";
+import type { RecoveryAdmission } from "../recovery/admission";
 
 export type AggregateResult = { ok: true; aggregate: BinaryAggregateV1 } | { ok: false; error: "unknown_run" | "invalid" };
 
@@ -14,14 +16,20 @@ interface Env {
   CFLAG_ENVIRONMENT: string;
   CFLAG_POC_FIXTURES: boolean;
   CFLAG_TEST_FAULTS: boolean;
+  CFLAG_RECOVERY_TEST_GATE?: boolean;
+  RECOVERY_GATE?: DurableObjectNamespace<RecoveryAdmission>;
 }
 
-async function runJob(env: Env, jobId: string): Promise<void> {
+// A known result requires a settled RPC chain and an acknowledged completion.
+// All rejected calls, expired deadlines and unconfirmed writes remain held.
+async function runJob(env: Env, jobId: string): Promise<boolean> {
   const catalog = env.CATALOG.getByName(scopedCatalogName(env.CFLAG_PROJECT, env.CFLAG_ENVIRONMENT));
   const job = await catalog.claimReport(jobId);
-  if (!job || !job.leaseToken) return;
+  if (!job) return true;
+  if (!job.leaseToken) return false;
   const token = job.leaseToken;
   const startedAt = Date.now();
+  let completedWork = false;
   const execute = async () => {
     let watermark = job.watermark;
     if (watermark === null) {
@@ -30,16 +38,26 @@ async function runJob(env: Env, jobId: string): Promise<void> {
     }
     const aggregate = await env.FACTS.getByName(scopedFactsName(env.CFLAG_PROJECT, env.CFLAG_ENVIRONMENT, job.runId)).aggregate(job.asOfMs, watermark);
     const completed = await catalog.updateReport(jobId, token, "complete", aggregate);
+    completedWork = completed;
     if (completed) console.log(JSON.stringify({ event: "report_completed", runId: job.runId, jobId, trigger: job.trigger, phase: job.phase, durationMs: Date.now() - startedAt, watermark }));
   };
-  await runWithBudget(execute, 10000, async () => {
+  const outcome = await runWithBudget(execute, 10000, async () => {
     console.log(JSON.stringify({ event: "report_failed", runId: job.runId, jobId, trigger: job.trigger, attempt: job.attempts, durationMs: Date.now() - startedAt }));
     await catalog.updateReport(jobId, token, "failure", null);
   });
+  return outcome.work === "fulfilled" && !outcome.timedOut && completedWork;
+}
+
+async function admitted(env: Env, work: () => Promise<boolean>): Promise<void> {
+  if (!env.CFLAG_RECOVERY_TEST_GATE) { await work(); return; }
+  if (!env.RECOVERY_GATE) throw new Error("Recovery admission unavailable");
+  const gate = env.RECOVERY_GATE.getByName("recovery/" + scopeName(env.CFLAG_PROJECT, env.CFLAG_ENVIRONMENT));
+  const result = await withAdmission(gate, "report", work, known => known);
+  if (!result.admitted) throw new Error("Recovery hold");
 }
 
 export class ReportRunner extends WorkerEntrypoint<Env> {
-  async run(jobId: string): Promise<void> { await runJob(this.env, jobId); }
+  async run(jobId: string): Promise<void> { await admitted(this.env, () => runJob(this.env, jobId)); }
   async aggregate(runId: string, asOfMs: number, maxSequence: number): Promise<AggregateResult> {
     if (!Number.isSafeInteger(asOfMs) || asOfMs < 0 || !Number.isSafeInteger(maxSequence) || maxSequence < 0) return { ok: false as const, error: "invalid" as const };
     const fixture = this.env.CFLAG_POC_FIXTURES ? fixtureRuns.find((candidate) => candidate.runId === runId && candidate.project === this.env.CFLAG_PROJECT && candidate.environment === this.env.CFLAG_ENVIRONMENT) : undefined;
@@ -60,13 +78,19 @@ export class ReportRunner extends WorkerEntrypoint<Env> {
 // The marker supports the existing local topology smoke test.
 export default {
   async scheduled(controller: ScheduledController, env: Env): Promise<void> {
-    const catalog = env.CATALOG.getByName(scopedCatalogName(env.CFLAG_PROJECT, env.CFLAG_ENVIRONMENT));
-    await catalog.enqueueReports(controller.scheduledTime);
-    for (const jobId of await catalog.eligibleReports(20)) await runJob(env, jobId);
-    if (!env.CFLAG_POC_FIXTURES && !env.CFLAG_TEST_FAULTS) return;
-    await env.CATALOG.getByName(catalogName).writeMarker(JSON.stringify({
-      cron: controller.cron,
-      scheduledTime: controller.scheduledTime,
-    }));
+    await admitted(env, async () => {
+      const catalog = env.CATALOG.getByName(scopedCatalogName(env.CFLAG_PROJECT, env.CFLAG_ENVIRONMENT));
+      await catalog.enqueueReports(controller.scheduledTime);
+      for (const jobId of await catalog.eligibleReports(20)) {
+        const known = await runJob(env, jobId);
+        if (env.CFLAG_RECOVERY_TEST_GATE && !known) return false;
+      }
+      if (!env.CFLAG_POC_FIXTURES && !env.CFLAG_TEST_FAULTS) return true;
+      await env.CATALOG.getByName(catalogName).writeMarker(JSON.stringify({
+        cron: controller.cron,
+        scheduledTime: controller.scheduledTime,
+      }));
+      return true;
+    });
   },
 } satisfies ExportedHandler<Env>;

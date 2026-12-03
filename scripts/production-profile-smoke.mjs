@@ -65,6 +65,8 @@ assert.deepEqual([api.name, report.name, app.name], [base.CFLAG_PRODUCTION_API_W
 assert.equal(api.domains, undefined);
 assert.equal(api.env.RECOVERY_GATE, undefined);
 assert.equal(app.env.RECOVERY_GATE, undefined);
+assert.equal(report.env.RECOVERY_GATE, undefined);
+assert.equal(app.env.CFLAG_RECOVERY_REPORT, undefined);
 assert.equal(app.domains, undefined);
 assert.equal(api.env.CATALOG.worker, api.name);
 assert.equal(api.env.FACTS.worker, api.name);
@@ -95,6 +97,8 @@ const staging = load({ CFLAG_ENVIRONMENT: "staging", FLAGSHIP_APP_ID: base.CFLAG
 assert.equal(staging.status, 0, staging.stderr);
 const stageConfig = JSON.parse(staging.stdout);
 assert.equal(stageConfig.api.env.RECOVERY_GATE, undefined);
+assert.equal(stageConfig.report.env.RECOVERY_GATE, undefined);
+assert.equal(stageConfig.app.env.CFLAG_RECOVERY_REPORT, undefined);
 assert.deepEqual([stageConfig.api.name, stageConfig.report.name, stageConfig.app.name], ["cflag-staging-api", "cflag-staging-report", "cflag-staging-fixture"]);
 assert.equal(stageConfig.report.triggers.length, 1);
 for (const binding of ["CFLAG_ADMIN", "CFLAG_CAPTURE_SECOND", "CFLAG_CAPTURE_UNAUTHORIZED"]) assert.equal(stageConfig.app.env[binding].type, "worker");

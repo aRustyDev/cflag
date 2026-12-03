@@ -1,6 +1,7 @@
 import type { Capture } from "../api";
 import type { LifecycleAction } from "../api/facts";
 import type { RecoveryAdmission } from "../recovery/admission";
+import type { ReportRunner } from "../report";
 import { scopeName } from "../names";
 import { assign } from "./assignment";
 import { fixtureAction } from "./actions";
@@ -30,6 +31,7 @@ interface Env {
   RECOVERY_GATE?: DurableObjectNamespace<RecoveryAdmission>;
   CFLAG_PROJECT?: string;
   CFLAG_ENVIRONMENT?: string;
+  CFLAG_RECOVERY_REPORT?: Service<ReportRunner>;
 }
 
 export default {
@@ -50,6 +52,13 @@ export default {
       if (body.action === "finish" && typeof body.id === "string") return Response.json(await gate.finish(body.id));
       if (body.action === "outstanding") return Response.json(await gate.outstanding());
       return new Response("Invalid action", { status: 400 });
+    }
+    if (env.CFLAG_TEST_FAULTS && env.CFLAG_RECOVERY_TEST_GATE && env.CFLAG_ENVIRONMENT === "local" && url.pathname === "/__poc/recovery-report" && request.method === "POST") {
+      if (!env.CFLAG_RECOVERY_REPORT) return new Response("Test binding unavailable", { status: 503 });
+      const body = await request.json() as { jobId?: unknown };
+      if (typeof body.jobId !== "string") return new Response("Invalid job", { status: 400 });
+      try { await env.CFLAG_RECOVERY_REPORT.run(body.jobId); return Response.json({ ok: true }); }
+      catch { return new Response("Report failed", { status: 503 }); }
     }
     if (env.CFLAG_TEST_FAULTS && url.pathname === "/__poc/report-test" && request.method === "POST") {
       const body = await request.json() as { action: string; id: string; token?: string; value?: number };
