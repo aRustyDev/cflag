@@ -209,6 +209,17 @@ export class ExperimentFacts extends DurableObject {
     return result;
   }
 
+  async testRetirementEvidence(runId: string): Promise<boolean> {
+    const env = this.env as RecoveryTestEnv;
+    if (!env.CFLAG_TEST_FAULTS || !env.CFLAG_RECOVERY_TEST_GATE || env.CFLAG_ENVIRONMENT !== "local") throw new Error("Recovery test unavailable");
+    return this.ctx.storage.transactionSync(() => {
+      const sql = this.ctx.storage.sql;
+      const marker = sql.exec<{ run_id: string }>("SELECT run_id FROM retired_run WHERE id = 1").toArray()[0];
+      if (!marker || marker.run_id !== runId) return false;
+      return ["facts", "run_contract", "final_receipt_gate", "lifecycle_gate", "lifecycle_gate_events", "enrollment_holds"].every(table => sql.exec(`SELECT 1 FROM ${table} LIMIT 1`).toArray().length === 0);
+    });
+  }
+
   async applyLifecycle(run: Run, action: LifecycleAction, revision: number, operationId: string): Promise<LifecycleGateReceipt | null> {
     if (!["pause", "resume", "stop", "rollback"].includes(action) || !Number.isSafeInteger(revision) || !operationId) return null;
     const result = this.ctx.storage.transactionSync(() => {

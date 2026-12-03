@@ -47,7 +47,7 @@ export const recoveryWorker = recoveryTestGate === "1" ? defineWorker({
   workersDev: false,
   previewUrls: false,
   exports: { RecoveryAdmission: exports.durableObject<undefined>({ storage: "sqlite" }) },
-  env: { CFLAG_RECOVERY_TEST_CONTROLS: bindings.json(true) },
+  env: { CFLAG_RECOVERY_TEST_CONTROLS: bindings.json(true), CFLAG_PROJECT: bindings.text(project), CFLAG_ENVIRONMENT: bindings.text(environment), CATALOG: catalog, FACTS: facts, FIXTURE_OPERATIONS: fixtureOperations },
 }) : null;
 
 export const apiWorker = defineWorker({

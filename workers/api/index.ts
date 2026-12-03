@@ -116,6 +116,16 @@ export class ExperimentCatalog extends SmokeStore {
     const after = await gate.status();
     return after.state === "held" && after.active === 0 && after.generation === generation ? inventory : null;
   }
+  async testRetirementEvidence(runId: string): Promise<boolean> {
+    const env = this.env as Env;
+    if (!env.CFLAG_TEST_FAULTS || !env.CFLAG_RECOVERY_TEST_GATE || env.CFLAG_ENVIRONMENT !== "local") throw new Error("Recovery test unavailable");
+    return this.ctx.storage.transactionSync(() => {
+      const sql = this.ctx.storage.sql;
+      return sql.exec("SELECT run_id FROM retention_tombstones WHERE run_id = ?", runId).toArray().length === 1 &&
+        sql.exec("SELECT id FROM runs WHERE id = ?", runId).toArray().length === 0 &&
+        sql.exec("SELECT run_id FROM retention_intents WHERE run_id = ?", runId).toArray().length === 0;
+    });
+  }
   private hasRole(actor: string, role: string): boolean {
     if (!(this.env as Env).CFLAG_AUTHORITY_ENABLED) return true;
     const grant = this.ctx.storage.sql.exec<{ roles: string }>("SELECT roles FROM authority_grants WHERE actor = ?", actor).toArray()[0];

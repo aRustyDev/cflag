@@ -110,6 +110,8 @@ try {
   // Local-only simulation: resolve the known unassigned fixture record after inspection.
   await ops("DELETE FROM operations WHERE id = 'unknown-op'");
   assert.equal(await gate("finish", { id: pending.operations[0].id }), false, "generic lease release must not clear uncertain retirement");
+  assert.equal(await gate("test-complete-retirement", { id: pending.operations[0].id, runId: run.runId }), false, "pending retirement lacks completed evidence");
+  assert.equal(await gate("test-complete-retirement", { id: pending.operations[0].id, runId: "wrong-run" }), false);
   assert.deepEqual(await gate("status"), { state: "draining", generation: 2, active: 1 });
   assert.equal(await gate("open", { generation: 2 }), false);
   assert.equal(await gate("test-checkpoint-start", { generation: 2, actor: "fixture", inventory: ["catalog"] }), null);
@@ -137,6 +139,22 @@ try {
   assert.deepEqual(await gate("hold"), { state: "draining", generation: 3, active: 1 });
   assert.equal(await gate("finish", { id: uncertainSuccess.operations[0].id }), false);
   assert.equal(await gate("open", { generation: 3 }), false);
+  const checkCompletion = () => gate("test-complete-retirement", { id: uncertainSuccess.operations[0].id, runId: run.runId });
+  await catalog(`UPDATE retention_tombstones SET run_id = 'other-run' WHERE run_id = '${run.runId}'`);
+  assert.equal(await checkCompletion(), false, "missing catalog tombstone must block completion");
+  await catalog(`UPDATE retention_tombstones SET run_id = '${run.runId}' WHERE run_id = 'other-run'`);
+  await facts(run.runId, "UPDATE retired_run SET run_id = 'other-run' WHERE id = 1");
+  assert.equal(await checkCompletion(), false, "mismatched fact tombstone must block completion");
+  await facts(run.runId, `UPDATE retired_run SET run_id = '${run.runId}' WHERE id = 1`);
+  await facts(run.runId, "INSERT INTO run_contract(id, contract) VALUES (1, '{}')");
+  assert.equal(await checkCompletion(), false, "resurrected fact state must block completion");
+  await facts(run.runId, "DELETE FROM run_contract WHERE id = 1");
+  await ops(`UPDATE retired_runs SET run_id = 'other-run' WHERE run_id = '${run.runId}'`);
+  assert.equal(await checkCompletion(), false, "missing fixture tombstone must block completion");
+  await ops(`UPDATE retired_runs SET run_id = '${run.runId}' WHERE run_id = 'other-run'`);
+  await ops("INSERT INTO operations(id,digest,record,effect) VALUES ('resurrected','x','{}',1)");
+  assert.equal(await checkCompletion(), false, "unassigned fixture state must block completion");
+  await ops("DELETE FROM operations WHERE id = 'resurrected'");
   // Again, tamper with disposable local state to continue; the implementation
   // has no authenticated reconciliation path for this uncertain outcome.
   await recovery(`DELETE FROM recovery_operations WHERE id = '${uncertainSuccess.operations[0].id}'`);

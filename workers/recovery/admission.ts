@@ -1,6 +1,19 @@
 import { DurableObject } from "cloudflare:workers";
 import type { AdmissionContext, AdmissionKind } from "../../packages/recovery-admission";
 import { TestRecoveryDecisions } from "./test-decisions";
+import type { ExperimentCatalog } from "../api";
+import type { ExperimentFacts } from "../api/facts";
+import type { FixtureOperations } from "../fixture/managed";
+import { scopedCatalogName, scopedFactsName, scopeName } from "../names";
+
+interface RetirementTestEnv {
+  CFLAG_RECOVERY_TEST_CONTROLS?: boolean;
+  CFLAG_PROJECT: string;
+  CFLAG_ENVIRONMENT: string;
+  CATALOG?: DurableObjectNamespace<ExperimentCatalog>;
+  FACTS?: DurableObjectNamespace<ExperimentFacts>;
+  FIXTURE_OPERATIONS?: DurableObjectNamespace<FixtureOperations>;
+}
 
 export type RecoveryAdmissionState = "open" | "draining" | "held";
 export type RecoveryAdmissionStatus = { state: RecoveryAdmissionState; generation: number; active: number };
@@ -265,7 +278,20 @@ export class RecoveryAdmission extends DurableObject {
 
   /** Local test caller may use this only after the retirement handler reports completion. */
   async testCompleteRetirement(id: string, runId: string): Promise<boolean> {
-    if (!(this.env as { CFLAG_RECOVERY_TEST_CONTROLS?: boolean }).CFLAG_RECOVERY_TEST_CONTROLS || !uuid.test(id) || !safeIdentifier.test(runId)) return false;
+    const env = this.env as RetirementTestEnv;
+    if (!env.CFLAG_RECOVERY_TEST_CONTROLS || env.CFLAG_ENVIRONMENT !== "local" || !env.CATALOG || !env.FACTS || !env.FIXTURE_OPERATIONS || !uuid.test(id) || !safeIdentifier.test(runId)) return false;
+    const current = this.ctx.storage.sql.exec<{ context: string | null }>("SELECT d.context FROM recovery_operation_details d JOIN recovery_operations o ON o.id = d.id WHERE o.id = ? AND o.kind = 'control'", id).toArray()[0];
+    if (!current?.context) return false;
+    const original: unknown = JSON.parse(current.context);
+    if (!validContext("control", original) || original.type !== "retirement" || original.runId !== runId) return false;
+    try {
+      const [catalog, facts, fixture] = await Promise.all([
+        env.CATALOG.getByName(scopedCatalogName(env.CFLAG_PROJECT, env.CFLAG_ENVIRONMENT)).testRetirementEvidence(runId),
+        env.FACTS.getByName(scopedFactsName(env.CFLAG_PROJECT, env.CFLAG_ENVIRONMENT, runId)).testRetirementEvidence(runId),
+        env.FIXTURE_OPERATIONS.getByName(scopeName(env.CFLAG_PROJECT, env.CFLAG_ENVIRONMENT)).testRetirementEvidence(runId),
+      ]);
+      if (!catalog || !facts || !fixture) return false;
+    } catch { return false; }
     const result = this.ctx.storage.transactionSync(() => {
       const row = this.ctx.storage.sql.exec<{ context: string | null }>("SELECT d.context FROM recovery_operation_details d JOIN recovery_operations o ON o.id = d.id WHERE o.id = ? AND o.kind = 'control'", id).toArray()[0];
       if (!row?.context) return false;

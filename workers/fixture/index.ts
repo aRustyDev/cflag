@@ -67,12 +67,13 @@ export default {
     if (env.CFLAG_TEST_FAULTS && env.CFLAG_RECOVERY_TEST_GATE && env.CFLAG_ENVIRONMENT === "local" && url.pathname === "/__poc/recovery-admission" && request.method === "POST") {
       if (!env.RECOVERY_GATE || !env.CFLAG_PROJECT) return new Response("Test binding unavailable", { status: 503 });
       const gate = env.RECOVERY_GATE.getByName("recovery/" + scopeName(env.CFLAG_PROJECT, env.CFLAG_ENVIRONMENT));
-      const body = await request.json() as { action: string; generation?: number; id?: string; jobId?: string; revision?: number; after?: string; afterEvidence?: number; limit?: number; context?: AdmissionContext; sequences?: number[]; actor?: string; checkpointId?: string; caseId?: string; cursor?: number; verdict?: "matched" | "missing" | "conflict"; manifest?: unknown; inventory?: unknown };
+      const body = await request.json() as { action: string; generation?: number; id?: string; jobId?: string; runId?: string; revision?: number; after?: string; afterEvidence?: number; limit?: number; context?: AdmissionContext; sequences?: number[]; actor?: string; checkpointId?: string; caseId?: string; cursor?: number; verdict?: "matched" | "missing" | "conflict"; manifest?: unknown; inventory?: unknown };
       if (body.action === "status") return Response.json(await gate.status());
       if (body.action === "hold") return Response.json(await gate.hold());
       if (body.action === "open") return Response.json(await gate.open(body.generation ?? -1));
       if (body.action === "begin") return Response.json(await gate.begin("capture", body.context));
       if (body.action === "finish" && typeof body.id === "string") return Response.json(await gate.finish(body.id));
+      if (body.action === "test-complete-retirement" && typeof body.id === "string" && typeof body.runId === "string") return Response.json(await gate.testCompleteRetirement(body.id, body.runId));
       if (body.action === "select-job" && typeof body.id === "string" && typeof body.jobId === "string") return Response.json(await gate.selectScheduledJob(body.id, body.jobId));
       if (body.action === "outstanding") return Response.json(await gate.outstanding(body.after, body.limit));
       if (body.action === "capture-evidence") return Response.json(await gate.captureEvidence(body.afterEvidence, body.limit));
