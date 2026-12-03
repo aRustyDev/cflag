@@ -70,12 +70,14 @@ try {
   assert.equal((await post("/gate/finish", { id: parked.id })).finished, false);
   assert.deepEqual(await post("/gate/status"), { state: "held", generation: 2, active: 0 });
   evidence.observations.draining = draining; await save();
-  evidence.checkpointStartedAtMs = Date.now();
-  const checkpoints = await post("/checkpoint");
-  assert(typeof checkpoints.catalog === "string" && checkpoints.catalog.length > 10);
-  assert(typeof checkpoints.facts === "string" && checkpoints.facts.length > 10);
-  const marker = await post("/decision/checkpoint", { generation: 2 });
+  const marker = await post("/decision/checkpoint-start", { generation: 2 });
   assert.equal(marker.evidenceCursor, 1);
+  assert.equal((await post("/gate/open", { generation: 2 })).opened, false, "checkpoint collection must keep the gate held");
+  await expectStatus("/gate/restart", 500);
+  assert.equal((await post("/gate/open", { generation: 2 })).opened, false, "an interrupted checkpoint must remain held");
+  const checkpoints = await post("/checkpoint", { generation: 2, id: marker.id });
+  assert.deepEqual(checkpoints, { sealed: true, names: ["catalog", "main"] });
+  evidence.checkpointStartedAtMs = marker.capturedAtMs;
   evidence.observations.syntheticCheckpointMarker = marker;
   evidence.observations.checkpoints = checkpoints; await save();
   assert.equal((await post("/gate/open", { generation: 2 })).opened, true);
@@ -89,14 +91,23 @@ try {
   evidence.restoreStartedAtMs = Date.now();
   evidence.testCheckpointAgeMs = evidence.restoreStartedAtMs - evidence.checkpointStartedAtMs;
   const started = performance.now();
-  assert.deepEqual(await post("/gate/hold"), { state: "held", generation: 3, active: 0 });
+  const recoveryLease = (await post("/gate/begin")).operation;
+  assert(recoveryLease?.id);
+  assert.deepEqual(await post("/gate/hold"), { state: "draining", generation: 3, active: 1 });
   await expectStatus("/later", 503);
+  await expectStatus("/gate/restart", 500);
+  assert.deepEqual(await post("/gate/status"), { state: "draining", generation: 3, active: 1 });
+  assert.equal((await post("/gate/finish", { id: recoveryLease.id })).finished, true);
+  assert.deepEqual(await post("/gate/status"), { state: "held", generation: 3, active: 0 });
   const recovery = await post("/decision/begin", { generation: 3, checkpointId: marker.id });
   assert.equal(recovery.endCursor, 2);
+  const recoveryStatus = await post("/decision/status", { caseId: recovery.id });
+  assert(Number.isSafeInteger(recoveryStatus.startedAtMs));
   assert.equal((await post("/gate/open", { generation: 3 })).opened, false);
-  evidence.observations.syntheticRecoveryCase = recovery; await save();
-  for (const [name, bookmark] of [["catalog", checkpoints.catalog], ["main", checkpoints.facts]]) {
-    const result = await post("/restore", { name, bookmark });
+  evidence.observations.syntheticRecoveryCase = { ...recovery, startedAtMs: recoveryStatus.startedAtMs }; await save();
+  await expectStatus("/restore", 400, { name: "main", bookmark: "substitute", generation: 3, caseId: recovery.id });
+  for (const name of ["catalog", "main"]) {
+    const result = await post("/restore", { name, generation: 3, caseId: recovery.id });
     assert(typeof result.undo === "string" && result.undo.length > 10);
     evidence.observations[`undo_${name}`] = result.undo; await save();
   }
