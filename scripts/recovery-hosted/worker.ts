@@ -65,7 +65,7 @@ async function append(env: Env, name: FactName, eventId: string) {
 async function route(request: Request, env: Env): Promise<Response> {
     if (request.method !== "POST") return new Response("not found", { status: 404 });
     const path = new URL(request.url).pathname;
-    const body = await request.json() as { name?: unknown; bookmark?: unknown; id?: unknown; generation?: unknown; after?: unknown; limit?: unknown; checkpointId?: unknown; caseId?: unknown; cursor?: unknown; testMissingEvidence?: unknown };
+    const body = await request.json() as { name?: unknown; kind?: unknown; bookmark?: unknown; id?: unknown; generation?: unknown; after?: unknown; limit?: unknown; checkpointId?: unknown; caseId?: unknown; cursor?: unknown; testMissingEvidence?: unknown };
     const c = catalog(env);
     const gate = env.GATE.getByName("rehearsal-barrier");
     if (path === "/gate/status") return Response.json(await gate.status());
@@ -76,6 +76,10 @@ async function route(request: Request, env: Env): Promise<Response> {
     if (path === "/gate/hold") return Response.json(await gate.hold());
     if (path === "/gate/open") return Response.json({ opened: typeof body.generation === "number" && await gate.open(body.generation) });
     if (path === "/gate/begin") return Response.json({ operation: await gate.begin("capture") });
+    if (path === "/gate/begin-kind") {
+      if (body.kind !== "control" && body.kind !== "capture" && body.kind !== "report") return new Response("invalid", { status: 400 });
+      return Response.json({ operation: await gate.begin(body.kind) });
+    }
     if (path === "/gate/finish") return Response.json({ finished: typeof body.id === "string" && await gate.finish(body.id) });
     if (path === "/gate/restart") { await gate.restart(); return new Response(null, { status: 204 }); }
     if (path === "/decision/checkpoint-start" && typeof body.generation === "number") return Response.json(await gate.testStartCheckpoint(body.generation, actor, ["catalog", "main"]));
