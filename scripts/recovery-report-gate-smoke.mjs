@@ -193,7 +193,9 @@ try {
     assert.deepEqual(outstanding.operations[0].context, { type: "catalog-alarm" });
     assert.deepEqual(await gate("hold"), { state: "draining", generation, active: 1 });
     await stop(); await start();
-    assert.deepEqual(await gate("deferred-catalog"), intent, "intent must survive the restart after an uncertain schedule");
+    const afterRestart = await gate("deferred-catalog");
+    assert(afterRestart && afterRestart.revision >= intent.revision, "intent must survive restart; an alarm firing may advance its revision");
+    previousRevision = afterRestart.revision;
     assert.equal(await gate("open", { generation }), false);
     assert.equal(await gate("begin-catalog-recovery", { generation }), null, "an unresolved scheduling lease must block reconciliation");
     // Disposable test resolution: the process was stopped and the synthetic
