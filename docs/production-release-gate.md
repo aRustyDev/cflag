@@ -25,6 +25,18 @@ The production app configuration binds only the named capture service; the admin
 
 Release record to fill before authorization: source commit; API/report/application immutable version IDs and hashes; confirmed account, project and environment identifiers; binding and migration versions; current and rollback versions; release owner and independent authorizer; rollout scope and checkpoints; links to test, recovery, alert and rollback evidence. The target account and hostnames are selected above; the other production release details remain unrecorded or unverified. Staging approval for a synthetic run does not authorize production release.
 
+## Staging capacity artifact record
+
+The capacity rehearsal built integrated source `cd9f8aca3278857222a22f0af7c61eca24e0ac1746d56c51f0ebdf9b775a4b5e` with Node 24.22.0 and lockfile SHA-256 `9346af24bac797994c365d8f95d3a320bd4d59c37e6c4e2786594fa2bd6a1f0b`. The following immutable staging versions served the workload at 100%; their downloaded main modules were rehashed against the retained local build. All declare compatibility date `2026-11-30` and no version URLs.
+
+| Staging Worker | Rehearsal version | Main module SHA-256 |
+| --- | --- | --- |
+| API | `6c950143-0693-4d27-ae23-62ffac79a4ba` | `2a52d405dfb081527e01593f2c4a9207cecf511800c1d4256d97523fac9a9580` |
+| Report | `8f055b22-5519-45e7-8634-3b1df73ccec9` | `44af8ce56b2cc75ead8e4c42a5e6ecd69befc7f290a9d178c611556167b778b5` |
+| Fixture | `46e77ad6-7841-43f9-8ffe-775d8aaa1b3e` | `bf762ab763e8381738e78315aad1e980f756bfc041343dbfbdead7b22d119abf` |
+
+The API and fixture had temporary run-scoped benchmark bindings; the report version reused the prior candidate. Retention and test faults were disabled. After the workload, staging was restored to the previously serving versions; see [configuration and preflight](https://github.com/aRustyDev/cflag/issues/30#issuecomment-7365208339), [restoration](https://github.com/aRustyDev/cflag/issues/30#issuecomment-7365454410), and [final reconciliation](https://github.com/aRustyDev/cflag/issues/30#issuecomment-7365794616). The hashes identify main modules, not complete configuration, secret values, runtime or production artifacts. Staging rehearsal does not qualify production bindings or authorize promotion.
+
 ## Measured envelope and limitations
 
 The retained [staging capacity evidence](staging-evidence.md) used source `7bb39af`, not the integrated candidate. On one staging fact Durable Object it acknowledged 100,000 unique facts for 50,000 synthetic subjects in 559.9 seconds (178.6 facts/s including replay and measurement). Single-event p50/p95/p99 was 140/276/297 ms; 50-event batches were 146/303/358 ms baseline and 291/341/472 ms during reporting. Five concurrent reports took 1.19–1.67 seconds and a final 100,000-fact report took 2.11 seconds. The fact database measured 27,750,400 bytes at that watermark. The API rejected 51-event batches and bodies over 64 KiB. These are observed results for the recorded workload and host, not a proven production limit or an integrated-candidate measurement.
