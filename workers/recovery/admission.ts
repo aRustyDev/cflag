@@ -99,13 +99,17 @@ export class RecoveryAdmission extends DurableObject {
     await this.ctx.storage.sync(); return result;
   }
 
-  async testMarkRestoreScheduled(caseId: string, generation: number, name: string, token: string, actor: string): Promise<boolean> {
-    const result = this.ctx.storage.transactionSync(() => this.heldForDecision(generation) && this.testDecisions().markRestoreScheduled(caseId, generation, name, token, actor));
+  async testMarkRestoreScheduled(caseId: string, generation: number, name: string, token: string, undo: string, actor: string): Promise<boolean> {
+    const result = this.ctx.storage.transactionSync(() => this.heldForDecision(generation) && this.testDecisions().markRestoreScheduled(caseId, generation, name, token, undo, actor));
     await this.ctx.storage.sync(); return result;
   }
 
   async testRestoreScheduled(caseId: string, generation: number, name: string): Promise<boolean> {
     return this.ctx.storage.transactionSync(() => this.heldForDecision(generation) && this.testDecisions().restoreScheduled(caseId, generation, name));
+  }
+
+  async testRestoreUndo(caseId: string, generation: number, name: string): Promise<string | null> {
+    return this.ctx.storage.transactionSync(() => this.heldForDecision(generation) ? this.testDecisions().restoreUndo(caseId, generation, name) : null);
   }
 
   async testVerifyRestore(caseId: string, generation: number, name: string, actor: string): Promise<boolean> {

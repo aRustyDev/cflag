@@ -46,6 +46,7 @@ export class TestRecoveryDecisions {
     sql.exec("CREATE TABLE IF NOT EXISTS recovery_test_cases (id TEXT PRIMARY KEY, generation INTEGER NOT NULL, checkpoint_id TEXT NOT NULL, started_at_ms INTEGER NOT NULL, end_cursor INTEGER NOT NULL, state TEXT NOT NULL, approved_by TEXT)");
     sql.exec("CREATE TABLE IF NOT EXISTS recovery_test_checks (case_id TEXT NOT NULL, cursor INTEGER NOT NULL, verdict TEXT NOT NULL, loss_accepted INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(case_id, cursor))");
     sql.exec("CREATE TABLE IF NOT EXISTS recovery_test_restores (case_id TEXT NOT NULL, name TEXT NOT NULL, state TEXT NOT NULL, token TEXT, PRIMARY KEY(case_id, name))");
+    sql.exec("CREATE TABLE IF NOT EXISTS recovery_test_restore_undo (case_id TEXT NOT NULL, name TEXT NOT NULL, bookmark TEXT NOT NULL, PRIMARY KEY(case_id, name))");
     sql.exec("CREATE TABLE IF NOT EXISTS recovery_test_expected (case_id TEXT NOT NULL, cursor INTEGER NOT NULL, operation_id TEXT NOT NULL, recorded_at_ms INTEGER NOT NULL, generation INTEGER NOT NULL, context TEXT NOT NULL, sequences TEXT NOT NULL, PRIMARY KEY(case_id, cursor))");
     sql.exec("CREATE TABLE IF NOT EXISTS recovery_test_audit (id INTEGER PRIMARY KEY AUTOINCREMENT, case_id TEXT, action TEXT NOT NULL, cursor INTEGER, actor TEXT NOT NULL, at_ms INTEGER NOT NULL)");
   }
@@ -87,8 +88,8 @@ export class TestRecoveryDecisions {
     const inventoryRow = this.storage.sql.exec<{ names: string }>("SELECT names FROM recovery_test_case_inventory WHERE case_id = ?", record.id).toArray()[0];
     const inventory = inventoryRow && this.parseInventory(inventoryRow.names);
     if (!inventory) return false;
-    const restores = this.storage.sql.exec<{ name: string; state: string }>("SELECT name, state FROM recovery_test_restores WHERE case_id = ?", record.id).toArray();
-    if (restores.length !== inventory.length || restores.some(row => row.state !== "verified" || !inventory.includes(row.name))) return false;
+    const restores = this.storage.sql.exec<{ name: string; state: string; bookmark: string | null }>("SELECT r.name, r.state, u.bookmark FROM recovery_test_restores r LEFT JOIN recovery_test_restore_undo u ON u.case_id = r.case_id AND u.name = r.name WHERE r.case_id = ?", record.id).toArray();
+    if (restores.length !== inventory.length || restores.some(row => row.state !== "verified" || !inventory.includes(row.name) || !row.bookmark || row.bookmark.length > 512)) return false;
     const checkpoint = this.checkpoint(record.checkpoint_id)!;
     const incomplete = this.storage.sql.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM recovery_test_expected x
       LEFT JOIN recovery_test_checks c ON c.case_id = x.case_id AND c.cursor = x.cursor
@@ -163,16 +164,22 @@ export class TestRecoveryDecisions {
     this.audit(caseId, `restore-start:${name}`, null, actor);
     return { token, bookmark: entry.bookmark };
   }
-  markRestoreScheduled(caseId: string, generation: number, name: string, token: string, actor: string): boolean {
-    if (!safeUuid(caseId) || !safeActor(name) || !safeUuid(token) || !safeActor(actor) || !this.recoveryManifest(caseId, generation)) return false;
+  markRestoreScheduled(caseId: string, generation: number, name: string, token: string, undo: string, actor: string): boolean {
+    if (!safeUuid(caseId) || !safeActor(name) || !safeUuid(token) || typeof undo !== "string" || undo.length < 1 || undo.length > 512 || !safeActor(actor) || !this.recoveryManifest(caseId, generation)) return false;
     const updated = this.storage.sql.exec("UPDATE recovery_test_restores SET state = 'scheduled' WHERE case_id = ? AND name = ? AND token = ? AND state = 'started'", caseId, name, token);
     if (!updated.rowsWritten) return false;
+    this.storage.sql.exec("INSERT INTO recovery_test_restore_undo(case_id, name, bookmark) VALUES (?, ?, ?)", caseId, name, undo);
     this.audit(caseId, `restore-scheduled:${name}`, null, actor);
     return true;
   }
   restoreScheduled(caseId: string, generation: number, name: string): boolean {
     return safeUuid(caseId) && safeActor(name) && !!this.recoveryManifest(caseId, generation) &&
-      this.storage.sql.exec("SELECT name FROM recovery_test_restores WHERE case_id = ? AND name = ? AND state = 'scheduled'", caseId, name).toArray().length === 1;
+      this.storage.sql.exec("SELECT r.name FROM recovery_test_restores r JOIN recovery_test_restore_undo u ON u.case_id = r.case_id AND u.name = r.name WHERE r.case_id = ? AND r.name = ? AND r.state = 'scheduled' AND length(u.bookmark) BETWEEN 1 AND 512", caseId, name).toArray().length === 1;
+  }
+  restoreUndo(caseId: string, generation: number, name: string): string | null {
+    if (!safeUuid(caseId) || !safeActor(name) || !this.recoveryManifest(caseId, generation)) return null;
+    const row = this.storage.sql.exec<{ bookmark: string }>("SELECT u.bookmark FROM recovery_test_restore_undo u JOIN recovery_test_restores r ON r.case_id = u.case_id AND r.name = u.name WHERE r.case_id = ? AND r.name = ? AND r.state IN ('scheduled', 'verified')", caseId, name).toArray()[0];
+    return row && row.bookmark.length >= 1 && row.bookmark.length <= 512 ? row.bookmark : null;
   }
   verifyRestore(caseId: string, generation: number, name: string, actor: string): boolean {
     if (!safeActor(actor) || !this.restoreScheduled(caseId, generation, name)) return false;
