@@ -47,6 +47,8 @@ export class RecoveryAdmission extends DurableObject {
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS recovery_operations (id TEXT PRIMARY KEY, kind TEXT NOT NULL)");
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS recovery_operation_details (id TEXT PRIMARY KEY, generation INTEGER NOT NULL, started_at_ms INTEGER NOT NULL, context TEXT)");
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS recovery_catalog_deferred (id INTEGER PRIMARY KEY CHECK(id = 1), revision INTEGER NOT NULL)");
+    ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS recovery_catalog_alarm_clock (id INTEGER PRIMARY KEY CHECK(id = 1), revision INTEGER NOT NULL)");
+    ctx.storage.sql.exec("INSERT OR IGNORE INTO recovery_catalog_alarm_clock(id, revision) SELECT 1, COALESCE(MAX(revision), 0) FROM recovery_catalog_deferred");
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS recovery_capture_evidence (cursor INTEGER PRIMARY KEY AUTOINCREMENT, operation_id TEXT NOT NULL UNIQUE, recorded_at_ms INTEGER NOT NULL, generation INTEGER NOT NULL, context TEXT NOT NULL, sequences TEXT NOT NULL)");
     if ((env as { CFLAG_RECOVERY_TEST_CONTROLS?: boolean }).CFLAG_RECOVERY_TEST_CONTROLS) new TestRecoveryDecisions(ctx.storage).prepare();
   }
@@ -193,12 +195,32 @@ export class RecoveryAdmission extends DurableObject {
     return { records, next: rows.length > limit ? records[records.length - 1].cursor : null };
   }
 
+  private markCatalogAlarmPending(): number {
+    const revision = this.ctx.storage.sql.exec<{ revision: number }>("UPDATE recovery_catalog_alarm_clock SET revision = revision + 1 WHERE id = 1 RETURNING revision").one().revision;
+    this.ctx.storage.sql.exec("INSERT INTO recovery_catalog_deferred(id, revision) VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET revision = excluded.revision", revision);
+    return revision;
+  }
+
+  /** Local test only: record a pending alarm before scheduling it. */
+  async testRecordCatalogAlarmIntent(id: string): Promise<number | null> {
+    if (!(this.env as { CFLAG_RECOVERY_TEST_CONTROLS?: boolean }).CFLAG_RECOVERY_TEST_CONTROLS || !uuid.test(id)) return null;
+    const result = this.ctx.storage.transactionSync(() => {
+      const row = this.ctx.storage.sql.exec<{ context: string | null }>("SELECT d.context FROM recovery_operation_details d JOIN recovery_operations o ON o.id = d.id WHERE o.id = ? AND o.kind = 'control'", id).toArray()[0];
+      if (!row?.context) return null;
+      const context: unknown = JSON.parse(row.context);
+      if (!validContext("control", context) || context.type !== "catalog-alarm") return null;
+      return this.markCatalogAlarmPending();
+    });
+    await this.ctx.storage.sync();
+    return result;
+  }
+
   /** Admit an alarm or durably record that its migration needs reconciliation. */
   async beginCatalogAlarm(): Promise<{ id: string; generation: number } | null> {
     const result = this.ctx.storage.transactionSync(() => {
       const current = this.statusSync();
       if (current.state !== "open") {
-        this.ctx.storage.sql.exec("INSERT INTO recovery_catalog_deferred(id, revision) VALUES (1, 1) ON CONFLICT(id) DO UPDATE SET revision = revision + 1");
+        this.markCatalogAlarmPending();
         return null;
       }
       const id = crypto.randomUUID();

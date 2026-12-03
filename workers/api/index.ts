@@ -96,11 +96,14 @@ export class ExperimentCatalog extends SmokeStore {
     const env = this.env as Env;
     if (!env.CFLAG_TEST_FAULTS || !env.CFLAG_RECOVERY_TEST_GATE || env.CFLAG_ENVIRONMENT !== "local" || !env.RECOVERY_GATE) throw new Error("Recovery test unavailable");
     const gate = env.RECOVERY_GATE.getByName("recovery/" + scopeName(env.CFLAG_PROJECT, env.CFLAG_ENVIRONMENT));
-    const result = await withAdmission(gate, "control", async () => {
-      if (this.initializeStorage() && await this.ctx.storage.getAlarm() === null) await this.ctx.storage.setAlarm(Date.now());
+    const result = await withAdmission(gate, "control", async lease => {
+      if (this.initializeStorage()) {
+        if (await gate.testRecordCatalogAlarmIntent(lease.id) === null) throw new Error("Recovery alarm intent unavailable");
+        if (await this.ctx.storage.getAlarm() === null) await this.ctx.storage.setAlarm(Date.now());
+      }
       await this.ctx.storage.sync();
       return true;
-    }, known => known);
+    }, known => known, { type: "catalog-alarm" });
     return result.admitted;
   }
   private hasRole(actor: string, role: string): boolean {
@@ -254,8 +257,14 @@ export class ExperimentCatalog extends SmokeStore {
     const gate = env.RECOVERY_GATE.getByName("recovery/" + scopeName(env.CFLAG_PROJECT, env.CFLAG_ENVIRONMENT));
     const lease = await gate.beginCatalogAlarm();
     if (!lease) return;
-    if (new Jobs(this.ctx.storage).migrateLegacyBatch()) await this.ctx.storage.setAlarm(Date.now() + 100);
+    const more = new Jobs(this.ctx.storage).migrateLegacyBatch();
+    if (more) {
+      if (await gate.testRecordCatalogAlarmIntent(lease.id) === null) throw new Error("Recovery alarm intent unavailable");
+      await this.ctx.storage.setAlarm(Date.now() + 100);
+    }
     await this.ctx.storage.sync();
+    // An already-queued older alarm can run after a newer schedule intent was
+    // recorded. Keep the marker until explicit held reconciliation.
     if (!await gate.finish(lease.id)) throw new Error("Recovery alarm lease was not released");
   }
 
@@ -263,14 +272,21 @@ export class ExperimentCatalog extends SmokeStore {
     const env = this.env as Env;
     if (!env.CFLAG_TEST_FAULTS || !env.CFLAG_RECOVERY_TEST_GATE || env.CFLAG_ENVIRONMENT !== "local" || !env.RECOVERY_GATE) throw new Error("Recovery test unavailable");
     const gate = env.RECOVERY_GATE.getByName("recovery/" + scopeName(env.CFLAG_PROJECT, env.CFLAG_ENVIRONMENT));
-    if (action === "arm") {
+    if (action === "arm" || action === "arm-fail-before" || action === "arm-fail-after") {
       if (!Number.isSafeInteger(value) || value < 100 || value > 60000) return false;
-      const result = await withAdmission(gate, "control", async () => { await this.ctx.storage.setAlarm(Date.now() + value); return true; }, known => known);
+      const result = await withAdmission(gate, "control", async lease => {
+        if (await gate.testRecordCatalogAlarmIntent(lease.id) === null) throw new Error("Recovery alarm intent unavailable");
+        if (action === "arm-fail-before") throw new Error("Injected failure before alarm scheduling");
+        await this.ctx.storage.setAlarm(Date.now() + value);
+        if (action === "arm-fail-after") throw new Error("Injected failure after alarm scheduling");
+        return true;
+      }, known => known, { type: "catalog-alarm" });
       return result.admitted;
     }
     if (action === "resume") {
       const recovery = await gate.beginCatalogRecovery(value);
       if (!recovery) return false;
+      await this.ctx.storage.deleteAlarm();
       while (new Jobs(this.ctx.storage).migrateLegacyBatch()) { /* local synthetic fixture only */ }
       await this.ctx.storage.sync();
       return gate.completeCatalogRecovery(recovery.id, recovery.revision);
