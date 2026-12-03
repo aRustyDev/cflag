@@ -98,13 +98,9 @@ for (const worker of [api, report, app]) {
   assert.equal(worker.observability.enabled, true);
   assert.equal(worker.observability.traces.enabled, true);
 }
-const scheduled = load({ CFLAG_PRODUCTION_SCHEDULER_ENABLED: "1" });
-assert.equal(scheduled.status, 0, scheduled.stderr);
-assert.equal(JSON.parse(scheduled.stdout).report.triggers.length, 1);
-const routed = load({ CFLAG_PRODUCTION_INGRESS_ENABLED: "1" });
-assert.equal(routed.status, 0, routed.stderr);
-assert.deepEqual(JSON.parse(routed.stdout).api.domains, [base.CFLAG_PRODUCTION_API_HOST]);
-assert.deepEqual(JSON.parse(routed.stdout).app.domains, [base.CFLAG_PRODUCTION_APP_HOST]);
+rejected({ CFLAG_PRODUCTION_SCHEDULER_ENABLED: "1" }, /Production release gate holds CFLAG_PRODUCTION_SCHEDULER_ENABLED/);
+rejected({ CFLAG_PRODUCTION_INGRESS_ENABLED: "1" }, /Production release gate holds CFLAG_PRODUCTION_INGRESS_ENABLED/);
+rejected({ CFLAG_PRODUCTION_SCHEDULER_ENABLED: "1", CFLAG_PRODUCTION_INGRESS_ENABLED: "1" }, /Production release gate holds/);
 const staging = load({ CFLAG_ENVIRONMENT: "staging", FLAGSHIP_APP_ID: base.CFLAG_STAGING_FLAGSHIP_APP_ID });
 assert.equal(staging.status, 0, staging.stderr);
 const stageConfig = JSON.parse(staging.stdout);
