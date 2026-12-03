@@ -135,6 +135,7 @@ try {
   await query("UPDATE report_jobs SET record = json_remove(record, '$.snapshotId') WHERE json_extract(record, '$.state') = 'complete'");
   const armed = await post("/__poc/recovery-migration", { action: "arm", value: 1500 });
   assert.equal(armed.status, 200, await armed.clone().text()); assert.equal(await armed.json(), true);
+  assert((await gate("deferred-catalog"))?.revision >= 1, "the alarm intent must exist before the alarm fires");
   assert.deepEqual(await gate("hold"), { state: "held", generation: 4, active: 0 });
   let deferred = null;
   for (let i = 0; i < 60 && !deferred; i++) { await delay(100); deferred = await gate("deferred-catalog"); }
@@ -169,9 +170,44 @@ try {
   for (let i = 0; i < 60 && !migrated.length; i++) { await delay(100); migrated = await query("SELECT name FROM report_migrations"); }
   assert.equal(migrated.length, 1, "an admitted alarm must resume migration");
   assert((await query("SELECT id FROM report_snapshots")).length > 0);
-  assert.equal(await gate("deferred-catalog"), null);
+  const normalIntent = await gate("deferred-catalog");
+  assert(normalIntent && normalIntent.revision > deferred.revision, "a fired alarm keeps its intent until held reconciliation");
   let normalStatus = await gate("status");
   for (let i = 0; normalStatus.active && i < 30; i++) { await delay(100); normalStatus = await gate("status"); }
   assert.deepEqual(normalStatus, { state: "open", generation: 4, active: 0 });
+  assert.deepEqual(await gate("hold"), { state: "held", generation: 5, active: 0 });
+  assert.equal(await gate("open", { generation: 5 }), false);
+  const normalReconcile = await post("/__poc/recovery-migration", { action: "resume", value: 5 });
+  assert.equal(normalReconcile.status, 200, await normalReconcile.clone().text()); assert.equal(await normalReconcile.json(), true);
+  assert.equal(await gate("deferred-catalog"), null);
+  assert.equal(await gate("open", { generation: 5 }), true);
+  let previousRevision = normalIntent.revision;
+  for (const [action, generation] of [["arm-fail-before", 6], ["arm-fail-after", 7]]) {
+    const failedArm = await post("/__poc/recovery-migration", { action, value: 3000 });
+    assert.equal(failedArm.status, 500, `${action} must fail the scheduling request`);
+    const intent = await gate("deferred-catalog");
+    assert(intent && intent.revision > previousRevision, "new alarm intents must use a monotonic revision");
+    previousRevision = intent.revision;
+    const outstanding = await gate("outstanding");
+    assert.equal(outstanding.operations.length, 1);
+    assert.deepEqual(outstanding.operations[0].context, { type: "catalog-alarm" });
+    assert.deepEqual(await gate("hold"), { state: "draining", generation, active: 1 });
+    await stop(); await start();
+    const afterRestart = await gate("deferred-catalog");
+    assert(afterRestart && afterRestart.revision >= intent.revision, "intent must survive restart; an alarm firing may advance its revision");
+    previousRevision = afterRestart.revision;
+    assert.equal(await gate("open", { generation }), false);
+    assert.equal(await gate("begin-catalog-recovery", { generation }), null, "an unresolved scheduling lease must block reconciliation");
+    // Disposable test resolution: the process was stopped and the synthetic
+    // interrupted handler can no longer be running. This is not production proof.
+    assert.equal(await gate("finish", { id: outstanding.operations[0].id }), true);
+    assert.equal(await gate("open", { generation }), false, "the recorded intent must still block reopening");
+    const reconcile = await post("/__poc/recovery-migration", { action: "resume", value: generation });
+    assert.equal(reconcile.status, 200, await reconcile.clone().text()); assert.equal(await reconcile.json(), true);
+    assert.equal(await gate("deferred-catalog"), null);
+    assert.equal(await gate("open", { generation }), true);
+    await delay(3500);
+    assert.equal(await gate("deferred-catalog"), null, "reconciliation must cancel any pending synthetic alarm");
+  }
   console.log("PASS local report admission, durable alarm deferral, guarded resume and restart");
 } finally { await stop(); await rm(root, { recursive: true, force: true }); }

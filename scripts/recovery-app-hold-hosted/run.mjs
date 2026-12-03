@@ -1,0 +1,36 @@
+import assert from "node:assert/strict";
+assert.equal(process.env.CFLAG_APP_HOLD_REHEARSAL, "1");
+const name = process.env.CFLAG_APP_HOLD_WORKER_NAME ?? "";
+assert.match(name, /^cflag-recovery-apphold-[a-f0-9]{12}$/);
+const url = new URL(process.env.CFLAG_APP_HOLD_BASE ?? "");
+assert.equal(url.protocol, "http:"); assert.equal(url.hostname, "127.0.0.1");
+assert(url.port && url.pathname === "/" && !url.search && !url.hash && !url.username && !url.password);
+const identity = await fetch(new URL("/__rehearsal_identity", url), { redirect: "error", signal: AbortSignal.timeout(10_000) });
+assert(identity.ok); assert.equal((await identity.json()).worker, name);
+async function post(path, body = {}, status = 200) {
+  const response = await fetch(new URL(path, url), { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body), redirect: "error", signal: AbortSignal.timeout(30_000) });
+  assert.equal(response.status, status, `${path}: unexpected status`);
+  if (status === 200) return response.json();
+  if (status === 503) assert.match(await response.text(), /Recovery hold/, `${path}: must be denied by the hold`);
+  return null;
+}
+assert.deepEqual(await post("/status"), { state: "held", generation: 0, active: 0 }, "only an unused synthetic fixture may be used");
+for (const path of ["/api", "/app", "/capture", "/report"]) await post(path, {}, 503);
+assert.equal((await post("/open", { generation: 0 })).opened, true);
+assert.equal((await post("/initialize")).initialized, true);
+assert.equal((await post("/report")).completed, true, "a synthetic absent report job must complete safely");
+assert.deepEqual(await post("/status"), { state: "open", generation: 0, active: 0 });
+const lease = (await post("/begin")).operation;
+assert(lease?.id);
+assert.deepEqual(await post("/hold"), { state: "draining", generation: 1, active: 1 });
+for (const path of ["/api", "/app", "/capture", "/report"]) await post(path, {}, 503);
+assert.equal((await post("/open", { generation: 1 })).opened, false);
+await post("/restart", {}, 500);
+assert.deepEqual(await post("/status"), { state: "draining", generation: 1, active: 1 });
+const outstanding = await post("/outstanding");
+assert.equal(outstanding.operations.length, 1); assert.equal(outstanding.operations[0].id, lease.id);
+assert.equal((await post("/open", { generation: 1 })).opened, false);
+assert.equal((await post("/finish", { id: lease.id })).finished, true);
+assert.deepEqual(await post("/status"), { state: "held", generation: 1, active: 0 });
+for (const path of ["/api", "/app", "/capture", "/report"]) await post(path, {}, 503);
+console.log(JSON.stringify({ result: "PASS", worker: name, finalState: "held", limitation: "Synthetic local-test profile and selected entry points only; no production hold, authorization, restore or recovery target qualification." }));
