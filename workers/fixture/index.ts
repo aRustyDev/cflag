@@ -74,6 +74,7 @@ export default {
       if (body.action === "begin") return Response.json(await gate.begin("capture", body.context));
       if (body.action === "finish" && typeof body.id === "string") return Response.json(await gate.finish(body.id));
       if (body.action === "test-complete-retirement" && typeof body.id === "string" && typeof body.runId === "string") return Response.json(await gate.testCompleteRetirement(body.id, body.runId));
+      if (body.action === "test-reconcile-retirement-retry" && typeof body.id === "string" && typeof body.runId === "string" && typeof body.generation === "number") return Response.json(await gate.testReconcileRetirementRetry(body.id, body.runId, body.generation));
       if (body.action === "select-job" && typeof body.id === "string" && typeof body.jobId === "string") return Response.json(await gate.selectScheduledJob(body.id, body.jobId));
       if (body.action === "outstanding") return Response.json(await gate.outstanding(body.after, body.limit));
       if (body.action === "capture-evidence") return Response.json(await gate.captureEvidence(body.afterEvidence, body.limit));

@@ -61,7 +61,11 @@ export class RecoveryAdmission extends DurableObject {
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS recovery_operations (id TEXT PRIMARY KEY, kind TEXT NOT NULL)");
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS recovery_operation_details (id TEXT PRIMARY KEY, generation INTEGER NOT NULL, started_at_ms INTEGER NOT NULL, context TEXT)");
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS recovery_catalog_deferred (id INTEGER PRIMARY KEY CHECK(id = 1), revision INTEGER NOT NULL)");
-    if ((env as { CFLAG_RECOVERY_TEST_CONTROLS?: boolean }).CFLAG_RECOVERY_TEST_CONTROLS) ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS recovery_retirement_retry (operation_id TEXT PRIMARY KEY, token TEXT NOT NULL)");
+    if ((env as { CFLAG_RECOVERY_TEST_CONTROLS?: boolean }).CFLAG_RECOVERY_TEST_CONTROLS) {
+      ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS recovery_retirement_retry (operation_id TEXT PRIMARY KEY, token TEXT NOT NULL)");
+      ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS recovery_retirement_returned (operation_id TEXT PRIMARY KEY)");
+      ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS recovery_retirement_retry_returned (operation_id TEXT PRIMARY KEY, token TEXT NOT NULL)");
+    }
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS recovery_capture_evidence (cursor INTEGER PRIMARY KEY AUTOINCREMENT, operation_id TEXT NOT NULL UNIQUE, recorded_at_ms INTEGER NOT NULL, generation INTEGER NOT NULL, context TEXT NOT NULL, sequences TEXT NOT NULL)");
     if ((env as { CFLAG_RECOVERY_TEST_CONTROLS?: boolean }).CFLAG_RECOVERY_TEST_CONTROLS) new TestRecoveryDecisions(ctx.storage).prepare();
   }
@@ -277,6 +281,22 @@ export class RecoveryAdmission extends DurableObject {
     return result;
   }
 
+  /** A local handler records that it returned before a held retry can begin. */
+  async testMarkRetirementReturned(id: string, runId: string): Promise<boolean> {
+    const env = this.env as RetirementTestEnv;
+    if (!env.CFLAG_RECOVERY_TEST_CONTROLS || env.CFLAG_ENVIRONMENT !== "local" || !uuid.test(id) || !safeIdentifier.test(runId)) return false;
+    const result = this.ctx.storage.transactionSync(() => {
+      const row = this.ctx.storage.sql.exec<{ context: string | null }>("SELECT d.context FROM recovery_operation_details d JOIN recovery_operations o ON o.id = d.id WHERE o.id = ? AND o.kind = 'control'", id).toArray()[0];
+      if (!row?.context) return false;
+      const context: unknown = JSON.parse(row.context);
+      if (!validContext("control", context) || context.type !== "retirement" || context.runId !== runId) return false;
+      this.ctx.storage.sql.exec("INSERT OR IGNORE INTO recovery_retirement_returned(operation_id) VALUES (?)", id);
+      return true;
+    });
+    await this.ctx.storage.sync();
+    return result;
+  }
+
   /** Claim one local retry without releasing the uncertain operation. A lost retry remains held. */
   async testBeginRetirementRetry(id: string, runId: string, generation: number): Promise<string | null> {
     const env = this.env as RetirementTestEnv;
@@ -287,13 +307,40 @@ export class RecoveryAdmission extends DurableObject {
       const row = this.ctx.storage.sql.exec<{ context: string | null }>("SELECT d.context FROM recovery_operation_details d JOIN recovery_operations o ON o.id = d.id WHERE o.id = ? AND o.kind = 'control'", id).toArray()[0];
       if (!row?.context) return null;
       const context: unknown = JSON.parse(row.context);
-      if (!validContext("control", context) || context.type !== "retirement" || context.runId !== runId || this.ctx.storage.sql.exec("SELECT operation_id FROM recovery_retirement_retry WHERE operation_id = ?", id).toArray().length) return null;
+      if (!validContext("control", context) || context.type !== "retirement" || context.runId !== runId || !this.ctx.storage.sql.exec("SELECT operation_id FROM recovery_retirement_returned WHERE operation_id = ?", id).toArray().length || this.ctx.storage.sql.exec("SELECT operation_id FROM recovery_retirement_retry WHERE operation_id = ?", id).toArray().length) return null;
       const token = crypto.randomUUID();
       this.ctx.storage.sql.exec("INSERT INTO recovery_retirement_retry(operation_id, token) VALUES (?, ?)", id, token);
       return token;
     });
     await this.ctx.storage.sync();
     return result;
+  }
+
+  /** Record only a retry whose handler returned a confirmed retirement response. */
+  async testMarkRetirementRetryReturned(id: string, token: string): Promise<boolean> {
+    const env = this.env as RetirementTestEnv;
+    if (!env.CFLAG_RECOVERY_TEST_CONTROLS || env.CFLAG_ENVIRONMENT !== "local" || !uuid.test(id) || !uuid.test(token)) return false;
+    const result = this.ctx.storage.transactionSync(() => {
+      const row = this.ctx.storage.sql.exec<{ token: string }>("SELECT token FROM recovery_retirement_retry WHERE operation_id = ?", id).toArray()[0];
+      if (!row || row.token !== token) return false;
+      this.ctx.storage.sql.exec("INSERT OR IGNORE INTO recovery_retirement_retry_returned(operation_id, token) VALUES (?, ?)", id, token);
+      return true;
+    });
+    await this.ctx.storage.sync();
+    return result;
+  }
+
+  /** Inspect a returned local retry after restart; evidence must still agree. */
+  async testReconcileRetirementRetry(id: string, runId: string, generation: number): Promise<boolean> {
+    const env = this.env as RetirementTestEnv;
+    if (!env.CFLAG_RECOVERY_TEST_CONTROLS || env.CFLAG_ENVIRONMENT !== "local" || !uuid.test(id) || !safeIdentifier.test(runId) || !Number.isSafeInteger(generation)) return false;
+    const token = this.ctx.storage.transactionSync(() => {
+      const state = this.statusSync();
+      if (state.state !== "draining" || state.generation !== generation || state.active !== 1) return null;
+      const row = this.ctx.storage.sql.exec<{ token: string }>("SELECT r.token FROM recovery_retirement_retry r JOIN recovery_retirement_retry_returned t ON t.operation_id = r.operation_id AND t.token = r.token WHERE r.operation_id = ?", id).toArray()[0];
+      return row?.token ?? null;
+    });
+    return token ? this.testCompleteRetirement(id, runId, token) : false;
   }
 
   /** Local test caller may use this only after the retirement handler reports completion. */
@@ -318,7 +365,11 @@ export class RecoveryAdmission extends DurableObject {
       const context: unknown = JSON.parse(row.context);
       if (!validContext("control", context) || context.type !== "retirement" || context.runId !== runId) return false;
       const retry = this.ctx.storage.sql.exec<{ token: string }>("SELECT token FROM recovery_retirement_retry WHERE operation_id = ?", id).toArray()[0];
-      if (retry ? retry.token !== retryToken : retryToken !== undefined) return false;
+      if (retry) {
+        if (retry.token !== retryToken || !this.ctx.storage.sql.exec("SELECT operation_id FROM recovery_retirement_retry_returned WHERE operation_id = ? AND token = ?", id, retryToken).toArray().length) return false;
+      } else if (retryToken !== undefined) return false;
+      this.ctx.storage.sql.exec("DELETE FROM recovery_retirement_retry_returned WHERE operation_id = ?", id);
+      this.ctx.storage.sql.exec("DELETE FROM recovery_retirement_returned WHERE operation_id = ?", id);
       this.ctx.storage.sql.exec("DELETE FROM recovery_retirement_retry WHERE operation_id = ?", id);
       this.ctx.storage.sql.exec("DELETE FROM recovery_operations WHERE id = ?", id);
       this.ctx.storage.sql.exec("DELETE FROM recovery_operation_details WHERE id = ?", id);

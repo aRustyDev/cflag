@@ -122,17 +122,43 @@ try {
   assert.equal((await req(`/v1/runs/${run.runId}/retention`, "POST", attest, "retire", { ...retryHeaders, "X-Cflag-Test-Recovery-Generation": "1" })).status, 409, "stale hold must not claim the retry");
   assert.equal((await req(`/v1/runs/wrong-run/retention`, "POST", attest, "retire", retryHeaders)).status, 409, "retry must match the held run");
   assert.equal((await req(`/v1/runs/${run.runId}/retention`, "POST", attest, "retire")).status, 503, "ordinary retirement must stay blocked");
-  const loseRetry = process.env.CFLAG_RECOVERY_RETRY_LOST === "1";
-  const retried = await req(`/v1/runs/${run.runId}/retention`, "POST", attest, "retire", { ...retryHeaders, ...(loseRetry ? { "X-Cflag-Test-Fault": "recovery-lost-admin-result" } : {}) });
-  if (loseRetry) {
-    assert.equal(retried.status, 500);
+  await recovery(`DELETE FROM recovery_retirement_returned WHERE operation_id = '${pending.operations[0].id}'`);
+  assert.equal((await req(`/v1/runs/${run.runId}/retention`, "POST", attest, "retire", retryHeaders)).status, 409, "an original handler without a returned marker cannot be retried");
+  await recovery(`INSERT INTO recovery_retirement_returned(operation_id) VALUES ('${pending.operations[0].id}')`);
+  const retryFault = process.env.CFLAG_RECOVERY_RETRY_FAULT ?? "";
+  assert(["", "before", "after", "missing-intent"].includes(retryFault));
+  if (retryFault === "missing-intent") await catalog(`UPDATE retention_intents SET run_id = 'missing-run' WHERE run_id = '${run.runId}'`);
+  const faultHeader = retryFault === "before" ? "recovery-retry-before-handler" : retryFault === "after" ? "recovery-lost-admin-result" : null;
+  const retried = await req(`/v1/runs/${run.runId}/retention`, "POST", attest, "retire", { ...retryHeaders, ...(faultHeader ? { "X-Cflag-Test-Fault": faultHeader } : {}) });
+  if (retryFault) {
+    assert.equal(retried.status, retryFault === "missing-intent" ? 409 : 500);
+    if (retryFault === "missing-intent") {
+      assert.equal((await facts(run.runId, "SELECT * FROM facts")).length, 1, "a missing intent must not start retirement");
+      assert.equal((await catalog(`SELECT run_id FROM retention_tombstones WHERE run_id = '${run.runId}'`)).length, 0);
+    }
     assert.deepEqual(await gate("status"), { state: "draining", generation: 2, active: 1 });
     assert.equal(await gate("test-complete-retirement", { id: pending.operations[0].id, runId: run.runId }), false, "a claimed retry cannot be released without its token");
     await stop(); await start();
     assert.equal((await req(`/v1/runs/${run.runId}/retention`, "POST", attest, "retire", retryHeaders)).status, 409, "uncertain retry remains claimed after restart");
     assert.equal(await gate("open", { generation: 2 }), false);
     assert.equal(await gate("test-checkpoint-start", { generation: 2, actor: "fixture", inventory: ["catalog"] }), null);
-    console.log("PASS lost local retirement retry remains held across restart");
+    const reconcile = (generation = 2, runId = run.runId) => gate("test-reconcile-retirement-retry", { id: pending.operations[0].id, runId, generation });
+    assert.equal(await reconcile(1), false, "stale recovery cannot reconcile");
+    assert.equal(await reconcile(2, "wrong-run"), false, "wrong run cannot reconcile");
+    if (retryFault === "before" || retryFault === "missing-intent") {
+      assert.equal(await reconcile(), false, "a retry without a returned marker remains held");
+      assert.deepEqual(await gate("status"), { state: "draining", generation: 2, active: 1 });
+      console.log("PASS interrupted local retirement retry remains held across restart");
+    } else {
+      await facts(run.runId, "INSERT INTO run_contract(id, contract) VALUES (1, '{}')");
+      assert.equal(await reconcile(), false, "inconsistent fact evidence must block reconciliation");
+      await facts(run.runId, "DELETE FROM run_contract WHERE id = 1");
+      const results = await Promise.all([reconcile(), reconcile()]);
+      assert.deepEqual(results.sort(), [false, true], "only one concurrent reconciliation releases the lease");
+      assert.equal(await reconcile(), false, "reconciliation is not repeated");
+      assert.deepEqual(await gate("status"), { state: "held", generation: 2, active: 0 });
+      console.log("PASS returned local retirement retry reconciles after restart");
+    }
   } else {
     assert.deepEqual(await checked(retried), { status: "retired" });
     assert.deepEqual(await gate("status"), { state: "held", generation: 2, active: 0 });

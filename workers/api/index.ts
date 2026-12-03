@@ -116,6 +116,17 @@ export class ExperimentCatalog extends SmokeStore {
     const after = await gate.status();
     return after.state === "held" && after.active === 0 && after.generation === generation ? inventory : null;
   }
+  async testPendingRetirement(runId: string): Promise<boolean> {
+    const env = this.env as Env;
+    if (!env.CFLAG_TEST_FAULTS || !env.CFLAG_RECOVERY_TEST_GATE || env.CFLAG_ENVIRONMENT !== "local") throw new Error("Recovery test unavailable");
+    return this.ctx.storage.transactionSync(() => {
+      const sql = this.ctx.storage.sql;
+      return sql.exec("SELECT run_id FROM retention_intents WHERE run_id = ?", runId).toArray().length === 1 &&
+        sql.exec("SELECT id FROM runs WHERE id = ?", runId).toArray().length === 0 &&
+        sql.exec("SELECT run_id FROM retention_tombstones WHERE run_id = ?", runId).toArray().length === 0;
+    });
+  }
+
   async testRetirementEvidence(runId: string): Promise<boolean> {
     const env = this.env as Env;
     if (!env.CFLAG_TEST_FAULTS || !env.CFLAG_RECOVERY_TEST_GATE || env.CFLAG_ENVIRONMENT !== "local") throw new Error("Recovery test unavailable");
@@ -642,17 +653,24 @@ export default {
         const generation = Number(request.headers.get("X-Cflag-Test-Recovery-Generation"));
         const retryToken = await gate.testBeginRetirementRetry(retryId, runId, generation);
         if (!retryToken) return new Response("Recovery retry unavailable", { status: 409 });
+        const catalog = env.CATALOG.getByName(scopedCatalogName(env.CFLAG_PROJECT, env.CFLAG_ENVIRONMENT));
+        if (!await catalog.testPendingRetirement(runId)) return new Response("Recovery retry has no pending retirement", { status: 409 });
+        if (request.headers.get("X-Cflag-Test-Fault") === "recovery-retry-before-handler") throw new Error("Injected interruption before retirement retry");
         const response = await handleAdmin(request, env, ctx);
-        if (request.headers.get("X-Cflag-Test-Fault") === "recovery-lost-admin-result") throw new Error("Injected uncertain admin result");
         if (response.status === 200) {
           const body = await response.clone().json() as { status?: unknown };
-          if (body.status === "retired" && !await gate.testCompleteRetirement(retryId, runId, retryToken)) throw new Error("Retirement completion was not recorded");
+          if (body.status === "retired") {
+            if (!await gate.testMarkRetirementRetryReturned(retryId, retryToken)) throw new Error("Retry return was not recorded");
+            if (request.headers.get("X-Cflag-Test-Fault") === "recovery-lost-admin-result") throw new Error("Injected uncertain admin result");
+            if (!await gate.testCompleteRetirement(retryId, runId, retryToken)) throw new Error("Retirement completion was not recorded");
+          }
         }
         return response;
       }
       const lease = await gate.begin("control", { type: "retirement", runId });
       if (!lease) return new Response("Recovery hold", { status: 503 });
       const response = await handleAdmin(request, env, ctx);
+      if (!await gate.testMarkRetirementReturned(lease.id, runId)) throw new Error("Retirement return was not recorded");
       if (env.CFLAG_TEST_FAULTS && env.CFLAG_ENVIRONMENT === "local" && request.headers.get("X-Cflag-Test-Fault") === "recovery-lost-admin-result") throw new Error("Injected uncertain admin result");
       if (response.status === 200) {
         const body = await response.clone().json() as { status?: unknown };
