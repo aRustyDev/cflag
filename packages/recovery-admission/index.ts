@@ -5,6 +5,7 @@ export type AdmissionContext =
   | { type: "capture"; runId: string; producerId: string; events?: CaptureFingerprint[] }
   | { type: "report-job"; jobId: string }
   | { type: "report-schedule"; scheduledAtMs: number; jobId?: string }
+  | { type: "retirement"; runId: string }
   | { type: "catalog-alarm" | "catalog-recovery" };
 
 /** This fingerprint is pseudonymous, not a privacy or authorization boundary. */

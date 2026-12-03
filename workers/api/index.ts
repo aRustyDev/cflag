@@ -623,6 +623,20 @@ export default {
     if (!env.CFLAG_RECOVERY_TEST_GATE) return handleAdmin(request, env, ctx);
     if (!env.RECOVERY_GATE) return new Response("Recovery admission unavailable", { status: 503 });
     const gate = env.RECOVERY_GATE.getByName("recovery/" + scopeName(env.CFLAG_PROJECT, env.CFLAG_ENVIRONMENT));
+    const retirement = request.method === "POST" ? /^\/v1\/runs\/([^/]+)\/retention$/.exec(new URL(request.url).pathname) : null;
+    if (retirement) {
+      const runId = retirement[1];
+      if (!/^[A-Za-z0-9_.:-]{1,128}$/.test(runId)) return new Response("Invalid run", { status: 400 });
+      const lease = await gate.begin("control", { type: "retirement", runId });
+      if (!lease) return new Response("Recovery hold", { status: 503 });
+      const response = await handleAdmin(request, env, ctx);
+      if (env.CFLAG_TEST_FAULTS && env.CFLAG_ENVIRONMENT === "local" && request.headers.get("X-Cflag-Test-Fault") === "recovery-lost-admin-result") throw new Error("Injected uncertain admin result");
+      if (response.status === 200) {
+        const body = await response.clone().json() as { status?: unknown };
+        if (body.status === "retired" && !await gate.testCompleteRetirement(lease.id, runId)) throw new Error("Retirement completion was not recorded");
+      }
+      return response;
+    }
     const result = await withAdmission(gate, "control", async () => {
       const response = await handleAdmin(request, env, ctx);
       if (env.CFLAG_TEST_FAULTS && env.CFLAG_ENVIRONMENT === "local" && request.headers.get("X-Cflag-Test-Fault") === "recovery-lost-admin-result") throw new Error("Injected uncertain admin result");
