@@ -1,0 +1,96 @@
+import { ExperimentCatalog } from "../../workers/api/index";
+import { ExperimentFacts, hashFacts, type Fact, type RunContract } from "../../workers/api/facts";
+import type { DraftRun } from "../../workers/api/admin";
+
+// These subclasses belong only to this isolated rehearsal Worker. They are not
+// exported by the application Worker or bound to existing staging namespaces.
+export class RecoveryCatalog extends ExperimentCatalog {
+  async bookmark() { await this.ctx.storage.sync(); return this.ctx.storage.getCurrentBookmark(); }
+  async scheduleRestore(bookmark: string) { return this.ctx.storage.onNextSessionRestoreBookmark(bookmark); }
+  async restart() { this.ctx.abort("recovery rehearsal restart"); }
+}
+export class RecoveryFacts extends ExperimentFacts {
+  async bookmark() { await this.ctx.storage.sync(); return this.ctx.storage.getCurrentBookmark(); }
+  async scheduleRestore(bookmark: string) { return this.ctx.storage.onNextSessionRestoreBookmark(bookmark); }
+  async restart() { this.ctx.abort("recovery rehearsal restart"); }
+}
+
+type Env = { CATALOG: DurableObjectNamespace<RecoveryCatalog>; FACTS: DurableObjectNamespace<RecoveryFacts> };
+const runId = "rehearsal-run";
+const actor = "rehearsal-operator";
+const producer = "rehearsal-producer";
+const names = ["main", "adjacent"] as const;
+type FactName = typeof names[number];
+const fixed = (value: unknown): value is FactName => names.some(name => name === value);
+const catalog = (env: Env) => env.CATALOG.getByName("rehearsal-catalog");
+const facts = (env: Env, name: FactName) => env.FACTS.getByName(`rehearsal-${name}`);
+
+async function contract(env: Env): Promise<RunContract> {
+  const run = await catalog(env).getDraft(runId);
+  if (!run) throw new Error("rehearsal not seeded");
+  return { runId, project: run.project, environment: run.environment, policyRevision: run.revision,
+    startsAtMs: run.startsAtMs, endsAtMs: run.endsAtMs, conversionEvent: run.conversionEvent,
+    attributionMs: run.attributionMs, deliveryGraceMs: run.deliveryGraceMs };
+}
+async function append(env: Env, name: FactName, eventId: string) {
+  if (!/^(baseline|later|adjacent)$/.test(eventId)) throw new Error("invalid synthetic event");
+  const run = await contract(env);
+  const fact: Fact = { schemaVersion: 1, eventId, occurredAtMs: run.startsAtMs + 1,
+    subjectKey: `synthetic-${eventId}`, policyRevision: run.policyRevision, kind: "exposure", arm: "control" };
+  return facts(env, name).append(run, await hashFacts([fact]), false, producer);
+}
+
+export default {
+  async fetch(request: Request, env: Env): Promise<Response> {
+    if (request.method !== "POST") return new Response("not found", { status: 404 });
+    const path = new URL(request.url).pathname;
+    const body = await request.json() as { name?: unknown; bookmark?: unknown };
+    const c = catalog(env);
+    if (path === "/seed") {
+      const now = Date.now();
+      const run: DraftRun = { runId, project: "cflag", environment: "recovery-rehearsal", revision: 1,
+        flagKey: "recovery-rehearsal", startsAtMs: now - 60_000, endsAtMs: now + 3_600_000,
+        outcomesEndAtMs: now + 3_660_000, finalizeAtMs: now + 3_720_000, coveragePct: 100,
+        conversionEvent: "synthetic-conversion", attributionMs: 60_000, deliveryGraceMs: 60_000,
+        minMaturePerArm: 1, publicationState: "confirmed", ledgerInitialized: true,
+        desiredPolicy: { digest: "synthetic-policy", appId: "synthetic-app" },
+        confirmedPolicy: { digest: "synthetic-policy", appId: "synthetic-app" } };
+      if (await c.getDraft(runId)) return Response.json({ error: "not_empty" }, { status: 409 });
+      if (await c.setGrant("rehearsal-admin", actor, ["operator"], "grant") !== 200) throw new Error("grant failed");
+      const created = await c.createDraft(actor, "create", "synthetic-request", run);
+      if (created.status !== 201) throw new Error("draft failed");
+      const runContract = await contract(env);
+      if (!await facts(env, "main").initialize(runContract) || !await facts(env, "adjacent").initialize(runContract)) throw new Error("fact init failed");
+      const baseline = await append(env, "main", "baseline");
+      const adjacent = await append(env, "adjacent", "adjacent");
+      if (!baseline.ok || !adjacent.ok) throw new Error("synthetic append failed");
+      const submitted = await c.submitReport(runId, actor, "report");
+      if (submitted.status !== 202 || !submitted.job) throw new Error("report submit failed");
+      const job = await c.claimReport(submitted.job.jobId);
+      if (!job?.leaseToken) throw new Error("report claim failed");
+      const watermark = await facts(env, "main").watermark(false);
+      const aggregate = await facts(env, "main").aggregate(job.asOfMs, watermark);
+      if (!await c.updateReport(job.jobId, job.leaseToken, "watermark", watermark) ||
+          !await c.updateReport(job.jobId, job.leaseToken, "complete", aggregate)) throw new Error("report completion failed");
+      return Response.json({ run, baseline, adjacent, report: await c.latestReport(runId) });
+    }
+    if (path === "/checkpoint") return Response.json({ catalog: await c.bookmark(), facts: await facts(env, "main").bookmark() });
+    if (path === "/later") return Response.json({ receipt: await append(env, "main", "later"), revoked: await c.setGrant("rehearsal-admin", actor, [], "revoke") });
+    if (path === "/read") return Response.json({ run: await c.getDraft(runId), authorized: await c.authorized(actor, "operator"), main: await facts(env, "main").benchmarkStats(), adjacent: await facts(env, "adjacent").benchmarkStats(), report: await c.latestReport(runId) });
+    if (path === "/replay") return Response.json({ receipt: await append(env, "main", "baseline") });
+    if (path === "/restore") {
+      if (typeof body.bookmark !== "string" || body.bookmark.length > 512) return new Response("invalid", { status: 400 });
+      if (body.name === "catalog") return Response.json({ undo: await c.scheduleRestore(body.bookmark) });
+      if (body.name === "main") return Response.json({ undo: await facts(env, "main").scheduleRestore(body.bookmark) });
+      return new Response("invalid", { status: 400 });
+    }
+    if (path === "/restart") {
+      if (body.name === "catalog") await c.restart();
+      else if (fixed(body.name) && body.name === "main") await facts(env, "main").restart();
+      else return new Response("invalid", { status: 400 });
+      return Response.json({ restarted: true });
+    }
+    if (path === "/reconcile-authority") return Response.json({ status: await c.setGrant("rehearsal-admin", actor, [], "reconcile") });
+    return new Response("not found", { status: 404 });
+  },
+};
