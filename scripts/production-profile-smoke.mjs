@@ -53,12 +53,18 @@ rejected({ CFLAG_PRODUCERS: JSON.stringify(["fixture-second"]) }, /Invalid produ
 rejected({ CFLAG_MANAGED_RUN: JSON.stringify({ project: "example", environment: "staging" }) }, /managed run scope/);
 rejected({ CFLAG_PRODUCTION_SCHEDULER_ENABLED: "yes" }, /Invalid production setting/);
 rejected({ CFLAG_PRODUCTION_INGRESS_ENABLED: "yes" }, /Invalid production setting/);
+rejected({ CFLAG_RECOVERY_TEST_GATE: "1", CFLAG_TEST_FAULTS: "1" }, /Recovery test gate requires local test faults/);
+rejected({ CFLAG_ENVIRONMENT: "staging", FLAGSHIP_APP_ID: base.CFLAG_STAGING_FLAGSHIP_APP_ID, CFLAG_RECOVERY_TEST_GATE: "1", CFLAG_TEST_FAULTS: "1" }, /Recovery test gate requires local test faults/);
+rejected({ CFLAG_ENVIRONMENT: "local", CFLAG_RECOVERY_TEST_GATE: "1" }, /Recovery test gate requires local test faults/);
+rejected({ CFLAG_ENVIRONMENT: "local", CFLAG_RECOVERY_TEST_GATE: "yes", CFLAG_TEST_FAULTS: "1" }, /Recovery test gate requires local test faults/);
 
 const good = load();
 assert.equal(good.status, 0, good.stderr);
 const { api, report, app } = JSON.parse(good.stdout);
 assert.deepEqual([api.name, report.name, app.name], [base.CFLAG_PRODUCTION_API_WORKER, base.CFLAG_PRODUCTION_REPORT_WORKER, base.CFLAG_PRODUCTION_APP_WORKER]);
 assert.equal(api.domains, undefined);
+assert.equal(api.env.RECOVERY_GATE, undefined);
+assert.equal(app.env.RECOVERY_GATE, undefined);
 assert.equal(app.domains, undefined);
 assert.equal(api.env.CATALOG.worker, api.name);
 assert.equal(api.env.FACTS.worker, api.name);
@@ -88,6 +94,7 @@ assert.deepEqual(JSON.parse(routed.stdout).app.domains, [base.CFLAG_PRODUCTION_A
 const staging = load({ CFLAG_ENVIRONMENT: "staging", FLAGSHIP_APP_ID: base.CFLAG_STAGING_FLAGSHIP_APP_ID });
 assert.equal(staging.status, 0, staging.stderr);
 const stageConfig = JSON.parse(staging.stdout);
+assert.equal(stageConfig.api.env.RECOVERY_GATE, undefined);
 assert.deepEqual([stageConfig.api.name, stageConfig.report.name, stageConfig.app.name], ["cflag-staging-api", "cflag-staging-report", "cflag-staging-fixture"]);
 assert.equal(stageConfig.report.triggers.length, 1);
 for (const binding of ["CFLAG_ADMIN", "CFLAG_CAPTURE_SECOND", "CFLAG_CAPTURE_UNAUTHORIZED"]) assert.equal(stageConfig.app.env[binding].type, "worker");
