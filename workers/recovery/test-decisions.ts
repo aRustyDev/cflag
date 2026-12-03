@@ -45,6 +45,7 @@ export class TestRecoveryDecisions {
     sql.exec("CREATE TABLE IF NOT EXISTS recovery_test_case_manifests (case_id TEXT PRIMARY KEY, manifest TEXT NOT NULL, checkpoint_generation INTEGER NOT NULL, captured_at_ms INTEGER NOT NULL, evidence_cursor INTEGER NOT NULL)");
     sql.exec("CREATE TABLE IF NOT EXISTS recovery_test_cases (id TEXT PRIMARY KEY, generation INTEGER NOT NULL, checkpoint_id TEXT NOT NULL, started_at_ms INTEGER NOT NULL, end_cursor INTEGER NOT NULL, state TEXT NOT NULL, approved_by TEXT)");
     sql.exec("CREATE TABLE IF NOT EXISTS recovery_test_checks (case_id TEXT NOT NULL, cursor INTEGER NOT NULL, verdict TEXT NOT NULL, loss_accepted INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(case_id, cursor))");
+    sql.exec("CREATE TABLE IF NOT EXISTS recovery_test_restores (case_id TEXT NOT NULL, name TEXT NOT NULL, state TEXT NOT NULL, token TEXT, PRIMARY KEY(case_id, name))");
     sql.exec("CREATE TABLE IF NOT EXISTS recovery_test_expected (case_id TEXT NOT NULL, cursor INTEGER NOT NULL, operation_id TEXT NOT NULL, recorded_at_ms INTEGER NOT NULL, generation INTEGER NOT NULL, context TEXT NOT NULL, sequences TEXT NOT NULL, PRIMARY KEY(case_id, cursor))");
     sql.exec("CREATE TABLE IF NOT EXISTS recovery_test_audit (id INTEGER PRIMARY KEY AUTOINCREMENT, case_id TEXT, action TEXT NOT NULL, cursor INTEGER, actor TEXT NOT NULL, at_ms INTEGER NOT NULL)");
   }
@@ -83,6 +84,11 @@ export class TestRecoveryDecisions {
   }
   private ready(record: CaseRow, now: number): boolean {
     if (!this.checkpointValid(record, now) || !this.evidenceUnchanged(record)) return false;
+    const inventoryRow = this.storage.sql.exec<{ names: string }>("SELECT names FROM recovery_test_case_inventory WHERE case_id = ?", record.id).toArray()[0];
+    const inventory = inventoryRow && this.parseInventory(inventoryRow.names);
+    if (!inventory) return false;
+    const restores = this.storage.sql.exec<{ name: string; state: string }>("SELECT name, state FROM recovery_test_restores WHERE case_id = ?", record.id).toArray();
+    if (restores.length !== inventory.length || restores.some(row => row.state !== "verified" || !inventory.includes(row.name))) return false;
     const checkpoint = this.checkpoint(record.checkpoint_id)!;
     const incomplete = this.storage.sql.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM recovery_test_expected x
       LEFT JOIN recovery_test_checks c ON c.case_id = x.case_id AND c.cursor = x.cursor
@@ -141,9 +147,39 @@ export class TestRecoveryDecisions {
     this.storage.sql.exec("INSERT INTO recovery_test_cases(id, generation, checkpoint_id, started_at_ms, end_cursor, state) VALUES (?, ?, ?, ?, ?, 'reconciling')", id, generation, checkpointId, holdStartedAtMs, endCursor);
     this.storage.sql.exec("INSERT INTO recovery_test_case_manifests(case_id, manifest, checkpoint_generation, captured_at_ms, evidence_cursor) VALUES (?, ?, ?, ?, ?)", id, manifest.manifest, checkpoint.generation, checkpoint.captured_at_ms, checkpoint.evidence_cursor);
     this.storage.sql.exec("INSERT INTO recovery_test_case_inventory(case_id, names) VALUES (?, ?)", id, inventory.names);
+    for (const name of names) this.storage.sql.exec("INSERT INTO recovery_test_restores(case_id, name, state) VALUES (?, ?, 'pending')", id, name);
     this.storage.sql.exec("INSERT INTO recovery_test_expected(case_id, cursor, operation_id, recorded_at_ms, generation, context, sequences) SELECT ?, cursor, operation_id, recorded_at_ms, generation, context, sequences FROM recovery_capture_evidence WHERE cursor <= ?", id, endCursor);
     this.audit(id, "begin", null, actor);
     return { id, endCursor };
+  }
+  claimRestore(caseId: string, generation: number, name: string, actor: string): { token: string; bookmark: string } | null {
+    if (!safeUuid(caseId) || !safeActor(name) || !safeActor(actor)) return null;
+    const manifest = this.recoveryManifest(caseId, generation);
+    const entry = manifest?.find(item => item.name === name);
+    if (!entry) return null;
+    const token = crypto.randomUUID();
+    const updated = this.storage.sql.exec("UPDATE recovery_test_restores SET state = 'started', token = ? WHERE case_id = ? AND name = ? AND state = 'pending'", token, caseId, name);
+    if (!updated.rowsWritten) return null;
+    this.audit(caseId, `restore-start:${name}`, null, actor);
+    return { token, bookmark: entry.bookmark };
+  }
+  markRestoreScheduled(caseId: string, generation: number, name: string, token: string, actor: string): boolean {
+    if (!safeUuid(caseId) || !safeActor(name) || !safeUuid(token) || !safeActor(actor) || !this.recoveryManifest(caseId, generation)) return false;
+    const updated = this.storage.sql.exec("UPDATE recovery_test_restores SET state = 'scheduled' WHERE case_id = ? AND name = ? AND token = ? AND state = 'started'", caseId, name, token);
+    if (!updated.rowsWritten) return false;
+    this.audit(caseId, `restore-scheduled:${name}`, null, actor);
+    return true;
+  }
+  restoreScheduled(caseId: string, generation: number, name: string): boolean {
+    return safeUuid(caseId) && safeActor(name) && !!this.recoveryManifest(caseId, generation) &&
+      this.storage.sql.exec("SELECT name FROM recovery_test_restores WHERE case_id = ? AND name = ? AND state = 'scheduled'", caseId, name).toArray().length === 1;
+  }
+  verifyRestore(caseId: string, generation: number, name: string, actor: string): boolean {
+    if (!safeActor(actor) || !this.restoreScheduled(caseId, generation, name)) return false;
+    const updated = this.storage.sql.exec("UPDATE recovery_test_restores SET state = 'verified' WHERE case_id = ? AND name = ? AND state = 'scheduled'", caseId, name);
+    if (!updated.rowsWritten) return false;
+    this.audit(caseId, `restore-verified:${name}`, null, actor);
+    return true;
   }
   record(caseId: string, generation: number, cursor: number, verdict: Verdict, actor: string): boolean {
     if (!safeUuid(caseId) || !safeActor(actor) || !Number.isSafeInteger(cursor) || cursor < 1 || !["matched", "missing", "conflict"].includes(verdict)) return false;
