@@ -10,6 +10,7 @@ type ExperienceRecord = { kind: "experience"; runId?: string; decision: Decision
 type CaptureSkip = "not_enrolled" | "outside_outcome_window" | "delivery_closed" | "rejected";
 type ConversionRecord = { kind: "conversion"; runId?: string; enrollment: Decision["enrollment"]; metric: string | null; eventId: string | null; occurredAtMs: number; captureStatus?: CaptureSkip };
 type RecordData = ExperienceRecord | ConversionRecord;
+const assignedOperation = `CASE WHEN json_valid(record) THEN COALESCE(json_extract(record, '$.runId'), json_extract(record, '$.decision.enrollment.runId'), json_extract(record, '$.enrollment.runId'), CASE WHEN json_valid(json_extract(record, '$.eventId')) THEN json_extract(json_extract(record, '$.eventId'), '$[1]') END) END`;
 interface Env { FLAGS: Flagship; CFLAG_CAPTURE: Service<Capture>; FIXTURE_OPERATIONS: DurableObjectNamespace<FixtureOperations>; CFLAG_MANAGED_RUN: RunConfig | null; CFLAG_SUBJECT_SECRET: string; CFLAG_TEST_FAULTS: boolean; CFLAG_CAPTURE_LAG_MS: number }
 interface RecoveryTestEnv { CFLAG_TEST_FAULTS: boolean; CFLAG_RECOVERY_TEST_GATE?: boolean; CFLAG_PROJECT: string; CFLAG_ENVIRONMENT: string; RECOVERY_GATE?: DurableObjectNamespace<RecoveryAdmission> }
 
@@ -55,14 +56,22 @@ export class FixtureOperations extends DurableObject {
     const result = this.ctx.storage.transactionSync(() => {
       const sql = this.ctx.storage.sql;
       if (sql.exec("SELECT run_id FROM retired_runs WHERE run_id = ?", runId).toArray().length) return true;
-      const assigned = `CASE WHEN json_valid(record) THEN COALESCE(json_extract(record, '$.runId'), json_extract(record, '$.decision.enrollment.runId'), json_extract(record, '$.enrollment.runId'), CASE WHEN json_valid(json_extract(record, '$.eventId')) THEN json_extract(json_extract(record, '$.eventId'), '$[1]') END) END`;
-      if (sql.exec(`SELECT id FROM operations WHERE (${assigned}) IS NULL LIMIT 1`).toArray().length) return false;
+      if (sql.exec(`SELECT id FROM operations WHERE (${assignedOperation}) IS NULL LIMIT 1`).toArray().length) return false;
       sql.exec("INSERT INTO retired_runs(run_id) VALUES (?)", runId);
-      sql.exec(`DELETE FROM operations WHERE (${assigned}) = ?`, runId);
+      sql.exec(`DELETE FROM operations WHERE (${assignedOperation}) = ?`, runId);
       return true;
     });
     await this.ctx.storage.sync();
     return result;
+  }
+  async testRetirementEvidence(runId: string): Promise<boolean> {
+    const env = this.env as RecoveryTestEnv;
+    if (!env.CFLAG_TEST_FAULTS || !env.CFLAG_RECOVERY_TEST_GATE || env.CFLAG_ENVIRONMENT !== "local") throw new Error("Recovery test unavailable");
+    return this.ctx.storage.transactionSync(() => {
+      const sql = this.ctx.storage.sql;
+      return sql.exec("SELECT run_id FROM retired_runs WHERE run_id = ?", runId).toArray().length === 1 &&
+        sql.exec(`SELECT id FROM operations WHERE (${assignedOperation}) IS NULL OR (${assignedOperation}) = ? LIMIT 1`, runId).toArray().length === 0;
+    });
   }
   async complete(id: string) { this.ctx.storage.sql.exec("UPDATE operations SET effect = 1 WHERE id = ? AND effect = 0", id); }
   async skipCapture(id: string, status: CaptureSkip) {

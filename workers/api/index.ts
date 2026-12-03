@@ -12,6 +12,7 @@ import type { LifecycleGateReceipt } from "./facts";
 import { LifecycleControls } from "./lifecycle";
 import { emitDiagnostic } from "../../packages/diagnostics";
 import { Retention } from "./retention";
+import { readCatalogInventory } from "./recovery-inventory";
 export { ExperimentFacts } from "./facts";
 
 type Reservation = { ok: true; record: string; completed: boolean } | { ok: false };
@@ -104,6 +105,26 @@ export class ExperimentCatalog extends SmokeStore {
       return true;
     }, known => known);
     return result.admitted;
+  }
+  async testRecoveryInventory(generation: number) {
+    const env = this.env as Env;
+    if (!env.CFLAG_TEST_FAULTS || !env.CFLAG_RECOVERY_TEST_GATE || env.CFLAG_ENVIRONMENT !== "local" || !env.RECOVERY_GATE) throw new Error("Recovery test unavailable");
+    const gate = env.RECOVERY_GATE.getByName("recovery/" + scopeName(env.CFLAG_PROJECT, env.CFLAG_ENVIRONMENT));
+    const status = await gate.status();
+    if (status.state !== "held" || status.active !== 0 || status.generation !== generation) return null;
+    const inventory = readCatalogInventory(this.ctx.storage, env.CFLAG_PROJECT, env.CFLAG_ENVIRONMENT);
+    const after = await gate.status();
+    return after.state === "held" && after.active === 0 && after.generation === generation ? inventory : null;
+  }
+  async testRetirementEvidence(runId: string): Promise<boolean> {
+    const env = this.env as Env;
+    if (!env.CFLAG_TEST_FAULTS || !env.CFLAG_RECOVERY_TEST_GATE || env.CFLAG_ENVIRONMENT !== "local") throw new Error("Recovery test unavailable");
+    return this.ctx.storage.transactionSync(() => {
+      const sql = this.ctx.storage.sql;
+      return sql.exec("SELECT run_id FROM retention_tombstones WHERE run_id = ?", runId).toArray().length === 1 &&
+        sql.exec("SELECT id FROM runs WHERE id = ?", runId).toArray().length === 0 &&
+        sql.exec("SELECT run_id FROM retention_intents WHERE run_id = ?", runId).toArray().length === 0;
+    });
   }
   private hasRole(actor: string, role: string): boolean {
     if (!(this.env as Env).CFLAG_AUTHORITY_ENABLED) return true;
@@ -441,6 +462,10 @@ export class Capture extends WorkerEntrypoint<Env, { producerId: string }> {
     if (!this.env.CFLAG_TEST_FAULTS || !this.env.CFLAG_RECOVERY_TEST_GATE || this.env.CFLAG_ENVIRONMENT !== "local") throw new Error("Recovery test unavailable");
     return this.env.CATALOG.getByName(scopedCatalogName(this.env.CFLAG_PROJECT, this.env.CFLAG_ENVIRONMENT)).testInitializeRecoveryCatalog();
   }
+  async testRecoveryInventory(generation: number) {
+    if (!this.env.CFLAG_TEST_FAULTS || !this.env.CFLAG_RECOVERY_TEST_GATE || this.env.CFLAG_ENVIRONMENT !== "local") throw new Error("Recovery test unavailable");
+    return this.env.CATALOG.getByName(scopedCatalogName(this.env.CFLAG_PROJECT, this.env.CFLAG_ENVIRONMENT)).testRecoveryInventory(generation);
+  }
   async testRecoveryMigration(action: string, value: number): Promise<boolean> {
     if (!this.env.CFLAG_TEST_FAULTS || !this.env.CFLAG_RECOVERY_TEST_GATE || this.env.CFLAG_ENVIRONMENT !== "local") throw new Error("Recovery test unavailable");
     return this.env.CATALOG.getByName(scopedCatalogName(this.env.CFLAG_PROJECT, this.env.CFLAG_ENVIRONMENT)).testRecoveryMigration(action, value);
@@ -608,6 +633,20 @@ export default {
     if (!env.CFLAG_RECOVERY_TEST_GATE) return handleAdmin(request, env, ctx);
     if (!env.RECOVERY_GATE) return new Response("Recovery admission unavailable", { status: 503 });
     const gate = env.RECOVERY_GATE.getByName("recovery/" + scopeName(env.CFLAG_PROJECT, env.CFLAG_ENVIRONMENT));
+    const retirement = request.method === "POST" ? /^\/v1\/runs\/([^/]+)\/retention$/.exec(new URL(request.url).pathname) : null;
+    if (retirement) {
+      const runId = retirement[1];
+      if (!/^[A-Za-z0-9_.:-]{1,128}$/.test(runId)) return new Response("Invalid run", { status: 400 });
+      const lease = await gate.begin("control", { type: "retirement", runId });
+      if (!lease) return new Response("Recovery hold", { status: 503 });
+      const response = await handleAdmin(request, env, ctx);
+      if (env.CFLAG_TEST_FAULTS && env.CFLAG_ENVIRONMENT === "local" && request.headers.get("X-Cflag-Test-Fault") === "recovery-lost-admin-result") throw new Error("Injected uncertain admin result");
+      if (response.status === 200) {
+        const body = await response.clone().json() as { status?: unknown };
+        if (body.status === "retired" && !await gate.testCompleteRetirement(lease.id, runId)) throw new Error("Retirement completion was not recorded");
+      }
+      return response;
+    }
     const result = await withAdmission(gate, "control", async () => {
       const response = await handleAdmin(request, env, ctx);
       if (env.CFLAG_TEST_FAULTS && env.CFLAG_ENVIRONMENT === "local" && request.headers.get("X-Cflag-Test-Fault") === "recovery-lost-admin-result") throw new Error("Injected uncertain admin result");
