@@ -21,7 +21,7 @@ async function start() {
   server.stdout.on("data", data => output += data); server.stderr.on("data", data => output += data);
   for (let i = 0; i < 120; i++) {
     if (server.exitCode !== null) throw new Error(`Server exited: ${output}`);
-    try { if ((await fetch(`${base}/__poc/smoke`)).ok) return; } catch {}
+    try { if ((await post("/__poc/recovery-admission", { action: "status" })).ok) return; } catch {}
     await delay(500);
   }
   throw new Error(`Server did not start: ${output}`);
@@ -60,6 +60,7 @@ async function submit(runId, key) {
 try {
   await start();
   assert.equal(await gate("open", { generation: 0 }), true);
+  assert.equal(await (await post("/__poc/recovery-catalog-initialize", {})).json(), true);
   const now = Date.now();
   const create = await post("/v1/runs", { flagKey: "recovery-report", startsAtMs: now - 1800000, endsAtMs: now + 3600000, attributionMs: 1000, deliveryGraceMs: 1000, conversionEvent: "purchase" }, { "Cf-Access-Jwt-Assertion": token, "Idempotency-Key": "create" });
   assert.equal(create.status, 201, await create.clone().text());

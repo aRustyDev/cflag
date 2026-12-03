@@ -37,11 +37,6 @@ interface Env extends AdminEnv {
 }
 
 class SmokeStore extends DurableObject {
-  constructor(ctx: DurableObjectState, env: Cloudflare.Env) {
-    super(ctx, env);
-    ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS topology_smoke (id INTEGER PRIMARY KEY, marker TEXT NOT NULL)");
-  }
-
   async writeMarker(marker: string): Promise<void> {
     this.ctx.storage.sql.exec("INSERT OR REPLACE INTO topology_smoke (id, marker) VALUES (1, ?)", marker);
   }
@@ -54,6 +49,20 @@ class SmokeStore extends DurableObject {
 export class ExperimentCatalog extends SmokeStore {
   constructor(ctx: DurableObjectState, env: Cloudflare.Env) {
     super(ctx, env);
+    // The test recovery profile must not mutate storage merely by waking an
+    // object. It initializes explicitly under an admission lease instead.
+    if ((env as Env).CFLAG_RECOVERY_TEST_GATE) return;
+    if (this.initializeStorage()) {
+      ctx.blockConcurrencyWhile(async () => {
+        if (await ctx.storage.getAlarm() === null) await ctx.storage.setAlarm(Date.now());
+      });
+    }
+  }
+
+  private initializeStorage(): boolean {
+    const ctx = this.ctx;
+    const env = this.env;
+    ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS topology_smoke (id INTEGER PRIMARY KEY, marker TEXT NOT NULL)");
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS runs (id TEXT PRIMARY KEY, flag_key TEXT NOT NULL UNIQUE, record TEXT NOT NULL)");
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS api_idempotency (actor TEXT NOT NULL, action TEXT NOT NULL, request_key TEXT NOT NULL, digest TEXT NOT NULL, response TEXT NOT NULL, PRIMARY KEY(actor, action, request_key))");
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS publish_intents (run_id TEXT PRIMARY KEY, definition TEXT NOT NULL, digest TEXT NOT NULL, app_id TEXT NOT NULL, lease_token TEXT, lease_until INTEGER NOT NULL DEFAULT 0, failure TEXT)");
@@ -64,11 +73,7 @@ export class ExperimentCatalog extends SmokeStore {
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS report_latest (run_id TEXT PRIMARY KEY, snapshot_id TEXT NOT NULL)");
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS report_migrations (name TEXT PRIMARY KEY)");
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS report_migration_progress (name TEXT PRIMARY KEY, last_id TEXT NOT NULL)");
-    if (new Jobs(ctx.storage).prepareMigration()) {
-      ctx.blockConcurrencyWhile(async () => {
-        if (await ctx.storage.getAlarm() === null) await ctx.storage.setAlarm(Date.now());
-      });
-    }
+    const migrationPending = new Jobs(ctx.storage).prepareMigration();
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS authority_meta (id INTEGER PRIMARY KEY CHECK(id = 1))");
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS authority_grants (actor TEXT PRIMARY KEY, roles TEXT NOT NULL, version INTEGER NOT NULL)");
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS authority_audit (id INTEGER PRIMARY KEY AUTOINCREMENT, actor TEXT NOT NULL, action TEXT NOT NULL, subject TEXT NOT NULL, detail TEXT NOT NULL, at_ms INTEGER NOT NULL)");
@@ -86,6 +91,19 @@ export class ExperimentCatalog extends SmokeStore {
       });
     }
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS fixture_operations (operation_id TEXT PRIMARY KEY, input_digest TEXT NOT NULL, record TEXT NOT NULL, completed INTEGER NOT NULL DEFAULT 0)");
+    return migrationPending;
+  }
+
+  async testInitializeRecoveryCatalog(): Promise<boolean> {
+    const env = this.env as Env;
+    if (!env.CFLAG_TEST_FAULTS || !env.CFLAG_RECOVERY_TEST_GATE || env.CFLAG_ENVIRONMENT !== "local" || !env.RECOVERY_GATE) throw new Error("Recovery test unavailable");
+    const gate = env.RECOVERY_GATE.getByName("recovery/" + scopeName(env.CFLAG_PROJECT, env.CFLAG_ENVIRONMENT));
+    const result = await withAdmission(gate, "control", async () => {
+      if (this.initializeStorage() && await this.ctx.storage.getAlarm() === null) await this.ctx.storage.setAlarm(Date.now());
+      await this.ctx.storage.sync();
+      return true;
+    }, known => known);
+    return result.admitted;
   }
   private hasRole(actor: string, role: string): boolean {
     if (!(this.env as Env).CFLAG_AUTHORITY_ENABLED) return true;
@@ -415,6 +433,10 @@ export class ExperimentCatalog extends SmokeStore {
 }
 
 export class Capture extends WorkerEntrypoint<Env, { producerId: string }> {
+  async testInitializeRecoveryCatalog(): Promise<boolean> {
+    if (!this.env.CFLAG_TEST_FAULTS || !this.env.CFLAG_RECOVERY_TEST_GATE || this.env.CFLAG_ENVIRONMENT !== "local") throw new Error("Recovery test unavailable");
+    return this.env.CATALOG.getByName(scopedCatalogName(this.env.CFLAG_PROJECT, this.env.CFLAG_ENVIRONMENT)).testInitializeRecoveryCatalog();
+  }
   async testRecoveryMigration(action: string, value: number): Promise<boolean> {
     if (!this.env.CFLAG_TEST_FAULTS || !this.env.CFLAG_RECOVERY_TEST_GATE || this.env.CFLAG_ENVIRONMENT !== "local") throw new Error("Recovery test unavailable");
     return this.env.CATALOG.getByName(scopedCatalogName(this.env.CFLAG_PROJECT, this.env.CFLAG_ENVIRONMENT)).testRecoveryMigration(action, value);

@@ -16,7 +16,7 @@ async function start() {
   server.stderr.on("data", data => output += data);
   for (let i = 0; i < 120; i++) {
     if (server.exitCode !== null) throw new Error(`Server exited: ${output}`);
-    try { if ((await fetch(`${origin}/__poc/smoke`)).ok) return; } catch {}
+    try { if ((await post("recovery-admission", { action: "status" })).ok) return; } catch {}
     await delay(500);
   }
   throw new Error(`Server did not start: ${output}`);
@@ -50,6 +50,7 @@ try {
   assert.deepEqual(await gate("status"), { state: "held", generation: 0, active: 0 });
   assert.equal((await capture("blocked-initially")).status, 503);
   assert.equal(await gate("open", { generation: 0 }), true);
+  assert.equal(await (await post("recovery-catalog-initialize", {})).json(), true);
   const invalidContext = await post("recovery-admission", { action: "begin", context: { type: "capture", runId: "poc-full", producerId: "cflag-fixture", subjectKey: "must-not-be-stored" } });
   assert.equal(invalidContext.status, 500);
   assert.equal((await gate("status")).active, 0);
