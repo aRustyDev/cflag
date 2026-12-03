@@ -26,6 +26,7 @@
     "smoke:report-budget": "node scripts/report-budget-smoke.mjs",
     "smoke:recovery-admission": "node scripts/recovery-admission-smoke.mjs",
     "smoke:recovery-admin-gate": "node scripts/recovery-admin-gate-smoke.mjs",
+    "smoke:recovery-fixture-gate": "node scripts/recovery-fixture-gate-smoke.mjs",
     "smoke:recovery-capture-gate": "node scripts/recovery-capture-gate-smoke.mjs",
     "smoke:recovery-report-gate": "node scripts/recovery-report-gate-smoke.mjs",
     "smoke:recovery": "node scripts/recovery-smoke.mjs",

@@ -3,17 +3,36 @@ import type { Capture } from "../api";
 import { scopeName } from "../names";
 import { evaluate, eventId, exposure, outcome, type Decision, type RunConfig } from "../../packages/sdk";
 import { emitDiagnostic, type CaptureStatus, type DiagnosticSink, type Scope } from "../../packages/diagnostics";
+import { withAdmission } from "../../packages/recovery-admission";
+import type { RecoveryAdmission } from "../recovery/admission";
 
 type ExperienceRecord = { kind: "experience"; decision: Decision; eventId: string; occurredAtMs: number; conversionEvent?: string };
 type CaptureSkip = "not_enrolled" | "outside_outcome_window" | "delivery_closed" | "rejected";
 type ConversionRecord = { kind: "conversion"; enrollment: Decision["enrollment"]; metric: string | null; eventId: string | null; occurredAtMs: number; captureStatus?: CaptureSkip };
 type RecordData = ExperienceRecord | ConversionRecord;
 interface Env { FLAGS: Flagship; CFLAG_CAPTURE: Service<Capture>; FIXTURE_OPERATIONS: DurableObjectNamespace<FixtureOperations>; CFLAG_MANAGED_RUN: RunConfig | null; CFLAG_SUBJECT_SECRET: string; CFLAG_TEST_FAULTS: boolean; CFLAG_CAPTURE_LAG_MS: number }
+interface RecoveryTestEnv { CFLAG_TEST_FAULTS: boolean; CFLAG_RECOVERY_TEST_GATE?: boolean; CFLAG_PROJECT: string; CFLAG_ENVIRONMENT: string; RECOVERY_GATE?: DurableObjectNamespace<RecoveryAdmission> }
 
 export class FixtureOperations extends DurableObject {
   constructor(ctx: DurableObjectState, env: Cloudflare.Env) {
     super(ctx, env);
+    if ((env as RecoveryTestEnv).CFLAG_RECOVERY_TEST_GATE) return;
+    this.initializeStorage();
+  }
+  private initializeStorage(): void {
+    const ctx = this.ctx;
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS operations (id TEXT PRIMARY KEY, digest TEXT NOT NULL, record TEXT NOT NULL, effect INTEGER NOT NULL DEFAULT 0)");
+  }
+  async testInitializeRecoveryFixture(): Promise<boolean> {
+    const env = this.env as RecoveryTestEnv;
+    if (!env.CFLAG_TEST_FAULTS || !env.CFLAG_RECOVERY_TEST_GATE || env.CFLAG_ENVIRONMENT !== "local" || !env.RECOVERY_GATE) throw new Error("Recovery test unavailable");
+    const gate = env.RECOVERY_GATE.getByName("recovery/" + scopeName(env.CFLAG_PROJECT, env.CFLAG_ENVIRONMENT));
+    const result = await withAdmission(gate, "control", async () => {
+      this.initializeStorage();
+      await this.ctx.storage.sync();
+      return true;
+    }, known => known);
+    return result.admitted;
   }
   async get(id: string) { return this.ctx.storage.sql.exec<{ digest: string; record: string; effect: number }>("SELECT digest, record, effect FROM operations WHERE id = ?", id).toArray()[0] ?? null; }
   async reserve(id: string, digest: string, record: string) {
