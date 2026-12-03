@@ -21,7 +21,7 @@ async function start() {
   server.stdout.on("data", data => output += data); server.stderr.on("data", data => output += data);
   for (let i = 0; i < 120; i++) {
     if (server.exitCode !== null) throw new Error(`Server exited: ${output}`);
-    try { if ((await fetch(`${base}/__poc/smoke`)).ok) return; } catch {}
+    try { if ((await post("/__poc/recovery-admission", { action: "status" })).ok) return; } catch {}
     await delay(500);
   }
   throw new Error(`Server did not start: ${output}`);
@@ -48,15 +48,30 @@ const create = (body, key, fault) => post("/v1/runs", body, { "Cf-Access-Jwt-Ass
 try {
   await start();
   assert.equal((await create(draft("held"), "held")).status, 503);
+  assert.equal(await (await post("/__poc/recovery-catalog-initialize", {})).json(), false);
+  assert.deepEqual(await query("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('runs', 'topology_smoke', 'report_migrations')"), []);
+  await stop(); await start();
+  assert.equal(await (await post("/__poc/recovery-catalog-initialize", {})).json(), false);
+  assert.deepEqual(await query("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('runs', 'topology_smoke', 'report_migrations')"), []);
   assert.equal(await gate("open", { generation: 0 }), true);
+  assert.equal(await (await post("/__poc/recovery-catalog-initialize", {})).json(), true);
+  assert.equal(await (await post("/__poc/recovery-catalog-initialize", {})).json(), true);
+  assert.equal((await query("SELECT name FROM report_migrations")).length, 1);
   const first = await create(draft("first"), "first");
   assert.equal(first.status, 201, await first.clone().text());
   const firstRun = await first.json();
   assert.equal((await gate("status")).active, 0);
+  await query("DELETE FROM report_migrations");
   assert.deepEqual(await gate("hold"), { state: "held", generation: 1, active: 0 });
   assert.equal((await create(draft("blocked"), "blocked")).status, 503);
   assert.deepEqual(await query("SELECT flag_key FROM runs ORDER BY flag_key"), [["first"]]);
+  await stop(); await start();
+  assert.deepEqual(await query("SELECT name FROM report_migrations"), []);
+  assert.equal(await (await post("/__poc/recovery-catalog-initialize", {})).json(), false);
+  assert.deepEqual(await query("SELECT name FROM report_migrations"), []);
   assert.equal(await gate("open", { generation: 1 }), true);
+  assert.equal(await (await post("/__poc/recovery-catalog-initialize", {})).json(), true);
+  assert.equal((await query("SELECT name FROM report_migrations")).length, 1);
   const lostBody = draft("committed-uncertain");
   const lost = await create(lostBody, "lost", "recovery-lost-admin-result");
   assert(lost.status >= 500);
