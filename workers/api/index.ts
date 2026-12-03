@@ -637,6 +637,19 @@ export default {
     if (retirement) {
       const runId = retirement[1];
       if (!/^[A-Za-z0-9_.:-]{1,128}$/.test(runId)) return new Response("Invalid run", { status: 400 });
+      const retryId = request.headers.get("X-Cflag-Test-Retirement-Retry");
+      if (retryId && env.CFLAG_TEST_FAULTS && env.CFLAG_ENVIRONMENT === "local") {
+        const generation = Number(request.headers.get("X-Cflag-Test-Recovery-Generation"));
+        const retryToken = await gate.testBeginRetirementRetry(retryId, runId, generation);
+        if (!retryToken) return new Response("Recovery retry unavailable", { status: 409 });
+        const response = await handleAdmin(request, env, ctx);
+        if (request.headers.get("X-Cflag-Test-Fault") === "recovery-lost-admin-result") throw new Error("Injected uncertain admin result");
+        if (response.status === 200) {
+          const body = await response.clone().json() as { status?: unknown };
+          if (body.status === "retired" && !await gate.testCompleteRetirement(retryId, runId, retryToken)) throw new Error("Retirement completion was not recorded");
+        }
+        return response;
+      }
       const lease = await gate.begin("control", { type: "retirement", runId });
       if (!lease) return new Response("Recovery hold", { status: 503 });
       const response = await handleAdmin(request, env, ctx);

@@ -61,6 +61,7 @@ export class RecoveryAdmission extends DurableObject {
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS recovery_operations (id TEXT PRIMARY KEY, kind TEXT NOT NULL)");
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS recovery_operation_details (id TEXT PRIMARY KEY, generation INTEGER NOT NULL, started_at_ms INTEGER NOT NULL, context TEXT)");
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS recovery_catalog_deferred (id INTEGER PRIMARY KEY CHECK(id = 1), revision INTEGER NOT NULL)");
+    if ((env as { CFLAG_RECOVERY_TEST_CONTROLS?: boolean }).CFLAG_RECOVERY_TEST_CONTROLS) ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS recovery_retirement_retry (operation_id TEXT PRIMARY KEY, token TEXT NOT NULL)");
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS recovery_capture_evidence (cursor INTEGER PRIMARY KEY AUTOINCREMENT, operation_id TEXT NOT NULL UNIQUE, recorded_at_ms INTEGER NOT NULL, generation INTEGER NOT NULL, context TEXT NOT NULL, sequences TEXT NOT NULL)");
     if ((env as { CFLAG_RECOVERY_TEST_CONTROLS?: boolean }).CFLAG_RECOVERY_TEST_CONTROLS) new TestRecoveryDecisions(ctx.storage).prepare();
   }
@@ -276,8 +277,27 @@ export class RecoveryAdmission extends DurableObject {
     return result;
   }
 
+  /** Claim one local retry without releasing the uncertain operation. A lost retry remains held. */
+  async testBeginRetirementRetry(id: string, runId: string, generation: number): Promise<string | null> {
+    const env = this.env as RetirementTestEnv;
+    if (!env.CFLAG_RECOVERY_TEST_CONTROLS || env.CFLAG_ENVIRONMENT !== "local" || !uuid.test(id) || !safeIdentifier.test(runId) || !Number.isSafeInteger(generation)) return null;
+    const result = this.ctx.storage.transactionSync(() => {
+      const current = this.statusSync();
+      if (current.state !== "draining" || current.generation !== generation || current.active !== 1) return null;
+      const row = this.ctx.storage.sql.exec<{ context: string | null }>("SELECT d.context FROM recovery_operation_details d JOIN recovery_operations o ON o.id = d.id WHERE o.id = ? AND o.kind = 'control'", id).toArray()[0];
+      if (!row?.context) return null;
+      const context: unknown = JSON.parse(row.context);
+      if (!validContext("control", context) || context.type !== "retirement" || context.runId !== runId || this.ctx.storage.sql.exec("SELECT operation_id FROM recovery_retirement_retry WHERE operation_id = ?", id).toArray().length) return null;
+      const token = crypto.randomUUID();
+      this.ctx.storage.sql.exec("INSERT INTO recovery_retirement_retry(operation_id, token) VALUES (?, ?)", id, token);
+      return token;
+    });
+    await this.ctx.storage.sync();
+    return result;
+  }
+
   /** Local test caller may use this only after the retirement handler reports completion. */
-  async testCompleteRetirement(id: string, runId: string): Promise<boolean> {
+  async testCompleteRetirement(id: string, runId: string, retryToken?: string): Promise<boolean> {
     const env = this.env as RetirementTestEnv;
     if (!env.CFLAG_RECOVERY_TEST_CONTROLS || env.CFLAG_ENVIRONMENT !== "local" || !env.CATALOG || !env.FACTS || !env.FIXTURE_OPERATIONS || !uuid.test(id) || !safeIdentifier.test(runId)) return false;
     const current = this.ctx.storage.sql.exec<{ context: string | null }>("SELECT d.context FROM recovery_operation_details d JOIN recovery_operations o ON o.id = d.id WHERE o.id = ? AND o.kind = 'control'", id).toArray()[0];
@@ -297,6 +317,9 @@ export class RecoveryAdmission extends DurableObject {
       if (!row?.context) return false;
       const context: unknown = JSON.parse(row.context);
       if (!validContext("control", context) || context.type !== "retirement" || context.runId !== runId) return false;
+      const retry = this.ctx.storage.sql.exec<{ token: string }>("SELECT token FROM recovery_retirement_retry WHERE operation_id = ?", id).toArray()[0];
+      if (retry ? retry.token !== retryToken : retryToken !== undefined) return false;
+      this.ctx.storage.sql.exec("DELETE FROM recovery_retirement_retry WHERE operation_id = ?", id);
       this.ctx.storage.sql.exec("DELETE FROM recovery_operations WHERE id = ?", id);
       this.ctx.storage.sql.exec("DELETE FROM recovery_operation_details WHERE id = ?", id);
       const current = this.statusSync();

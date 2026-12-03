@@ -118,16 +118,26 @@ try {
   await stop(); await start();
   assert.deepEqual(await gate("outstanding"), pending, "uncertain retirement must survive a second restart");
   assert.equal(await gate("finish", { id: pending.operations[0].id }), false);
-  // Deliberate local database tampering solely to continue the inventory and
-  // successful-retry assertions. This is not a reconciliation procedure.
-  await recovery(`DELETE FROM recovery_operations WHERE id = '${pending.operations[0].id}'`);
-  await recovery(`DELETE FROM recovery_operation_details WHERE id = '${pending.operations[0].id}'`);
-  await recovery("UPDATE recovery_admission SET state = 'held' WHERE id = 1");
-  assert.deepEqual(await gate("status"), { state: "held", generation: 2, active: 0 });
-  // The test gate does not itself check the still-pending retirement intent.
-  assert.equal((await catalog(`SELECT run_id FROM retention_intents WHERE run_id = '${run.runId}'`)).length, 1);
-  assert.deepEqual((await inventory(2)).runs, [{ runId: run.runId, state: "retirement_pending", factsName: `facts/cflag/local/${run.runId}` }]);
-  assert.equal(await gate("open", { generation: 2 }), true);
+  const retryHeaders = { "X-Cflag-Test-Retirement-Retry": pending.operations[0].id, "X-Cflag-Test-Recovery-Generation": "2" };
+  assert.equal((await req(`/v1/runs/${run.runId}/retention`, "POST", attest, "retire", { ...retryHeaders, "X-Cflag-Test-Recovery-Generation": "1" })).status, 409, "stale hold must not claim the retry");
+  assert.equal((await req(`/v1/runs/wrong-run/retention`, "POST", attest, "retire", retryHeaders)).status, 409, "retry must match the held run");
+  assert.equal((await req(`/v1/runs/${run.runId}/retention`, "POST", attest, "retire")).status, 503, "ordinary retirement must stay blocked");
+  const loseRetry = process.env.CFLAG_RECOVERY_RETRY_LOST === "1";
+  const retried = await req(`/v1/runs/${run.runId}/retention`, "POST", attest, "retire", { ...retryHeaders, ...(loseRetry ? { "X-Cflag-Test-Fault": "recovery-lost-admin-result" } : {}) });
+  if (loseRetry) {
+    assert.equal(retried.status, 500);
+    assert.deepEqual(await gate("status"), { state: "draining", generation: 2, active: 1 });
+    assert.equal(await gate("test-complete-retirement", { id: pending.operations[0].id, runId: run.runId }), false, "a claimed retry cannot be released without its token");
+    await stop(); await start();
+    assert.equal((await req(`/v1/runs/${run.runId}/retention`, "POST", attest, "retire", retryHeaders)).status, 409, "uncertain retry remains claimed after restart");
+    assert.equal(await gate("open", { generation: 2 }), false);
+    assert.equal(await gate("test-checkpoint-start", { generation: 2, actor: "fixture", inventory: ["catalog"] }), null);
+    console.log("PASS lost local retirement retry remains held across restart");
+  } else {
+    assert.deepEqual(await checked(retried), { status: "retired" });
+    assert.deepEqual(await gate("status"), { state: "held", generation: 2, active: 0 });
+    assert.deepEqual((await inventory(2)).runs, [{ runId: run.runId, state: "retired", factsName: `facts/cflag/local/${run.runId}` }]);
+    assert.equal(await gate("open", { generation: 2 }), true);
   const lost = await req(`/v1/runs/${run.runId}/retention`, "POST", attest, "retire", { "X-Cflag-Test-Fault": "recovery-lost-admin-result" });
   assert.equal(lost.status, 500, "lost result must not be treated as successful completion");
   assert.equal((await catalog(`SELECT run_id FROM retention_intents WHERE run_id = '${run.runId}'`)).length, 0);
@@ -183,6 +193,7 @@ try {
   assert.equal((await req("/__poc/recovery-inventory", "POST", { generation: 4 })).status, 500, "bounded scans must never return a truncated inventory");
   await catalog("DELETE FROM retention_tombstones WHERE run_id LIKE 'overflow-%'");
   assert.deepEqual((await inventory(4)).runs, [{ runId: run.runId, state: "retired", factsName: `facts/cflag/local/${run.runId}` }]);
-  console.log("PASS local pending retirement remains held; completed retirement is reconciled after restart and evidence checks");
+  console.log("PASS local held retirement retry and completed retirement reconciliation");
+  }
 } catch (error) { console.error(output); throw error; }
 finally { await stop(); await new Promise(resolve => proxy.close(resolve)); await rm(root, { recursive: true, force: true }); }
