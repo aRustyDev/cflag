@@ -6,6 +6,7 @@ import type { BinaryAggregateV1 } from "../api/facts";
 import { emitDiagnostic } from "../../packages/diagnostics";
 import { runWithBudget } from "../../packages/report-budget";
 import { withAdmission } from "../../packages/recovery-admission";
+import type { AdmissionContext, AdmissionLease } from "../../packages/recovery-admission";
 import type { RecoveryAdmission } from "../recovery/admission";
 
 export type AggregateResult = { ok: true; aggregate: BinaryAggregateV1 } | { ok: false; error: "unknown_run" | "invalid" };
@@ -53,16 +54,19 @@ async function runJob(env: Env, jobId: string): Promise<boolean> {
   return outcome.work === "fulfilled" && !outcome.timedOut && completedWork;
 }
 
-async function admitted(env: Env, work: () => Promise<boolean>): Promise<void> {
+async function admitted(env: Env, work: (lease?: AdmissionLease, gate?: DurableObjectStub<RecoveryAdmission>) => Promise<boolean>, context?: AdmissionContext): Promise<void> {
   if (!env.CFLAG_RECOVERY_TEST_GATE) { await work(); return; }
   if (!env.RECOVERY_GATE) throw new Error("Recovery admission unavailable");
   const gate = env.RECOVERY_GATE.getByName("recovery/" + scopeName(env.CFLAG_PROJECT, env.CFLAG_ENVIRONMENT));
-  const result = await withAdmission(gate, "report", work, known => known);
+  const result = await withAdmission(gate, "report", lease => work(lease, gate), known => known, context);
   if (!result.admitted) throw new Error("Recovery hold");
 }
 
 export class ReportRunner extends WorkerEntrypoint<Env> {
-  async run(jobId: string): Promise<void> { await admitted(this.env, () => runJob(this.env, jobId)); }
+  async run(jobId: string): Promise<void> {
+    const context = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(jobId) ? { type: "report-job" as const, jobId } : undefined;
+    await admitted(this.env, () => runJob(this.env, jobId), context);
+  }
   async aggregate(runId: string, asOfMs: number, maxSequence: number): Promise<AggregateResult> {
     if (!Number.isSafeInteger(asOfMs) || asOfMs < 0 || !Number.isSafeInteger(maxSequence) || maxSequence < 0) return { ok: false as const, error: "invalid" as const };
     const fixture = this.env.CFLAG_POC_FIXTURES ? fixtureRuns.find((candidate) => candidate.runId === runId && candidate.project === this.env.CFLAG_PROJECT && candidate.environment === this.env.CFLAG_ENVIRONMENT) : undefined;
@@ -83,11 +87,13 @@ export class ReportRunner extends WorkerEntrypoint<Env> {
 // The marker supports the existing local topology smoke test.
 export default {
   async scheduled(controller: ScheduledController, env: Env): Promise<void> {
-    await admitted(env, async () => {
+    const context = Number.isSafeInteger(controller.scheduledTime) && controller.scheduledTime >= 0 ? { type: "report-schedule" as const, scheduledAtMs: controller.scheduledTime } : undefined;
+    await admitted(env, async (lease, gate) => {
       const startedAt = Date.now();
       const catalog = env.CATALOG.getByName(scopedCatalogName(env.CFLAG_PROJECT, env.CFLAG_ENVIRONMENT));
       await catalog.enqueueReports(controller.scheduledTime);
       for (const jobId of await catalog.eligibleReports(20)) {
+        if (env.CFLAG_RECOVERY_TEST_GATE && (!lease || !gate || !await gate.selectScheduledJob(lease.id, jobId))) throw new Error("Recovery report context unavailable");
         const known = await runJob(env, jobId);
         if (env.CFLAG_RECOVERY_TEST_GATE && !known) return false;
       }
@@ -98,6 +104,6 @@ export default {
         scheduledTime: controller.scheduledTime,
       }));
       return true;
-    });
+    }, context);
   },
 } satisfies ExportedHandler<Env>;

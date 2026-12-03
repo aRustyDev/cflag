@@ -1,8 +1,21 @@
 import { DurableObject } from "cloudflare:workers";
+import type { AdmissionContext, AdmissionKind } from "../../packages/recovery-admission";
 
 export type RecoveryAdmissionState = "open" | "draining" | "held";
 export type RecoveryAdmissionStatus = { state: RecoveryAdmissionState; generation: number; active: number };
-export type RecoveryOutstandingOperation = { id: string; kind: "capture" | "control" | "report" };
+export type RecoveryOutstandingOperation = { id: string; kind: AdmissionKind; generation: number | null; startedAtMs: number | null; context: AdmissionContext | null };
+
+const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const safeIdentifier = /^[A-Za-z0-9_.:-]{1,128}$/;
+function validContext(kind: AdmissionKind, context: unknown): context is AdmissionContext {
+  if (!context || typeof context !== "object" || Array.isArray(context)) return false;
+  const value = context as Record<string, unknown>;
+  const keys = Object.keys(value);
+  if (kind === "capture" && value.type === "capture") return keys.length === 3 && typeof value.runId === "string" && safeIdentifier.test(value.runId) && typeof value.producerId === "string" && safeIdentifier.test(value.producerId);
+  if (kind === "report" && value.type === "report-job") return keys.length === 2 && typeof value.jobId === "string" && uuid.test(value.jobId);
+  if (kind === "report" && value.type === "report-schedule") return (keys.length === 2 || (keys.length === 3 && typeof value.jobId === "string" && uuid.test(value.jobId))) && Number.isSafeInteger(value.scheduledAtMs) && (value.scheduledAtMs as number) >= 0 && keys.every(key => ["type", "scheduledAtMs", "jobId"].includes(key));
+  return false;
+}
 
 /**
  * A durable admission barrier. This is not an authorization or reconciliation
@@ -20,6 +33,7 @@ export class RecoveryAdmission extends DurableObject {
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS recovery_admission (id INTEGER PRIMARY KEY CHECK (id = 1), state TEXT NOT NULL, generation INTEGER NOT NULL)");
     ctx.storage.sql.exec("INSERT OR IGNORE INTO recovery_admission(id, state, generation) VALUES (1, 'held', 0)");
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS recovery_operations (id TEXT PRIMARY KEY, kind TEXT NOT NULL)");
+    ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS recovery_operation_details (id TEXT PRIMARY KEY, generation INTEGER NOT NULL, started_at_ms INTEGER NOT NULL, context TEXT)");
   }
 
   private statusSync(): RecoveryAdmissionStatus {
@@ -32,36 +46,54 @@ export class RecoveryAdmission extends DurableObject {
     return this.ctx.storage.transactionSync(() => this.statusSync());
   }
 
-  /** Enumerate opaque operation IDs for reconciliation; this does not clear them. */
+  /** Read bounded operation context; inspection does not authorize a release. */
   async outstanding(after = "", limit = 50): Promise<{ operations: RecoveryOutstandingOperation[]; next: string | null }> {
     if (after !== "" && !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(after)) throw new Error("Invalid recovery operation cursor");
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) throw new Error("Invalid recovery operation page size");
     return this.ctx.storage.transactionSync(() => {
-      const rows = this.ctx.storage.sql.exec<RecoveryOutstandingOperation>(
-        "SELECT id, kind FROM recovery_operations WHERE id > ? ORDER BY id LIMIT ?", after, limit + 1,
+      const rows = this.ctx.storage.sql.exec<{ id: string; kind: AdmissionKind; generation: number | null; started_at_ms: number | null; context: string | null }>(
+        "SELECT o.id, o.kind, d.generation, d.started_at_ms, d.context FROM recovery_operations o LEFT JOIN recovery_operation_details d ON d.id = o.id WHERE o.id > ? ORDER BY o.id LIMIT ?", after, limit + 1,
       ).toArray();
-      const operations = rows.slice(0, limit);
+      const operations = rows.slice(0, limit).map(row => ({ id: row.id, kind: row.kind, generation: row.generation, startedAtMs: row.started_at_ms, context: row.context === null ? null : JSON.parse(row.context) as AdmissionContext }));
       return { operations, next: rows.length > limit ? operations[operations.length - 1].id : null };
     });
   }
 
-  async begin(kind: "capture" | "control" | "report"): Promise<{ id: string; generation: number } | null> {
+  async begin(kind: AdmissionKind, context?: AdmissionContext): Promise<{ id: string; generation: number } | null> {
     if (!["capture", "control", "report"].includes(kind)) throw new Error("Invalid recovery operation kind");
+    if (context !== undefined && !validContext(kind, context)) throw new Error("Invalid recovery operation context");
     const result = this.ctx.storage.transactionSync(() => {
       const current = this.statusSync();
       if (current.state !== "open") return null;
       const id = crypto.randomUUID();
       this.ctx.storage.sql.exec("INSERT INTO recovery_operations(id, kind) VALUES (?, ?)", id, kind);
+      this.ctx.storage.sql.exec("INSERT INTO recovery_operation_details(id, generation, started_at_ms, context) VALUES (?, ?, ?, ?)", id, current.generation, Date.now(), context === undefined ? null : JSON.stringify(context));
       return { id, generation: current.generation };
     });
     await this.ctx.storage.sync();
     return result;
   }
 
+  /** Record which job a scheduled invocation is about to attempt. */
+  async selectScheduledJob(id: string, jobId: string): Promise<boolean> {
+    if (!uuid.test(id) || !uuid.test(jobId)) throw new Error("Invalid recovery operation identifier");
+    const updated = this.ctx.storage.transactionSync(() => {
+      const row = this.ctx.storage.sql.exec<{ context: string | null }>("SELECT d.context FROM recovery_operation_details d JOIN recovery_operations o ON o.id = d.id WHERE o.id = ? AND o.kind = 'report'", id).toArray()[0];
+      if (!row?.context) return false;
+      const context: unknown = JSON.parse(row.context);
+      if (!validContext("report", context) || context.type !== "report-schedule") return false;
+      this.ctx.storage.sql.exec("UPDATE recovery_operation_details SET context = ? WHERE id = ?", JSON.stringify({ ...context, jobId }), id);
+      return true;
+    });
+    await this.ctx.storage.sync();
+    return updated;
+  }
+
   async finish(id: string): Promise<boolean> {
     const result = this.ctx.storage.transactionSync(() => {
       const deleted = this.ctx.storage.sql.exec("DELETE FROM recovery_operations WHERE id = ?", id).rowsWritten;
       if (!deleted) return false;
+      this.ctx.storage.sql.exec("DELETE FROM recovery_operation_details WHERE id = ?", id);
       const current = this.statusSync();
       if (current.state === "draining" && current.active === 0) {
         this.ctx.storage.sql.exec("UPDATE recovery_admission SET state = 'held' WHERE id = 1");

@@ -50,6 +50,31 @@ try {
   assert.deepEqual(await gate("status"), { state: "held", generation: 0, active: 0 });
   assert.equal((await capture("blocked-initially")).status, 503);
   assert.equal(await gate("open", { generation: 0 }), true);
+  const invalidContext = await post("recovery-admission", { action: "begin", context: { type: "capture", runId: "poc-full", producerId: "cflag-fixture", subjectKey: "must-not-be-stored" } });
+  assert.equal(invalidContext.status, 500);
+  assert.equal((await gate("status")).active, 0);
+  // Older barrier records have no detail row; keep them visible and blocking.
+  const legacy = await gate("begin");
+  const legacyQuery = await fetch(`${origin}/cdn-cgi/local/explorer/api/workers/durable_objects/namespaces/cflag-recovery-test-RecoveryAdmission/query`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ durable_object_name: "recovery/cflag/local", queries: [{ sql: `DELETE FROM recovery_operation_details WHERE id = '${legacy.id}'` }] }) });
+  assert.equal(legacyQuery.status, 200, await legacyQuery.clone().text());
+  const oldRecord = (await gate("outstanding")).operations[0];
+  assert.deepEqual(oldRecord, { id: legacy.id, kind: "capture", generation: null, startedAtMs: null, context: null });
+  assert.equal(await gate("finish", { id: legacy.id }), true);
+  const leases = [];
+  for (let i = 0; i < 3; i++) leases.push(await gate("begin", { context: { type: "capture", runId: "poc-full", producerId: "cflag-fixture" } }));
+  const paged = [];
+  let after = "";
+  do {
+    const page = await gate("outstanding", { after, limit: 1 });
+    paged.push(...page.operations);
+    after = page.next;
+  } while (after !== null);
+  assert.deepEqual(paged.map(record => record.id).sort(), leases.map(lease => lease.id).sort());
+  for (const record of paged) assert.deepEqual(record.context, { type: "capture", runId: "poc-full", producerId: "cflag-fixture" });
+  for (const lease of leases) assert.equal(await gate("finish", { id: lease.id }), true);
+  const detailQuery = await fetch(`${origin}/cdn-cgi/local/explorer/api/workers/durable_objects/namespaces/cflag-recovery-test-RecoveryAdmission/query`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ durable_object_name: "recovery/cflag/local", queries: [{ sql: "SELECT COUNT(*) FROM recovery_operation_details" }] }) });
+  assert.equal(detailQuery.status, 200);
+  assert.deepEqual((await detailQuery.json()).result[0].rows, [[0]]);
   const first = await (await capture("first")).json();
   assert.equal(first.inserted, 1);
   assert.deepEqual(await rows(), [[1, "first"]]);
@@ -61,6 +86,9 @@ try {
   const pending = await gate("outstanding");
   assert.equal(pending.operations.length, 1);
   assert.equal(pending.operations[0].kind, "capture");
+  assert.equal(pending.operations[0].generation, 0);
+  assert(Number.isSafeInteger(pending.operations[0].startedAtMs));
+  assert.deepEqual(pending.operations[0].context, { type: "capture", runId: "poc-full", producerId: "cflag-fixture" });
   assert.deepEqual(await gate("hold"), { state: "draining", generation: 1, active: 1 });
   assert.equal((await capture("blocked-draining")).status, 503);
   assert.equal(await gate("open", { generation: 1 }), false);
