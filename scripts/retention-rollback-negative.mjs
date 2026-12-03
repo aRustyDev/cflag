@@ -10,13 +10,15 @@ import { setTimeout as delay } from "node:timers/promises";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import { RETENTION_MS } from "../packages/retention/index.ts";
 
-// Negative test only: use a disposable, assembled older source and local state.
+// Use a disposable prior source and local state for the rollback check.
 const candidateProject = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const servingProject = process.env.CFLAG_RETIRE_ROLLBACK_SERVING;
 if (!servingProject || realpathSync(servingProject) === realpathSync(candidateProject)) throw new Error("Set CFLAG_RETIRE_ROLLBACK_SERVING to the separate assembled older source");
+const mode = process.env.CFLAG_RETIRE_ROLLBACK_MODE ?? "legacy";
+if (!["legacy", "prior"].includes(mode)) throw new Error("Invalid rollback check mode");
 const candidateRevision = "76db3d0c5c5d3baaa9524cc169b8c6ca7907b99cad8676341b1d50ddcf39de39";
-const baseRevision = "cc9daabc2842d508b19a2a7fcd5ea6d844da3898ffdf6673786d44b857425321";
-const fixtureRevision = "7bb39af30068c1e1088846f3bc131cf650206a2446af9fde2eb0cee71c1818d4";
+const baseRevision = mode === "prior" ? "8905094bd464f66f7ab1137cca1facc878acf9d29393c5858b9f78c205867dfa" : "cc9daabc2842d508b19a2a7fcd5ea6d844da3898ffdf6673786d44b857425321";
+const fixtureRevision = mode === "prior" ? baseRevision : "7bb39af30068c1e1088846f3bc131cf650206a2446af9fde2eb0cee71c1818d4";
 const fixtureFiles = ["packages/sdk/index.ts", "workers/fixture/index.ts", "workers/fixture/managed.ts", "workers/fixture/pilot.ts"];
 const baseFiles = ["cloudflare.config.ts", "vite.config.ts", "scripts/dev.mjs", "workers/api/index.ts", "workers/api/facts.ts", "workers/report/index.ts", "package-lock.json"];
 const git = (...args) => execFileSync("git", ["-C", candidateProject, ...args], { stdio: ["ignore", "pipe", "pipe"] });
@@ -169,12 +171,25 @@ try {
   // Deliberately roll disposable local state back to the assembled older source.
   await stop(); runtimeProject = servingProject; await start();
   const rollbackRetry = await experience(delayedInput);
-  assert.equal(rollbackRetry.status, 200, "older fixture should reproduce the post-retirement fence failure");
-  const rollbackResult = await rollbackRetry.json();
-  assert.equal(JSON.parse(rollbackResult.record.eventId)[1], active.runId, "the old operation was reattributed to the active run");
-  assert.equal(rollbackResult.receipt?.inserted, 1, "the retry created a new exposure receipt in the active run");
-  assert.equal((await ops("SELECT id FROM operations WHERE id='retired-delayed-experience'")).length, 1);
-  console.log(JSON.stringify({ observed: "post-retirement delayed retry reattributed to active run", responseStatus: rollbackRetry.status, receiptReturned: rollbackResult.receipt !== null }));
-  console.log("PASS negative test: older source reproduced the post-retirement retry fence violation");
+  if (mode === "legacy") {
+    assert.equal(rollbackRetry.status, 200, "older fixture should reproduce the post-retirement fence failure");
+    const rollbackResult = await rollbackRetry.json();
+    assert.equal(JSON.parse(rollbackResult.record.eventId)[1], active.runId);
+    assert.equal(rollbackResult.receipt?.inserted, 1);
+    assert.equal((await ops("SELECT id FROM operations WHERE id='retired-delayed-experience'")).length, 1);
+    console.log("PASS negative test: older source reproduced the post-retirement retry fence violation");
+  } else {
+    assert.equal(rollbackRetry.status, 409);
+    assert.equal((await experience({ ...delayedInput, runId: old.runId })).status, 409);
+    assert.equal((await ops("SELECT id FROM operations WHERE id='retired-delayed-experience'")).length, 0);
+    assert.deepEqual(await facts(active.runId, "SELECT * FROM facts ORDER BY seq"), activeFacts);
+    const replay = await checked(await capture(active, activeFact));
+    assert.equal(replay.duplicates, 1);
+    assert.deepEqual(replay.receipts, activeReceipt.receipts);
+    assert.deepEqual(await checked(await req(`/v1/runs/${active.runId}/reports/latest`)), activeSnapshot);
+    assert.equal((await req(`/v1/runs/${old.runId}`)).status, 404);
+    assert.equal((await facts(old.runId, "SELECT * FROM facts")).length, 0);
+    console.log("PASS: prior source preserved the retirement fence and active-run evidence in local rollback");
+  }
 } catch (error) { console.error(output); throw error; }
 finally { await stop(); await new Promise(resolve => proxy.close(resolve)); await rm(root, { recursive: true, force: true }); }
