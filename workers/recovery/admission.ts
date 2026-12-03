@@ -1,5 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import type { AdmissionContext, AdmissionKind } from "../../packages/recovery-admission";
+import { TestRecoveryDecisions } from "./test-decisions";
 
 export type RecoveryAdmissionState = "open" | "draining" | "held";
 export type RecoveryAdmissionStatus = { state: RecoveryAdmissionState; generation: number; active: number };
@@ -46,7 +47,45 @@ export class RecoveryAdmission extends DurableObject {
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS recovery_operation_details (id TEXT PRIMARY KEY, generation INTEGER NOT NULL, started_at_ms INTEGER NOT NULL, context TEXT)");
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS recovery_catalog_deferred (id INTEGER PRIMARY KEY CHECK(id = 1), revision INTEGER NOT NULL)");
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS recovery_capture_evidence (cursor INTEGER PRIMARY KEY AUTOINCREMENT, operation_id TEXT NOT NULL UNIQUE, recorded_at_ms INTEGER NOT NULL, generation INTEGER NOT NULL, context TEXT NOT NULL, sequences TEXT NOT NULL)");
+    if ((env as { CFLAG_RECOVERY_TEST_CONTROLS?: boolean }).CFLAG_RECOVERY_TEST_CONTROLS) new TestRecoveryDecisions(ctx.storage).prepare();
   }
+
+  private testDecisions(): TestRecoveryDecisions {
+    if (!(this.env as { CFLAG_RECOVERY_TEST_CONTROLS?: boolean }).CFLAG_RECOVERY_TEST_CONTROLS) throw new Error("Recovery decision test unavailable");
+    return new TestRecoveryDecisions(this.ctx.storage);
+  }
+
+  private heldForDecision(generation: number): boolean {
+    const current = this.statusSync();
+    return current.state === "held" && current.active === 0 && current.generation === generation && !this.ctx.storage.sql.exec("SELECT id FROM recovery_catalog_deferred WHERE id = 1").toArray().length;
+  }
+
+  async testCheckpoint(generation: number, actor: string) {
+    const result = this.ctx.storage.transactionSync(() => this.heldForDecision(generation) ? this.testDecisions().checkpointNow(generation, actor) : null);
+    await this.ctx.storage.sync(); return result;
+  }
+
+  async testBeginRecovery(generation: number, checkpointId: string, actor: string) {
+    const result = this.ctx.storage.transactionSync(() => this.heldForDecision(generation) ? this.testDecisions().begin(generation, checkpointId, actor) : null);
+    await this.ctx.storage.sync(); return result;
+  }
+
+  async testRecordEvidence(caseId: string, generation: number, cursor: number, verdict: "matched" | "missing" | "conflict", actor: string): Promise<boolean> {
+    const result = this.ctx.storage.transactionSync(() => this.heldForDecision(generation) && this.testDecisions().record(caseId, generation, cursor, verdict, actor));
+    await this.ctx.storage.sync(); return result;
+  }
+
+  async testAcceptLoss(caseId: string, generation: number, cursor: number, actor: string): Promise<boolean> {
+    const result = this.ctx.storage.transactionSync(() => this.heldForDecision(generation) && this.testDecisions().acceptLoss(caseId, generation, cursor, actor));
+    await this.ctx.storage.sync(); return result;
+  }
+
+  async testApproveRecovery(caseId: string, generation: number, actor: string): Promise<boolean> {
+    const result = this.ctx.storage.transactionSync(() => this.heldForDecision(generation) && this.testDecisions().approve(caseId, generation, actor));
+    await this.ctx.storage.sync(); return result;
+  }
+
+  async testRecoveryStatus(caseId: string) { return this.ctx.storage.transactionSync(() => this.testDecisions().status(caseId)); }
 
   private statusSync(): RecoveryAdmissionStatus {
     const row = this.ctx.storage.sql.exec<{ state: RecoveryAdmissionState; generation: number }>("SELECT state, generation FROM recovery_admission WHERE id = 1").one();
@@ -214,6 +253,7 @@ export class RecoveryAdmission extends DurableObject {
     const result = this.ctx.storage.transactionSync(() => {
       const current = this.statusSync();
       if (current.state !== "held" || current.active !== 0 || current.generation !== generation || this.ctx.storage.sql.exec("SELECT id FROM recovery_catalog_deferred WHERE id = 1").toArray().length) return false;
+      if ((this.env as { CFLAG_RECOVERY_TEST_CONTROLS?: boolean }).CFLAG_RECOVERY_TEST_CONTROLS && !this.testDecisions().completeOnOpen(generation)) return false;
       this.ctx.storage.sql.exec("UPDATE recovery_admission SET state = 'open' WHERE id = 1");
       return true;
     });

@@ -1,0 +1,125 @@
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { spawn } from "node:child_process";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { compareCaptureEvidence } from "../packages/recovery-admission/reconcile.ts";
+
+const root = await mkdtemp(join(tmpdir(), "cflag-recovery-decision-"));
+const base = "http://127.0.0.1:18817";
+const env = { ...process.env, CFLAG_STATE_DIR: join(root, "state"), CFLAG_PROJECT: "cflag", CFLAG_ENVIRONMENT: "local", CFLAG_TEST_FAULTS: "1", CFLAG_POC_FIXTURES: "1", CFLAG_RECOVERY_TEST_GATE: "1" };
+for (const key of Object.keys(env)) if (key.startsWith("CLOUDFLARE_") || key.startsWith("CF_API_")) delete env[key];
+let server, output = "", launch = 0;
+async function start() {
+  env.CLOUDFLARE_DEV_REGISTRY_PATH = join(root, `registry-${launch++}`);
+  server = spawn(process.execPath, ["scripts/dev.mjs", "--port", "18817"], { env, stdio: ["ignore", "pipe", "pipe"], detached: true });
+  server.stdout.on("data", data => output += data); server.stderr.on("data", data => output += data);
+  for (let i = 0; i < 120; i++) {
+    if (server.exitCode !== null) throw new Error(`Server exited: ${output}`);
+    try { if ((await post("/__poc/recovery-admission", { action: "status" })).ok) return; } catch {}
+    await delay(500);
+  }
+  throw new Error(`Server did not start: ${output}`);
+}
+async function stop() {
+  if (!server || server.exitCode !== null) return;
+  const done = new Promise(resolve => server.once("exit", resolve));
+  process.kill(-server.pid, "SIGTERM"); await done; server = undefined;
+}
+async function post(path, body) { return fetch(base + path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }); }
+async function gate(action, args = {}) {
+  const response = await post("/__poc/recovery-admission", { action, ...args });
+  assert.equal(response.status, 200, await response.clone().text()); return response.json();
+}
+async function query(namespace, object, sql) {
+  const response = await post(`/cdn-cgi/local/explorer/api/workers/durable_objects/namespaces/${namespace}/query`, { durable_object_name: object, queries: [{ sql }] });
+  assert.equal(response.status, 200, await response.clone().text()); return (await response.json()).result[0].rows;
+}
+const recoveryQuery = sql => query("cflag-recovery-test-RecoveryAdmission", "recovery/cflag/local", sql);
+const factsQuery = sql => query("cflag-api-ExperimentFacts", "facts/cflag/local/poc-full", sql);
+const actor = "synthetic-operator", reviewer = "synthetic-reviewer";
+const eventTime = Date.now();
+const event = eventId => ({ schemaVersion: 1, eventId, occurredAtMs: eventTime, kind: "exposure", subjectKey: "synthetic-subject", policyRevision: 1, arm: "control" });
+async function capture(id) {
+  const response = await post("/__poc/capture", { runId: "poc-full", events: [event(id)] });
+  assert.equal(response.status, 200, await response.clone().text()); return response.json();
+}
+async function observations() {
+  return (await factsQuery("SELECT producer_id, event_id, digest, seq FROM facts ORDER BY seq")).map(row => ({ eventRef: createHash("sha256").update(JSON.stringify([row[0], row[1]])).digest("hex"), factDigest: row[2], sequence: row[3] }));
+}
+try {
+  await start();
+  assert.equal(await gate("open", { generation: 0 }), true);
+  assert.equal(await (await post("/__poc/recovery-catalog-initialize", {})).json(), true);
+  assert.equal(await (await post("/__poc/recovery-facts-initialize", { runId: "poc-full" })).json(), true);
+  assert.equal((await capture("before-checkpoint")).receipts[0].sequence, 1);
+  assert.deepEqual(await gate("hold"), { state: "held", generation: 1, active: 0 });
+  const checkpoint = await gate("test-checkpoint", { generation: 1, actor });
+  assert.equal(checkpoint.evidenceCursor, 1);
+  assert.equal(await gate("open", { generation: 1 }), true);
+  assert.equal((await capture("after-checkpoint-lost")).receipts[0].sequence, 2);
+  assert.equal((await capture("after-checkpoint-kept")).receipts[0].sequence, 3);
+  assert.deepEqual(await gate("hold"), { state: "held", generation: 2, active: 0 });
+  const recovery = await gate("test-begin-recovery", { generation: 2, checkpointId: checkpoint.id, actor });
+  assert.equal(recovery.endCursor, 3);
+  assert.equal(await gate("test-checkpoint", { generation: 2, actor }), null);
+  assert.equal(await gate("open", { generation: 2 }), false);
+  assert.equal(await gate("test-approve-recovery", { caseId: recovery.id, generation: 2, actor: reviewer }), false);
+  const evidence = (await gate("capture-evidence")).records;
+  assert.equal(evidence.length, 3);
+  assert.equal(await gate("test-record-evidence", { caseId: recovery.id, generation: 2, cursor: 1, verdict: "missing", actor }), true);
+  assert.equal(await gate("test-accept-loss", { caseId: recovery.id, generation: 2, cursor: 1, actor: reviewer }), false);
+  assert.equal(await gate("test-record-evidence", { caseId: recovery.id, generation: 2, cursor: 2, verdict: "conflict", actor }), true);
+  assert.equal(await gate("test-accept-loss", { caseId: recovery.id, generation: 2, cursor: 2, actor: reviewer }), false);
+  assert.equal(await gate("test-approve-recovery", { caseId: recovery.id, generation: 2, actor: reviewer }), false);
+  // Local-only deletion simulates a post-checkpoint missing fact. It is not PITR.
+  await factsQuery("DELETE FROM facts WHERE seq = 2");
+  const observed = await observations();
+  for (const item of evidence) {
+    const comparison = compareCaptureEvidence(item, item.context, observed, true);
+    const verdict = comparison.matched ? "matched" : comparison.issues.every(issue => issue.reason === "missing") ? "missing" : "conflict";
+    assert.equal(await gate("test-record-evidence", { caseId: recovery.id, generation: 2, cursor: item.cursor, verdict, actor }), true);
+  }
+  assert.equal(await gate("test-approve-recovery", { caseId: recovery.id, generation: 2, actor: reviewer }), false);
+  assert.equal(await gate("open", { generation: 2 }), false);
+  assert.equal(await gate("test-accept-loss", { caseId: recovery.id, generation: 2, cursor: 2, actor: reviewer }), true);
+  await stop(); await start();
+  assert.equal((await gate("test-recovery-status", { caseId: recovery.id })).state, "reconciling");
+  assert.equal(await gate("open", { generation: 2 }), false);
+  const savedEvidence = (await recoveryQuery("SELECT operation_id, recorded_at_ms, generation, context, sequences FROM recovery_capture_evidence WHERE cursor = 2"))[0];
+  await recoveryQuery("DELETE FROM recovery_capture_evidence WHERE cursor = 2");
+  assert.equal((await gate("test-recovery-status", { caseId: recovery.id })).ready, false);
+  assert.equal(await gate("test-approve-recovery", { caseId: recovery.id, generation: 2, actor: reviewer }), false);
+  const quote = value => "'" + String(value).replaceAll("'", "''") + "'";
+  await recoveryQuery(`INSERT INTO recovery_capture_evidence(cursor, operation_id, recorded_at_ms, generation, context, sequences) VALUES (2, ${quote(savedEvidence[0])}, ${savedEvidence[1]}, ${savedEvidence[2]}, ${quote(savedEvidence[3])}, ${quote(savedEvidence[4])})`);
+  assert.equal((await gate("test-recovery-status", { caseId: recovery.id })).ready, true);
+  await recoveryQuery("INSERT INTO recovery_capture_evidence(operation_id, recorded_at_ms, generation, context, sequences) SELECT '00000000-0000-4000-8000-000000000001', recorded_at_ms, generation, context, sequences FROM recovery_capture_evidence WHERE cursor = 3");
+  assert.equal((await gate("test-recovery-status", { caseId: recovery.id })).ready, false);
+  assert.equal(await gate("test-approve-recovery", { caseId: recovery.id, generation: 2, actor: reviewer }), false);
+  await recoveryQuery("DELETE FROM recovery_capture_evidence WHERE operation_id = '00000000-0000-4000-8000-000000000001'");
+  assert.equal((await gate("test-recovery-status", { caseId: recovery.id })).ready, true);
+  const times = (await recoveryQuery(`SELECT started_at_ms FROM recovery_test_cases WHERE id = '${recovery.id}'`))[0];
+  const startedAt = times[0];
+  await recoveryQuery(`UPDATE recovery_test_checkpoints SET captured_at_ms = ${startedAt - 3_600_001} WHERE id = '${checkpoint.id}'`);
+  assert.equal(await gate("test-approve-recovery", { caseId: recovery.id, generation: 2, actor: reviewer }), false);
+  await recoveryQuery(`UPDATE recovery_test_checkpoints SET captured_at_ms = ${checkpoint.capturedAtMs} WHERE id = '${checkpoint.id}'`);
+  const expired = Date.now() - 3_600_001;
+  await recoveryQuery(`UPDATE recovery_test_checkpoints SET captured_at_ms = ${expired} WHERE id = '${checkpoint.id}'`);
+  await recoveryQuery(`UPDATE recovery_test_cases SET started_at_ms = ${expired} WHERE id = '${recovery.id}'`);
+  assert.equal(await gate("test-approve-recovery", { caseId: recovery.id, generation: 2, actor: reviewer }), false);
+  await recoveryQuery(`UPDATE recovery_test_checkpoints SET captured_at_ms = ${checkpoint.capturedAtMs} WHERE id = '${checkpoint.id}'`);
+  await recoveryQuery(`UPDATE recovery_test_cases SET started_at_ms = ${startedAt} WHERE id = '${recovery.id}'`);
+  assert.equal(await gate("test-approve-recovery", { caseId: recovery.id, generation: 2, actor: reviewer }), true);
+  assert.equal(await gate("test-record-evidence", { caseId: recovery.id, generation: 2, cursor: 2, verdict: "matched", actor }), false);
+  await recoveryQuery(`UPDATE recovery_test_checkpoints SET captured_at_ms = ${expired} WHERE id = '${checkpoint.id}'`);
+  await recoveryQuery(`UPDATE recovery_test_cases SET started_at_ms = ${expired} WHERE id = '${recovery.id}'`);
+  assert.equal(await gate("open", { generation: 2 }), false);
+  await recoveryQuery(`UPDATE recovery_test_checkpoints SET captured_at_ms = ${checkpoint.capturedAtMs} WHERE id = '${checkpoint.id}'`);
+  await recoveryQuery(`UPDATE recovery_test_cases SET started_at_ms = ${startedAt} WHERE id = '${recovery.id}'`);
+  assert.equal(await gate("open", { generation: 2 }), true);
+  assert.equal((await gate("test-recovery-status", { caseId: recovery.id })).state, "completed");
+  assert.deepEqual(await recoveryQuery(`SELECT action, actor FROM recovery_test_audit WHERE case_id = '${recovery.id}' AND action IN ('accept-post-checkpoint-loss','approve','reopen') ORDER BY id`), [["accept-post-checkpoint-loss", reviewer], ["approve", reviewer], ["reopen", reviewer]]);
+  console.log("PASS local recovery decision holds for unchecked evidence, loss and target breaches until synthetic approval");
+} finally { await stop(); await rm(root, { recursive: true, force: true }); }
