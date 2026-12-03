@@ -56,6 +56,8 @@ A separate [hosted synthetic restore-state exercise](https://github.com/aRustyDe
 
 The test-only restore-state controller now records the returned PITR undo bookmark in its barrier before reporting a target scheduled. Missing undo evidence prevents test verification and reopening, and the bookmark can be retrieved during the held synthetic case after a barrier restart. These local checks do not prove the new code on a hosted runtime. An interruption after the target schedules a restore but before the barrier records the response still leaves an uncertain claim and may lose the bookmark; no automated reconciliation or undo procedure is implemented. The barrier and its evidence remain same-account, unauthenticated fixtures and are not independent production recovery authority.
 
+A local failure-injection check forces the undo-record insert to conflict after the synthetic scheduling state update. The transaction rolls the update back to `started`, and test approval and reopening stay blocked. The test removes its injected conflicting row to continue; it does not resolve a real uncertain restore or recover a lost undo bookmark.
+
 ## Hosted same-account mechanism check
 
 The owner selected recovery within the existing Cloudflare account. The isolated [hosted PITR rehearsal](../scripts/recovery-hosted/README.md) used new test-only catalog and fact namespaces under a route-free Worker, with no bindings to application or staging state. On integrated source `baed0f8459bd1c2e3bac998c2e98b66d03334bf442ecc36c1c7c3f9e0546ec31`, Worker version `21d9f992-bf8c-44d1-ac6f-094d17f6d03e` had main-module SHA-256 `953683e1cd067bb262feb3a1578cf2ed44a3600957d80a21aa25d2bcda36ba4c`. A private service binding connected a loopback controller to the hosted Worker.

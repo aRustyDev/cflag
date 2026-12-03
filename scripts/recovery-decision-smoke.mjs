@@ -152,6 +152,16 @@ try {
   assert.equal(await gate("test-schedule-restore", { ...restoreArgs, name: "catalog", token: catalogRestore.token }), false, "missing undo cannot mark scheduled");
   assert.equal(await gate("test-schedule-restore", { ...restoreArgs, name: "catalog", token: catalogRestore.token, undo: "x".repeat(513) }), false, "oversized undo cannot mark scheduled");
   assert.equal(await gate("test-restore-undo", { ...restoreArgs, name: "catalog" }), null);
+  // Force a constraint failure after the state update inside the same transaction.
+  // The synthetic conflict is removed only to let this disposable test continue.
+  await recoveryQuery(`INSERT INTO recovery_test_restore_undo(case_id, name, bookmark) VALUES ('${recovery.id}', 'catalog', 'injected-conflict')`);
+  const failedSchedule = await post("/__poc/recovery-admission", { action: "test-schedule-restore", ...restoreArgs, name: "catalog", token: catalogRestore.token, undo: "synthetic-catalog-undo" });
+  assert.equal(failedSchedule.ok, false, "a conflicting undo record must fail scheduling");
+  assert.equal((await recoveryQuery(`SELECT state FROM recovery_test_restores WHERE case_id = '${recovery.id}' AND name = 'catalog'`))[0][0], "started", "failed evidence insert must roll back the scheduled state");
+  assert.equal(await gate("test-restore-undo", { ...restoreArgs, name: "catalog" }), null);
+  assert.equal(await gate("test-approve-recovery", { caseId: recovery.id, generation: 2, actor: reviewer }), false);
+  assert.equal(await gate("open", { generation: 2 }), false);
+  await recoveryQuery(`DELETE FROM recovery_test_restore_undo WHERE case_id = '${recovery.id}' AND name = 'catalog'`);
   assert.equal(await gate("test-schedule-restore", { ...restoreArgs, name: "catalog", token: catalogRestore.token, undo: "synthetic-catalog-undo" }), true);
   assert.equal(await gate("test-restore-undo", { ...restoreArgs, name: "catalog" }), "synthetic-catalog-undo");
   await stop(); await start();
