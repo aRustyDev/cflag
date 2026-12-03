@@ -155,11 +155,13 @@ try {
   await ops("INSERT INTO operations(id,digest,record,effect) VALUES ('resurrected','x','{}',1)");
   assert.equal(await checkCompletion(), false, "unassigned fixture state must block completion");
   await ops("DELETE FROM operations WHERE id = 'resurrected'");
-  // Again, tamper with disposable local state to continue; the implementation
-  // has no authenticated reconciliation path for this uncertain outcome.
-  await recovery(`DELETE FROM recovery_operations WHERE id = '${uncertainSuccess.operations[0].id}'`);
-  await recovery(`DELETE FROM recovery_operation_details WHERE id = '${uncertainSuccess.operations[0].id}'`);
-  await recovery("UPDATE recovery_admission SET state = 'held' WHERE id = 1");
+  // Stop the local runtime so the interrupted handler cannot still be running.
+  // This models a known stopped process, not a hosted quiescence guarantee.
+  await stop(); await start();
+  assert.deepEqual(await gate("outstanding"), uncertainSuccess, "uncertain success must survive restart");
+  assert.equal(await checkCompletion(), true, "matching synthetic retirement evidence releases the retained lease");
+  assert.equal(await checkCompletion(), false, "a completed lease cannot be released twice");
+  assert.deepEqual(await gate("status"), { state: "held", generation: 3, active: 0 });
   assert.deepEqual((await inventory(3)).runs, [{ runId: run.runId, state: "retired", factsName: `facts/cflag/local/${run.runId}` }]);
   assert.equal(await gate("open", { generation: 3 }), true);
   assert.deepEqual(await checked(await req(`/v1/runs/${run.runId}/retention`, "POST", attest, "retire")), { status: "retired" });
@@ -181,6 +183,6 @@ try {
   assert.equal((await req("/__poc/recovery-inventory", "POST", { generation: 4 })).status, 500, "bounded scans must never return a truncated inventory");
   await catalog("DELETE FROM retention_tombstones WHERE run_id LIKE 'overflow-%'");
   assert.deepEqual((await inventory(4)).runs, [{ runId: run.runId, state: "retired", factsName: `facts/cflag/local/${run.runId}` }]);
-  console.log("PASS local uncertain retirement cannot use generic lease release; successful retry completes after deliberate test-only state tampering");
+  console.log("PASS local pending retirement remains held; completed retirement is reconciled after restart and evidence checks");
 } catch (error) { console.error(output); throw error; }
 finally { await stop(); await new Promise(resolve => proxy.close(resolve)); await rm(root, { recursive: true, force: true }); }
