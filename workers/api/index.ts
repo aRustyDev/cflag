@@ -12,6 +12,7 @@ import type { LifecycleGateReceipt } from "./facts";
 import { LifecycleControls } from "./lifecycle";
 import { emitDiagnostic } from "../../packages/diagnostics";
 import { Retention } from "./retention";
+import { readCatalogInventory } from "./recovery-inventory";
 export { ExperimentFacts } from "./facts";
 
 type Reservation = { ok: true; record: string; completed: boolean } | { ok: false };
@@ -104,6 +105,16 @@ export class ExperimentCatalog extends SmokeStore {
       return true;
     }, known => known);
     return result.admitted;
+  }
+  async testRecoveryInventory(generation: number) {
+    const env = this.env as Env;
+    if (!env.CFLAG_TEST_FAULTS || !env.CFLAG_RECOVERY_TEST_GATE || env.CFLAG_ENVIRONMENT !== "local" || !env.RECOVERY_GATE) throw new Error("Recovery test unavailable");
+    const gate = env.RECOVERY_GATE.getByName("recovery/" + scopeName(env.CFLAG_PROJECT, env.CFLAG_ENVIRONMENT));
+    const status = await gate.status();
+    if (status.state !== "held" || status.active !== 0 || status.generation !== generation) return null;
+    const inventory = readCatalogInventory(this.ctx.storage, env.CFLAG_PROJECT, env.CFLAG_ENVIRONMENT);
+    const after = await gate.status();
+    return after.state === "held" && after.active === 0 && after.generation === generation ? inventory : null;
   }
   private hasRole(actor: string, role: string): boolean {
     if (!(this.env as Env).CFLAG_AUTHORITY_ENABLED) return true;
@@ -440,6 +451,10 @@ export class Capture extends WorkerEntrypoint<Env, { producerId: string }> {
   async testInitializeRecoveryCatalog(): Promise<boolean> {
     if (!this.env.CFLAG_TEST_FAULTS || !this.env.CFLAG_RECOVERY_TEST_GATE || this.env.CFLAG_ENVIRONMENT !== "local") throw new Error("Recovery test unavailable");
     return this.env.CATALOG.getByName(scopedCatalogName(this.env.CFLAG_PROJECT, this.env.CFLAG_ENVIRONMENT)).testInitializeRecoveryCatalog();
+  }
+  async testRecoveryInventory(generation: number) {
+    if (!this.env.CFLAG_TEST_FAULTS || !this.env.CFLAG_RECOVERY_TEST_GATE || this.env.CFLAG_ENVIRONMENT !== "local") throw new Error("Recovery test unavailable");
+    return this.env.CATALOG.getByName(scopedCatalogName(this.env.CFLAG_PROJECT, this.env.CFLAG_ENVIRONMENT)).testRecoveryInventory(generation);
   }
   async testRecoveryMigration(action: string, value: number): Promise<boolean> {
     if (!this.env.CFLAG_TEST_FAULTS || !this.env.CFLAG_RECOVERY_TEST_GATE || this.env.CFLAG_ENVIRONMENT !== "local") throw new Error("Recovery test unavailable");

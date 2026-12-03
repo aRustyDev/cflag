@@ -100,6 +100,11 @@ export default {
     if (env.CFLAG_TEST_FAULTS && env.CFLAG_RECOVERY_TEST_GATE && env.CFLAG_ENVIRONMENT === "local" && url.pathname === "/__poc/recovery-catalog-initialize" && request.method === "POST") {
       return Response.json(await env.CFLAG_CAPTURE.testInitializeRecoveryCatalog());
     }
+    if (env.CFLAG_TEST_FAULTS && env.CFLAG_RECOVERY_TEST_GATE && env.CFLAG_ENVIRONMENT === "local" && url.pathname === "/__poc/recovery-inventory" && request.method === "POST") {
+      const body = await request.json() as { generation?: unknown };
+      if (typeof body.generation !== "number") return new Response("Invalid generation", { status: 400 });
+      return Response.json(await env.CFLAG_CAPTURE.testRecoveryInventory(body.generation));
+    }
     if (env.CFLAG_TEST_FAULTS && env.CFLAG_RECOVERY_TEST_GATE && env.CFLAG_ENVIRONMENT === "local" && url.pathname === "/__poc/recovery-facts-initialize" && request.method === "POST") {
       const body = await request.json() as { runId?: unknown };
       if (typeof body.runId !== "string") return new Response("Invalid run", { status: 400 });
