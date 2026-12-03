@@ -43,6 +43,7 @@ export class RecoveryAdmission extends DurableObject {
     super(ctx, env);
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS recovery_admission (id INTEGER PRIMARY KEY CHECK (id = 1), state TEXT NOT NULL, generation INTEGER NOT NULL)");
     ctx.storage.sql.exec("INSERT OR IGNORE INTO recovery_admission(id, state, generation) VALUES (1, 'held', 0)");
+    ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS recovery_hold_start (id INTEGER PRIMARY KEY CHECK(id = 1), generation INTEGER NOT NULL, started_at_ms INTEGER NOT NULL)");
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS recovery_operations (id TEXT PRIMARY KEY, kind TEXT NOT NULL)");
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS recovery_operation_details (id TEXT PRIMARY KEY, generation INTEGER NOT NULL, started_at_ms INTEGER NOT NULL, context TEXT)");
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS recovery_catalog_deferred (id INTEGER PRIMARY KEY CHECK(id = 1), revision INTEGER NOT NULL)");
@@ -60,13 +61,31 @@ export class RecoveryAdmission extends DurableObject {
     return current.state === "held" && current.active === 0 && current.generation === generation && !this.ctx.storage.sql.exec("SELECT id FROM recovery_catalog_deferred WHERE id = 1").toArray().length;
   }
 
-  async testCheckpoint(generation: number, actor: string) {
-    const result = this.ctx.storage.transactionSync(() => this.heldForDecision(generation) ? this.testDecisions().checkpointNow(generation, actor) : null);
+  async testStartCheckpoint(generation: number, actor: string) {
+    const result = this.ctx.storage.transactionSync(() => this.heldForDecision(generation) ? this.testDecisions().startCheckpoint(generation, actor) : null);
     await this.ctx.storage.sync(); return result;
   }
 
+  async testSealCheckpoint(generation: number, id: string, manifest: unknown, actor: string): Promise<boolean> {
+    const result = this.ctx.storage.transactionSync(() => this.heldForDecision(generation) && this.testDecisions().sealCheckpoint(generation, id, manifest, actor));
+    await this.ctx.storage.sync(); return result;
+  }
+
+  async testCancelCheckpoint(generation: number, id: string, actor: string): Promise<boolean> {
+    const result = this.ctx.storage.transactionSync(() => this.heldForDecision(generation) && this.testDecisions().cancelCheckpoint(generation, id, actor));
+    await this.ctx.storage.sync(); return result;
+  }
+
+  async testRecoveryManifest(caseId: string, generation: number) {
+    return this.ctx.storage.transactionSync(() => this.heldForDecision(generation) ? this.testDecisions().recoveryManifest(caseId, generation) : null);
+  }
+
   async testBeginRecovery(generation: number, checkpointId: string, actor: string) {
-    const result = this.ctx.storage.transactionSync(() => this.heldForDecision(generation) ? this.testDecisions().begin(generation, checkpointId, actor) : null);
+    const result = this.ctx.storage.transactionSync(() => {
+      if (!this.heldForDecision(generation)) return null;
+      const hold = this.ctx.storage.sql.exec<{ started_at_ms: number }>("SELECT started_at_ms FROM recovery_hold_start WHERE id = 1 AND generation = ?", generation).toArray()[0];
+      return hold ? this.testDecisions().begin(generation, checkpointId, actor, hold.started_at_ms) : null;
+    });
     await this.ctx.storage.sync(); return result;
   }
 
@@ -241,6 +260,7 @@ export class RecoveryAdmission extends DurableObject {
       const current = this.statusSync();
       if (current.state === "open") {
         this.ctx.storage.sql.exec("UPDATE recovery_admission SET state = ?, generation = generation + 1 WHERE id = 1", current.active ? "draining" : "held");
+        this.ctx.storage.sql.exec("INSERT INTO recovery_hold_start(id, generation, started_at_ms) VALUES (1, ?, ?) ON CONFLICT(id) DO UPDATE SET generation = excluded.generation, started_at_ms = excluded.started_at_ms", current.generation + 1, Date.now());
       }
       return this.statusSync();
     });
@@ -253,7 +273,7 @@ export class RecoveryAdmission extends DurableObject {
     const result = this.ctx.storage.transactionSync(() => {
       const current = this.statusSync();
       if (current.state !== "held" || current.active !== 0 || current.generation !== generation || this.ctx.storage.sql.exec("SELECT id FROM recovery_catalog_deferred WHERE id = 1").toArray().length) return false;
-      if ((this.env as { CFLAG_RECOVERY_TEST_CONTROLS?: boolean }).CFLAG_RECOVERY_TEST_CONTROLS && !this.testDecisions().completeOnOpen(generation)) return false;
+      if ((this.env as { CFLAG_RECOVERY_TEST_CONTROLS?: boolean }).CFLAG_RECOVERY_TEST_CONTROLS && (this.testDecisions().checkpointInProgress() || !this.testDecisions().completeOnOpen(generation))) return false;
       this.ctx.storage.sql.exec("UPDATE recovery_admission SET state = 'open' WHERE id = 1");
       return true;
     });
