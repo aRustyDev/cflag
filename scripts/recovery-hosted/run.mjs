@@ -76,7 +76,9 @@ try {
   await expectStatus("/gate/restart", 500);
   assert.equal((await post("/gate/open", { generation: 2 })).opened, false, "an interrupted checkpoint must remain held");
   const checkpoints = await post("/checkpoint", { generation: 2, id: marker.id });
-  assert.deepEqual(checkpoints, { sealed: true, names: ["catalog", "main"] });
+  assert.equal(checkpoints.sealed, true);
+  assert.deepEqual(checkpoints.names, ["catalog", "main"]);
+  assert.match(checkpoints.evidenceDigest, /^[0-9a-f]{64}$/);
   evidence.checkpointStartedAtMs = marker.capturedAtMs;
   evidence.observations.syntheticCheckpointMarker = marker;
   evidence.observations.checkpoints = checkpoints; await save();
@@ -106,6 +108,7 @@ try {
   assert.equal((await post("/gate/open", { generation: 3 })).opened, false);
   evidence.observations.syntheticRecoveryCase = { ...recovery, startedAtMs: recoveryStatus.startedAtMs }; await save();
   await expectStatus("/restore", 400, { name: "main", bookmark: "substitute", generation: 3, caseId: recovery.id });
+  await expectStatus("/restore", 409, { name: "main", generation: 3, caseId: recovery.id, testMissingEvidence: true });
   for (const name of ["catalog", "main"]) {
     const result = await post("/restore", { name, generation: 3, caseId: recovery.id });
     assert(typeof result.undo === "string" && result.undo.length > 10);
