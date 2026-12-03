@@ -65,6 +65,7 @@ try {
   const create = await post("/v1/runs", { flagKey: "recovery-report", startsAtMs: now - 1800000, endsAtMs: now + 3600000, attributionMs: 1000, deliveryGraceMs: 1000, conversionEvent: "purchase" }, { "Cf-Access-Jwt-Assertion": token, "Idempotency-Key": "create" });
   assert.equal(create.status, 201, await create.clone().text());
   const run = await create.json();
+  assert.equal(await (await post("/__poc/recovery-facts-initialize", { runId: run.runId })).json(), true);
   assert.equal((await post("/__poc/setup-ledger", { runId: run.runId })).status, 200);
   const first = await submit(run.runId, "first");
   const before = await job(first.jobId);
