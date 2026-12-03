@@ -18,4 +18,6 @@ This is a mechanism test, **not** a release qualification. The admission object 
 
 To exercise an uncertain handler after a successful run, retain the same loopback controller and Worker name, then explicitly set `CFLAG_RECOVERY_TEST_UNCERTAIN=1` and run `node scripts/recovery-hosted/uncertain.mjs`. This deliberately leaves one synthetic operation unresolved and the rehearsal barrier draining even across restart; it does not clear or expire the operation. Preserve the isolated fixture for review. Never run this test against application data.
 
+On a separate, fresh isolated fixture, `CFLAG_RECOVERY_TEST_COORDINATED=1 node scripts/recovery-hosted/coordinated.mjs` admits synthetic control, capture and report leases, holds and restarts the barrier, and checks that all three remain outstanding until their synthetic completions. It ends held. This verifies the coordinator's lease transitions only: it does not invoke the actual application paths or establish that real effects have stopped or were reconciled.
+
 The fixture records a returned undo bookmark with the test barrier before marking a restore scheduled. Its hosted runner checks retrieval after barrier restart. A failure between scheduling and recording remains uncertain and may lose the bookmark; this does not implement production recovery or undo.
