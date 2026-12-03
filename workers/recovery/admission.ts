@@ -14,6 +14,7 @@ function validContext(kind: AdmissionKind, context: unknown): context is Admissi
   if (kind === "capture" && value.type === "capture") return keys.length === 3 && typeof value.runId === "string" && safeIdentifier.test(value.runId) && typeof value.producerId === "string" && safeIdentifier.test(value.producerId);
   if (kind === "report" && value.type === "report-job") return keys.length === 2 && typeof value.jobId === "string" && uuid.test(value.jobId);
   if (kind === "report" && value.type === "report-schedule") return (keys.length === 2 || (keys.length === 3 && typeof value.jobId === "string" && uuid.test(value.jobId))) && Number.isSafeInteger(value.scheduledAtMs) && (value.scheduledAtMs as number) >= 0 && keys.every(key => ["type", "scheduledAtMs", "jobId"].includes(key));
+  if (kind === "control" && (value.type === "catalog-alarm" || value.type === "catalog-recovery")) return keys.length === 1;
   return false;
 }
 
@@ -34,6 +35,7 @@ export class RecoveryAdmission extends DurableObject {
     ctx.storage.sql.exec("INSERT OR IGNORE INTO recovery_admission(id, state, generation) VALUES (1, 'held', 0)");
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS recovery_operations (id TEXT PRIMARY KEY, kind TEXT NOT NULL)");
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS recovery_operation_details (id TEXT PRIMARY KEY, generation INTEGER NOT NULL, started_at_ms INTEGER NOT NULL, context TEXT)");
+    ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS recovery_catalog_deferred (id INTEGER PRIMARY KEY CHECK(id = 1), revision INTEGER NOT NULL)");
   }
 
   private statusSync(): RecoveryAdmissionStatus {
@@ -69,6 +71,61 @@ export class RecoveryAdmission extends DurableObject {
       this.ctx.storage.sql.exec("INSERT INTO recovery_operations(id, kind) VALUES (?, ?)", id, kind);
       this.ctx.storage.sql.exec("INSERT INTO recovery_operation_details(id, generation, started_at_ms, context) VALUES (?, ?, ?, ?)", id, current.generation, Date.now(), context === undefined ? null : JSON.stringify(context));
       return { id, generation: current.generation };
+    });
+    await this.ctx.storage.sync();
+    return result;
+  }
+
+  /** Admit an alarm or durably record that its migration needs reconciliation. */
+  async beginCatalogAlarm(): Promise<{ id: string; generation: number } | null> {
+    const result = this.ctx.storage.transactionSync(() => {
+      const current = this.statusSync();
+      if (current.state !== "open") {
+        this.ctx.storage.sql.exec("INSERT INTO recovery_catalog_deferred(id, revision) VALUES (1, 1) ON CONFLICT(id) DO UPDATE SET revision = revision + 1");
+        return null;
+      }
+      const id = crypto.randomUUID();
+      this.ctx.storage.sql.exec("INSERT INTO recovery_operations(id, kind) VALUES (?, 'control')", id);
+      this.ctx.storage.sql.exec("INSERT INTO recovery_operation_details(id, generation, started_at_ms, context) VALUES (?, ?, ?, ?)", id, current.generation, Date.now(), JSON.stringify({ type: "catalog-alarm" }));
+      return { id, generation: current.generation };
+    });
+    await this.ctx.storage.sync();
+    return result;
+  }
+
+  async deferredCatalog(): Promise<{ revision: number } | null> {
+    return this.ctx.storage.sql.exec<{ revision: number }>("SELECT revision FROM recovery_catalog_deferred WHERE id = 1").toArray()[0] ?? null;
+  }
+
+  /** Test-only callers must independently authorize and reconcile this work. */
+  async beginCatalogRecovery(generation: number): Promise<{ id: string; revision: number } | null> {
+    const result = this.ctx.storage.transactionSync(() => {
+      const current = this.statusSync();
+      const pending = this.ctx.storage.sql.exec<{ revision: number }>("SELECT revision FROM recovery_catalog_deferred WHERE id = 1").toArray()[0];
+      if (current.state !== "held" || current.active !== 0 || current.generation !== generation || !pending) return null;
+      const id = crypto.randomUUID();
+      this.ctx.storage.sql.exec("INSERT INTO recovery_operations(id, kind) VALUES (?, 'control')", id);
+      this.ctx.storage.sql.exec("INSERT INTO recovery_operation_details(id, generation, started_at_ms, context) VALUES (?, ?, ?, ?)", id, generation, Date.now(), JSON.stringify({ type: "catalog-recovery" }));
+      this.ctx.storage.sql.exec("UPDATE recovery_admission SET state = 'draining' WHERE id = 1");
+      return { id, revision: pending.revision };
+    });
+    await this.ctx.storage.sync();
+    return result;
+  }
+
+  /** A later deferred alarm invalidates the observed revision and keeps the hold. */
+  async completeCatalogRecovery(id: string, revision: number): Promise<boolean> {
+    if (!uuid.test(id) || !Number.isSafeInteger(revision) || revision < 1) return false;
+    const result = this.ctx.storage.transactionSync(() => {
+      const current = this.statusSync();
+      const operation = this.ctx.storage.sql.exec<{ context: string | null }>("SELECT d.context FROM recovery_operation_details d JOIN recovery_operations o ON o.id = d.id WHERE o.id = ? AND o.kind = 'control'", id).toArray()[0];
+      const pending = this.ctx.storage.sql.exec<{ revision: number }>("SELECT revision FROM recovery_catalog_deferred WHERE id = 1").toArray()[0];
+      if (current.state !== "draining" || !operation?.context || JSON.parse(operation.context).type !== "catalog-recovery" || pending?.revision !== revision) return false;
+      this.ctx.storage.sql.exec("DELETE FROM recovery_catalog_deferred WHERE id = 1");
+      this.ctx.storage.sql.exec("DELETE FROM recovery_operations WHERE id = ?", id);
+      this.ctx.storage.sql.exec("DELETE FROM recovery_operation_details WHERE id = ?", id);
+      if (this.statusSync().active === 0) this.ctx.storage.sql.exec("UPDATE recovery_admission SET state = 'held' WHERE id = 1");
+      return true;
     });
     await this.ctx.storage.sync();
     return result;
@@ -120,7 +177,7 @@ export class RecoveryAdmission extends DurableObject {
     if (!Number.isSafeInteger(generation) || generation < 0) return false;
     const result = this.ctx.storage.transactionSync(() => {
       const current = this.statusSync();
-      if (current.state !== "held" || current.active !== 0 || current.generation !== generation) return false;
+      if (current.state !== "held" || current.active !== 0 || current.generation !== generation || this.ctx.storage.sql.exec("SELECT id FROM recovery_catalog_deferred WHERE id = 1").toArray().length) return false;
       this.ctx.storage.sql.exec("UPDATE recovery_admission SET state = 'open' WHERE id = 1");
       return true;
     });
