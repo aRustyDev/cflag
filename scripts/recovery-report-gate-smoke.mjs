@@ -84,6 +84,10 @@ try {
   assert.equal(failed.state, "pending"); assert.equal(failed.error, "report_unavailable");
   const pending = await gate("outstanding");
   assert.equal(pending.operations.length, 1); assert.equal(pending.operations[0].kind, "report");
+  assert.equal(pending.operations[0].generation, 0);
+  assert.deepEqual(pending.operations[0].context, { type: "report-job", jobId: second.jobId });
+  assert.equal(await gate("select-job", { id: pending.operations[0].id, jobId: first.jobId }), false);
+  assert.deepEqual(await gate("outstanding"), pending);
   assert.deepEqual(await gate("hold"), { state: "draining", generation: 1, active: 1 });
   assert.equal((await report(second.jobId)).status, 503);
   await stop(); await start();
@@ -109,6 +113,13 @@ try {
   assert.equal((await job(third.jobId)).error, "report_unavailable");
   assert.equal((await job(fourth.jobId)).attempts, 0);
   assert.deepEqual(await gate("hold"), { state: "draining", generation: 2, active: 1 });
-  assert.equal((await gate("outstanding")).operations[0].kind, "report");
+  const scheduledPending = (await gate("outstanding")).operations[0];
+  assert.equal(scheduledPending.kind, "report");
+  assert.equal(scheduledPending.context.type, "report-schedule");
+  assert.equal(scheduledPending.context.jobId, third.jobId);
+  assert(Number.isSafeInteger(scheduledPending.context.scheduledAtMs));
+  await stop(); await start();
+  assert.deepEqual((await gate("outstanding")).operations[0], scheduledPending);
+  assert.equal((await job(fourth.jobId)).attempts, 0);
   console.log("PASS local report service and scheduler honor held admission and retain uncertain work across restart");
 } finally { await stop(); await rm(root, { recursive: true, force: true }); }
