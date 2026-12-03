@@ -1,6 +1,7 @@
 import { ExperimentCatalog } from "../../workers/api/index";
 import { ExperimentFacts, hashFacts, type Fact, type RunContract } from "../../workers/api/facts";
 import type { DraftRun } from "../../workers/api/admin";
+import { RecoveryAdmission } from "../../workers/recovery/admission";
 
 // These subclasses belong only to this isolated rehearsal Worker. They are not
 // exported by the application Worker or bound to existing staging namespaces.
@@ -14,8 +15,11 @@ export class RecoveryFacts extends ExperimentFacts {
   async scheduleRestore(bookmark: string) { return this.ctx.storage.onNextSessionRestoreBookmark(bookmark); }
   async restart() { this.ctx.abort("recovery rehearsal restart"); }
 }
+export class RecoveryBarrier extends RecoveryAdmission {
+  async restart() { this.ctx.abort("recovery admission rehearsal restart"); }
+}
 
-type Env = { CATALOG: DurableObjectNamespace<RecoveryCatalog>; FACTS: DurableObjectNamespace<RecoveryFacts> };
+type Env = { CATALOG: DurableObjectNamespace<RecoveryCatalog>; FACTS: DurableObjectNamespace<RecoveryFacts>; GATE: DurableObjectNamespace<RecoveryBarrier> };
 const runId = "rehearsal-run";
 const actor = "rehearsal-operator";
 const producer = "rehearsal-producer";
@@ -40,12 +44,22 @@ async function append(env: Env, name: FactName, eventId: string) {
   return facts(env, name).append(run, await hashFacts([fact]), false, producer);
 }
 
-export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
+async function route(request: Request, env: Env): Promise<Response> {
     if (request.method !== "POST") return new Response("not found", { status: 404 });
     const path = new URL(request.url).pathname;
-    const body = await request.json() as { name?: unknown; bookmark?: unknown };
+    const body = await request.json() as { name?: unknown; bookmark?: unknown; id?: unknown; generation?: unknown };
     const c = catalog(env);
+    const gate = env.GATE.getByName("rehearsal-barrier");
+    if (path === "/gate/status") return Response.json(await gate.status());
+    if (path === "/gate/hold") return Response.json(await gate.hold());
+    if (path === "/gate/open") return Response.json({ opened: typeof body.generation === "number" && await gate.open(body.generation) });
+    if (path === "/gate/begin") return Response.json({ operation: await gate.begin("capture") });
+    if (path === "/gate/finish") return Response.json({ finished: typeof body.id === "string" && await gate.finish(body.id) });
+    if (path === "/gate/restart") { await gate.restart(); return new Response(null, { status: 204 }); }
+    if (["/checkpoint", "/restore", "/restart", "/reconcile-authority"].includes(path)) {
+      const status = await gate.status();
+      if (status.state !== "held" || status.active !== 0) return Response.json({ error: "not_quiescent" }, { status: 409 });
+    }
     if (path === "/seed") {
       const now = Date.now();
       const run: DraftRun = { runId, project: "cflag", environment: "recovery-rehearsal", revision: 1,
@@ -92,5 +106,16 @@ export default {
     }
     if (path === "/reconcile-authority") return Response.json({ status: await c.setGrant("rehearsal-admin", actor, [], "reconcile") });
     return new Response("not found", { status: 404 });
+}
+
+export default {
+  async fetch(request: Request, env: Env): Promise<Response> {
+    const path = new URL(request.url).pathname;
+    if (!["/seed", "/later", "/replay"].includes(path)) return route(request, env);
+    const gate = env.GATE.getByName("rehearsal-barrier");
+    const operation = await gate.begin(path === "/seed" ? "control" : "capture");
+    if (!operation) return Response.json({ error: "recovery_hold" }, { status: 503 });
+    try { return await route(request, env); }
+    finally { await gate.finish(operation.id); }
   },
 };

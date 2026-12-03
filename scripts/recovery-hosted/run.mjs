@@ -20,6 +20,10 @@ async function post(path, input = {}) {
   if (!response.ok) throw new Error(`${path} returned HTTP ${response.status}`);
   return response.json();
 }
+async function expectStatus(path, expected, input = {}) {
+  const response = await fetch(new URL(path, url), { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(input), redirect: "error", signal: AbortSignal.timeout(30_000) });
+  assert.equal(response.status, expected, `${path} returned an unexpected status`);
+}
 try {
   const identityResponse = await fetch(new URL("/__rehearsal_identity", url), { redirect: "error", signal: AbortSignal.timeout(10_000) });
   assert(identityResponse.ok);
@@ -27,6 +31,22 @@ try {
   const initial = await post("/read");
   assert.equal(initial.run, null, "refusing to seed an existing rehearsal");
   assert.equal(initial.main.total, 0); assert.equal(initial.adjacent.total, 0);
+  assert.deepEqual(await post("/gate/status"), { state: "held", generation: 0, active: 0 });
+  assert.equal((await post("/gate/open", { generation: 0 })).opened, true);
+  const competing = Array.from({ length: 24 }, () => post("/gate/begin"));
+  const holding = post("/gate/hold");
+  const [admissions, firstHold] = await Promise.all([Promise.all(competing), holding]);
+  const accepted = admissions.map(value => value.operation).filter(Boolean);
+  assert.equal(new Set(accepted.map(value => value.id)).size, accepted.length);
+  assert.equal(firstHold.generation, 1);
+  const raced = await post("/gate/status");
+  assert.equal(raced.active, accepted.length);
+  assert.equal(raced.state, accepted.length ? "draining" : "held");
+  assert.equal((await post("/gate/begin")).operation, null);
+  for (const operation of accepted) assert.equal((await post("/gate/finish", { id: operation.id })).finished, true);
+  assert.deepEqual(await post("/gate/status"), { state: "held", generation: 1, active: 0 });
+  evidence.observations.concurrentAdmissions = { attempted: admissions.length, accepted: accepted.length, drained: true }; await save();
+  assert.equal((await post("/gate/open", { generation: 1 })).opened, true);
   const seed = await post("/seed");
   assert.equal(seed.run.environment, "recovery-rehearsal");
   assert.equal(seed.baseline.inserted, 1); assert.equal(seed.adjacent.inserted, 1);
@@ -35,11 +55,27 @@ try {
   const before = await post("/read");
   assert.equal(before.authorized, true); assert.equal(before.main.total, 1); assert.equal(before.adjacent.total, 1);
   assert.deepEqual(before.report, seed.report);
+  const parked = (await post("/gate/begin")).operation;
+  assert(parked?.id);
+  const draining = await post("/gate/hold");
+  assert.deepEqual(draining, { state: "draining", generation: 2, active: 1 });
+  await expectStatus("/later", 503);
+  await expectStatus("/checkpoint", 409);
+  assert.equal((await post("/gate/open", { generation: 2 })).opened, false);
+  assert.equal((await post("/gate/begin")).operation, null);
+  assert.equal((await post("/gate/finish", { id: "unknown" })).finished, false);
+  await expectStatus("/gate/restart", 500);
+  assert.deepEqual(await post("/gate/status"), draining, "interrupted in-flight work must remain draining after restart");
+  assert.equal((await post("/gate/finish", { id: parked.id })).finished, true);
+  assert.equal((await post("/gate/finish", { id: parked.id })).finished, false);
+  assert.deepEqual(await post("/gate/status"), { state: "held", generation: 2, active: 0 });
+  evidence.observations.draining = draining; await save();
   evidence.checkpointStartedAtMs = Date.now();
   const checkpoints = await post("/checkpoint");
   assert(typeof checkpoints.catalog === "string" && checkpoints.catalog.length > 10);
   assert(typeof checkpoints.facts === "string" && checkpoints.facts.length > 10);
   evidence.observations.checkpoints = checkpoints; await save();
+  assert.equal((await post("/gate/open", { generation: 2 })).opened, true);
   const later = await post("/later");
   assert.equal(later.receipt.inserted, 1); assert.equal(later.revoked, 200);
   assert.equal(later.receipt.receipts[0].sequence, 2);
@@ -50,6 +86,8 @@ try {
   evidence.restoreStartedAtMs = Date.now();
   evidence.testCheckpointAgeMs = evidence.restoreStartedAtMs - evidence.checkpointStartedAtMs;
   const started = performance.now();
+  assert.deepEqual(await post("/gate/hold"), { state: "held", generation: 3, active: 0 });
+  await expectStatus("/later", 503);
   for (const [name, bookmark] of [["catalog", checkpoints.catalog], ["main", checkpoints.facts]]) {
     const result = await post("/restore", { name, bookmark });
     assert(typeof result.undo === "string" && result.undo.length > 10);
@@ -65,17 +103,22 @@ try {
   assert.deepEqual(restored.run, seed.run); assert.equal(restored.authorized, true);
   assert.equal(restored.main.total, 1); assert.equal(restored.main.watermark, 1);
   assert.equal(restored.adjacent.total, 1); assert.deepEqual(restored.report, seed.report);
-  const replay = await post("/replay");
-  assert.equal(replay.receipt.duplicates, 1); assert.deepEqual(replay.receipt.receipts, seed.baseline.receipts);
-  evidence.observations.restored = restored; evidence.observations.replay = replay; await save();
-  // The actual service remains unavailable for this test: there is no public
-  // ingress or scheduler. This exercises reconciliation, not a production hold.
+  await expectStatus("/replay", 503);
+  evidence.observations.restored = restored; await save();
+  // The real application is not bound to this gate. Only the synthetic
+  // fixture is held; its loss decision and reopening are simulations.
   const reconciled = await post("/reconcile-authority"); assert.equal(reconciled.status, 200);
   const final = await post("/read");
   assert.equal(final.authorized, false); assert.equal(final.main.total, 1); assert.equal(final.adjacent.total, 1);
   assert.deepEqual(final.report, seed.report);
   evidence.observations.final = final;
   evidence.observations.syntheticLossDecision = { receipt: later.receipt.receipts[0], disposition: "outside_checkpoint_accepted_for_test_only" };
+  await save();
+  assert.equal((await post("/gate/open", { generation: 2 })).opened, false, "a stale hold decision must not reopen the gate");
+  assert.equal((await post("/gate/open", { generation: 3 })).opened, true);
+  const replay = await post("/replay");
+  assert.equal(replay.receipt.duplicates, 1); assert.deepEqual(replay.receipt.receipts, seed.baseline.receipts);
+  evidence.observations.replay = replay;
   evidence.testReconciliationMs = Math.round(performance.now() - started);
   assert(evidence.testCheckpointAgeMs >= 0 && evidence.testCheckpointAgeMs <= 3_600_000, "test checkpoint exceeds the one-hour target");
   assert(evidence.testReconciliationMs <= 3_600_000, "test reconciliation exceeds the one-hour target");
