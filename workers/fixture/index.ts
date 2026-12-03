@@ -3,6 +3,7 @@ import type { LifecycleAction } from "../api/facts";
 import type { RecoveryAdmission } from "../recovery/admission";
 import type { AdmissionContext } from "../../packages/recovery-admission";
 import { withAdmission } from "../../packages/recovery-admission";
+import { productionReleaseHeld } from "../../packages/release-hold";
 import type { ReportRunner } from "../report";
 import { scopeName } from "../names";
 import { assign } from "./assignment";
@@ -32,6 +33,7 @@ interface Env {
   CFLAG_BENCHMARK_AUDIENCE: string;
   CFLAG_BENCHMARK_ACTOR: string;
   CFLAG_RECOVERY_TEST_GATE?: boolean;
+  CFLAG_PRODUCTION_RELEASE_HOLD?: boolean;
   RECOVERY_GATE?: DurableObjectNamespace<RecoveryAdmission>;
   CFLAG_PROJECT?: string;
   CFLAG_ENVIRONMENT?: string;
@@ -56,6 +58,7 @@ async function admittedAction(request: Request, env: Env, action: () => Promise<
 
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
+    if (productionReleaseHeld(env)) return new Response("Production release hold", { status: 503 });
     const denied = await authorizeApp(request, env);
     if (denied) return denied;
     const url = new URL(request.url);

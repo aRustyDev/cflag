@@ -62,6 +62,7 @@ export const apiWorker = defineWorker({
     FACTS: facts,
     CFLAG_PROJECT: bindings.text(project),
     CFLAG_ENVIRONMENT: bindings.text(environment),
+    ...(production ? { CFLAG_PRODUCTION_RELEASE_HOLD: bindings.json(true) } : {}),
     FLAGSHIP_ACCOUNT_ID: bindings.text(process.env.FLAGSHIP_ACCOUNT_ID ?? ""),
     FLAGSHIP_APP_ID: bindings.text(flagshipAppId),
     FLAGSHIP_API_TOKEN: bindings.secret(),
@@ -94,6 +95,7 @@ export const reportWorker = defineWorker({
     CATALOG: catalog, FACTS: facts,
     CFLAG_PROJECT: bindings.text(project),
     CFLAG_ENVIRONMENT: bindings.text(environment),
+    ...(production ? { CFLAG_PRODUCTION_RELEASE_HOLD: bindings.json(true) } : {}),
     CFLAG_TEST_FAULTS: bindings.json(process.env.CFLAG_TEST_FAULTS === "1"),
     CFLAG_POC_FIXTURES: bindings.json(process.env.CFLAG_POC_FIXTURES === "1"),
     ...(recoveryWorker ? { CFLAG_RECOVERY_TEST_GATE: bindings.json(true), RECOVERY_GATE: recoveryGate } : {}),
@@ -112,6 +114,7 @@ export default defineConfig({
     env: {
       CFLAG_TEST_FAULTS: bindings.json(process.env.CFLAG_TEST_FAULTS === "1"),
       CFLAG_ENVIRONMENT: bindings.text(environment),
+      ...(production ? { CFLAG_PRODUCTION_RELEASE_HOLD: bindings.json(true) } : {}),
       ...(production || appAccessTestGate === "1" ? { CFLAG_APP_ACCESS_ISSUER: bindings.text(process.env.ACCESS_ISSUER ?? ""), CFLAG_APP_ACCESS_AUDIENCE: bindings.text(production?.appAudience ?? process.env.CFLAG_APP_ACCESS_AUDIENCE ?? "") } : {}),
       ...(appAccessTestGate === "1" ? { CFLAG_APP_ACCESS_TEST_GATE: bindings.json(true), CFLAG_APP_ACCESS_TEST_JWKS: bindings.json(process.env.CFLAG_TEST_JWKS ? JSON.parse(process.env.CFLAG_TEST_JWKS) : null) } : {}),
       ...(recoveryWorker ? { CFLAG_RECOVERY_TEST_GATE: bindings.json(true), RECOVERY_GATE: recoveryGate, CFLAG_PROJECT: bindings.text(project), CFLAG_RECOVERY_REPORT: bindings.worker({ worker: reportName, exportName: "ReportRunner" }) } : {}),

@@ -10,6 +10,7 @@ import { ExperimentFacts, fixtureRuns, hashFacts, normalizeFacts } from "./facts
 import type { CaptureResult, LifecycleAction, RunContract } from "./facts";
 import type { LifecycleGateReceipt } from "./facts";
 import { LifecycleControls } from "./lifecycle";
+import { productionReleaseHeld } from "../../packages/release-hold";
 export { ExperimentFacts } from "./facts";
 
 type Reservation = { ok: true; record: string; completed: boolean } | { ok: false };
@@ -30,6 +31,7 @@ interface Env extends AdminEnv {
   CFLAG_PRODUCERS: string[];
   CFLAG_BENCHMARK_RUN_ID: string;
   CFLAG_RECOVERY_TEST_GATE?: boolean;
+  CFLAG_PRODUCTION_RELEASE_HOLD?: boolean;
   RECOVERY_GATE?: DurableObjectNamespace<RecoveryAdmission>;
 }
 
@@ -443,6 +445,7 @@ export class Capture extends WorkerEntrypoint<Env, { producerId: string }> {
   }
 
   async conversionMetric(runId: string): Promise<string | null> {
+    if (productionReleaseHeld(this.env)) throw new Error("Production release hold");
     if (!this.ctx.props?.producerId || !this.#allowsRun(this.ctx.props.producerId, runId)) return null;
     return (await this.#confirmedDraft(runId))?.conversionEvent ?? null;
   }
@@ -457,6 +460,7 @@ export class Capture extends WorkerEntrypoint<Env, { producerId: string }> {
   }
 
   async append(runId: string, input: unknown, interruptBeforeCommit = false, testReceiptTime?: number, testEvidenceFault?: string): Promise<CaptureResult> {
+    if (productionReleaseHeld(this.env)) throw new Error("Production release hold");
     if (!this.env.CFLAG_RECOVERY_TEST_GATE) return this.#append(runId, input, interruptBeforeCommit, testReceiptTime);
     if (!this.env.RECOVERY_GATE) throw new Error("Recovery admission unavailable");
     const gate = this.env.RECOVERY_GATE.getByName("recovery/" + scopeName(this.env.CFLAG_PROJECT, this.env.CFLAG_ENVIRONMENT));
@@ -566,6 +570,7 @@ export class Capture extends WorkerEntrypoint<Env, { producerId: string }> {
 
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+    if (productionReleaseHeld(env)) return new Response("Production release hold", { status: 503 });
     if (!env.CFLAG_RECOVERY_TEST_GATE) return handleAdmin(request, env, ctx);
     if (!env.RECOVERY_GATE) return new Response("Recovery admission unavailable", { status: 503 });
     const gate = env.RECOVERY_GATE.getByName("recovery/" + scopeName(env.CFLAG_PROJECT, env.CFLAG_ENVIRONMENT));
