@@ -10,6 +10,10 @@ const reportLagMs = Number(process.env.CFLAG_REPORT_LAG_MS ?? 60000);
 if (!Number.isSafeInteger(captureLagMs) || captureLagMs < 1 || !Number.isSafeInteger(reportLagMs) || reportLagMs < 1) {
   throw new Error("Diagnostic lag thresholds must be positive integer milliseconds");
 }
+const recoveryTestGate = process.env.CFLAG_RECOVERY_TEST_GATE ?? "0";
+if (!["0", "1"].includes(recoveryTestGate) || (recoveryTestGate === "1" && (environment !== "local" || process.env.CFLAG_TEST_FAULTS !== "1"))) {
+  throw new Error("Recovery test gate requires local test faults and cannot be used in hosted environments");
+}
 if (/^(prod|production)(?:[-_].*)?$/i.test(environment.trim()) && environment !== "production") throw new Error("Use the explicit production environment");
 const production = environment === "production" ? productionProfile(process.env) : null;
 const staging = environment === "staging";
@@ -30,6 +34,17 @@ if ([project, environment].some(value => !value || value.includes("/"))) {
 const catalog = bindings.durableObject({ worker: apiName, exportName: "ExperimentCatalog" });
 const fixtureOperations = bindings.durableObject({ worker: fixtureName, exportName: "FixtureOperations" });
 const facts = bindings.durableObject({ worker: apiName, exportName: "ExperimentFacts" });
+const recoveryGate = bindings.durableObject({ worker: "cflag-recovery-test", exportName: "RecoveryAdmission" });
+
+export const recoveryWorker = recoveryTestGate === "1" ? defineWorker({
+  name: "cflag-recovery-test",
+  entrypoint: "./workers/recovery/index.ts",
+  compatibilityDate,
+  workersDev: false,
+  previewUrls: false,
+  exports: { RecoveryAdmission: exports.durableObject<undefined>({ storage: "sqlite" }) },
+  env: {},
+}) : null;
 
 export const apiWorker = defineWorker({
   name: apiName,
@@ -65,6 +80,7 @@ export const apiWorker = defineWorker({
     CFLAG_PRODUCERS: bindings.json(process.env.CFLAG_PRODUCERS ? JSON.parse(process.env.CFLAG_PRODUCERS) : ["cflag-fixture"]),
     CFLAG_TEST_FAULTS: bindings.json(process.env.CFLAG_TEST_FAULTS === "1"),
     CFLAG_RETENTION_ENABLED: bindings.json(process.env.CFLAG_RETENTION_ENABLED === "1"),
+    ...(recoveryWorker ? { CFLAG_RECOVERY_TEST_GATE: bindings.json(true), RECOVERY_GATE: recoveryGate } : {}),
     REPORT_RUNNER: bindings.worker({ worker: reportName, exportName: "ReportRunner" }),
   },
 });
@@ -100,6 +116,7 @@ export default defineConfig({
     env: {
       CFLAG_TEST_FAULTS: bindings.json(process.env.CFLAG_TEST_FAULTS === "1"),
       CFLAG_CAPTURE_LAG_MS: bindings.json(captureLagMs),
+      ...(recoveryWorker ? { CFLAG_RECOVERY_TEST_GATE: bindings.json(true), RECOVERY_GATE: recoveryGate, CFLAG_PROJECT: bindings.text(project), CFLAG_ENVIRONMENT: bindings.text(environment) } : {}),
       CFLAG_BENCHMARK_RUN_ID: bindings.text(benchmarkRunId),
       CFLAG_BENCHMARK_ISSUER: bindings.text(staging ? process.env.ACCESS_ISSUER ?? "" : ""),
       CFLAG_BENCHMARK_AUDIENCE: bindings.text(staging ? process.env.CFLAG_BENCHMARK_AUDIENCE ?? "" : ""),
