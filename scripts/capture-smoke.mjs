@@ -45,6 +45,13 @@ async function rows(runId) {
   assert.equal(response.status, 200, await response.clone().text());
   return (await response.json()).result[0].rows;
 }
+function storageSamples() {
+  return output.split("\n").filter(line => line.includes('"event":"fact_storage_sample"')).map(line => JSON.parse(line.slice(line.indexOf("{"), line.lastIndexOf("}") + 1)));
+}
+async function waitForSamples(count) {
+  for (let i = 0; i < 50 && storageSamples().length < count; i++) await delay(100);
+  assert(storageSamples().length >= count, "Missing storage observation");
+}
 const eventTime = Date.now();
 const exposure = { schemaVersion: 1, eventId: "exposure-1", occurredAtMs: eventTime, kind: "exposure", subjectKey: "synthetic-subject", policyRevision: 1, arm: "control" };
 const outcome = { schemaVersion: 1, eventId: "outcome-1", occurredAtMs: eventTime + 1, kind: "outcome", subjectKey: "synthetic-subject", policyRevision: 1, conversionEvent: "converted" };
@@ -52,9 +59,18 @@ try {
   await start();
   await capture("poc-full", [exposure], 503, "before_commit");
   assert.deepEqual(await rows("poc-full"), []);
+  await delay(100);
+  assert.equal(storageSamples().length, 0, "Rolled-back captures must not emit a successful storage sample");
   await capture("poc-full", [exposure], 503, "lost_reply");
+  await waitForSamples(1);
+  const firstSample = storageSamples()[0];
+  assert(Number.isSafeInteger(firstSample.databaseBytes) && firstSample.databaseBytes > 0);
+  assert(Number.isSafeInteger(firstSample.observedAtMs));
+  assert(!JSON.stringify(firstSample).includes(exposure.subjectKey));
+  assert(!JSON.stringify(firstSample).includes(exposure.eventId));
   const firstRetry = await capture("poc-full", [exposure]);
   const secondRetry = await capture("poc-full", [exposure]);
+  if (Date.now() - firstSample.observedAtMs < 60_000) assert.equal(storageSamples().length, 1, "Rapid retries should share the sampled observation");
   assert.deepEqual(firstRetry, secondRetry);
   assert.equal((await rows("poc-full")).length, 1);
   assert.deepEqual(firstRetry, { ok: true, inserted: 0, duplicates: 1, receipts: [{ producerId: "cflag-fixture", eventId: "exposure-1", sequence: 1 }] });
@@ -74,6 +90,7 @@ try {
   assert.deepEqual(await rows("poc-full"), initial);
   console.log("PASS committed rows survive restart");
   assert.deepEqual(await capture("poc-full", [exposure]), firstRetry);
+  await waitForSamples(2);
   assert.deepEqual(await rows("poc-full"), initial);
   await capture("poc-full", [{ ...exposure, eventId: "new-event" }, { ...exposure, arm: "treatment" }], 409);
   assert.deepEqual(await rows("poc-full"), initial);

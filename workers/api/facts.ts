@@ -2,6 +2,7 @@ import { DurableObject } from "cloudflare:workers";
 import runs from "../fixture/runs.json";
 import { scopeName } from "../names";
 import { withAdmission } from "../../packages/recovery-admission";
+import { emitDiagnostic } from "../../packages/diagnostics";
 import type { RecoveryAdmission } from "../recovery/admission";
 
 interface RecoveryTestEnv {
@@ -80,6 +81,8 @@ export interface BinaryAggregateV1 {
 }
 
 export class ExperimentFacts extends DurableObject {
+  private lastStorageSampleAtMs: number | null = null;
+
   constructor(ctx: DurableObjectState, env: Cloudflare.Env) {
     super(ctx, env);
     if ((env as RecoveryTestEnv).CFLAG_RECOVERY_TEST_GATE) return;
@@ -99,6 +102,18 @@ export class ExperimentFacts extends DurableObject {
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS lifecycle_gate_events (operation_id TEXT PRIMARY KEY, action TEXT NOT NULL, revision INTEGER NOT NULL, receipt TEXT NOT NULL)");
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS enrollment_holds (start_ms INTEGER NOT NULL, start_sequence INTEGER NOT NULL, end_ms INTEGER)");
     ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS facts_attribution ON facts(kind, subject_key, occurred_at_ms, seq)");
+  }
+
+  /** Best-effort observation during existing traffic; never wakes an idle object. */
+  private sampleStorage(run: Run): void {
+    const now = Date.now();
+    if (this.lastStorageSampleAtMs !== null && now >= this.lastStorageSampleAtMs && now - this.lastStorageSampleAtMs < 60_000) return;
+    try {
+      const databaseBytes = this.ctx.storage.sql.databaseSize;
+      if (!Number.isSafeInteger(databaseBytes) || databaseBytes < 0) return;
+      emitDiagnostic({ event: "fact_storage_sample", scope: { project: run.project, environment: run.environment, runId: run.runId, policyRevision: run.policyRevision }, databaseBytes, observedAtMs: now });
+      this.lastStorageSampleAtMs = now;
+    } catch { /* Observation must never change a committed capture result. */ }
   }
   async testInitializeRecoveryFacts(): Promise<boolean> {
     const env = this.env as RecoveryTestEnv;
@@ -287,6 +302,7 @@ export class ExperimentFacts extends DurableObject {
         return { inserted, duplicates, receipts, ...(producerId === "cflag-benchmark" ? { accounting: { rowsRead, rowsWritten } } : {}) };
       });
       await this.ctx.storage.sync();
+      this.sampleStorage(run);
       return { ok: true, ...counts };
     } catch (error) {
       if (error instanceof Error && (error.message === "outside_outcome_window" || error.message === "delivery_closed" || error.message === "enrollment_held")) {
