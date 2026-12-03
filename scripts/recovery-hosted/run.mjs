@@ -119,6 +119,9 @@ try {
   await expectStatus("/gate/restart", 500);
   assert.equal((await post("/gate/open", { generation: 3 })).opened, false);
   assert.equal(await post("/decision/approve", { generation: 3, caseId: recovery.id }), false);
+  for (const name of ["catalog", "main"]) {
+    assert.equal((await post("/decision/restore-undo", { name, generation: 3, caseId: recovery.id })).undo, evidence.observations[`undo_${name}`], "undo survives barrier restart");
+  }
   // abort() interrupts each request. A 500 is expected, but the restored state
   // below—not the interrupted response—establishes whether the restore worked.
   for (const name of ["catalog", "main"]) {
