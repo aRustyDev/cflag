@@ -113,11 +113,16 @@ try {
     const result = await post("/restore", { name, generation: 3, caseId: recovery.id });
     assert(typeof result.undo === "string" && result.undo.length > 10);
     evidence.observations[`undo_${name}`] = result.undo; await save();
+    await expectStatus("/restore", 409, { name, generation: 3, caseId: recovery.id });
+    await expectStatus("/decision/verify-restore", 409, { name, generation: 3, caseId: recovery.id });
   }
+  await expectStatus("/gate/restart", 500);
+  assert.equal((await post("/gate/open", { generation: 3 })).opened, false);
+  assert.equal(await post("/decision/approve", { generation: 3, caseId: recovery.id }), false);
   // abort() interrupts each request. A 500 is expected, but the restored state
   // below—not the interrupted response—establishes whether the restore worked.
   for (const name of ["catalog", "main"]) {
-    const response = await fetch(new URL("/restart", url), { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ name }), redirect: "error", signal: AbortSignal.timeout(30_000) });
+    const response = await fetch(new URL("/restart", url), { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ name, generation: 3, caseId: recovery.id }), redirect: "error", signal: AbortSignal.timeout(30_000) });
     assert.equal(response.status, 500, `unexpected ${name} restart response`);
   }
   const restored = await post("/read");
@@ -126,6 +131,10 @@ try {
   assert.equal(restored.adjacent.total, 1); assert.deepEqual(restored.report, seed.report);
   await expectStatus("/replay", 503);
   evidence.observations.restored = restored; await save();
+  for (const name of ["catalog", "main"]) {
+    assert.equal((await post("/decision/verify-restore", { name, generation: 3, caseId: recovery.id })).verified, true);
+    await expectStatus("/restart", 409, { name, generation: 3, caseId: recovery.id });
+  }
   const comparison = await post("/decision/reconcile", { generation: 3, caseId: recovery.id });
   assert.deepEqual(comparison.checks.map(check => [check.cursor, check.verdict]), [[1, "matched"], [2, "missing"]]);
   assert.equal(await post("/decision/accept", { generation: 3, caseId: recovery.id, cursor: 1 }), false);

@@ -147,15 +147,31 @@ async function route(request: Request, env: Env): Promise<Response> {
       if (!await manifestMatches(env.EVIDENCE, manifest, body.testMissingEvidence === true)) return Response.json({ error: "checkpoint_evidence_unavailable" }, { status: 409 });
       const entry = manifest.find(item => item.name === body.name);
       if (!entry) return new Response("invalid", { status: 400 });
-      if (body.name === "catalog") return Response.json({ undo: await c.scheduleRestore(entry.bookmark) });
-      if (body.name === "main") return Response.json({ undo: await facts(env, "main").scheduleRestore(entry.bookmark) });
-      return new Response("invalid", { status: 400 });
+      const claim = await gate.testClaimRestore(body.caseId, body.generation, entry.name, actor);
+      if (!claim || claim.bookmark !== entry.bookmark) return Response.json({ error: "restore_not_claimed" }, { status: 409 });
+      const undo = entry.name === "catalog" ? await c.scheduleRestore(claim.bookmark) : await facts(env, "main").scheduleRestore(claim.bookmark);
+      if (!await gate.testMarkRestoreScheduled(body.caseId, body.generation, entry.name, claim.token, actor)) throw new Error("Synthetic restore schedule was not recorded");
+      return Response.json({ undo });
     }
     if (path === "/restart") {
+      if (typeof body.caseId !== "string" || typeof body.generation !== "number" || !["catalog", "main"].includes(String(body.name))) return new Response("invalid", { status: 400 });
+      if (!await gate.testRestoreScheduled(body.caseId, body.generation, String(body.name))) return Response.json({ error: "restore_not_scheduled" }, { status: 409 });
       if (body.name === "catalog") await c.restart();
-      else if (fixed(body.name) && body.name === "main") await facts(env, "main").restart();
-      else return new Response("invalid", { status: 400 });
+      else await facts(env, "main").restart();
       return Response.json({ restarted: true });
+    }
+    if (path === "/decision/verify-restore") {
+      if (typeof body.caseId !== "string" || typeof body.generation !== "number" || !["catalog", "main"].includes(String(body.name))) return new Response("invalid", { status: 400 });
+      if (!await gate.testRestoreScheduled(body.caseId, body.generation, String(body.name))) return Response.json({ error: "restore_not_scheduled" }, { status: 409 });
+      if (body.name === "catalog") {
+        const run = await c.getDraft(runId);
+        const report = await c.latestReport(runId);
+        if (!run || run.runId !== runId || run.revision !== 1 || run.confirmedPolicy?.digest !== "synthetic-policy" || !await c.authorized(actor, "operator") || report?.snapshot?.factWatermark !== 1) return Response.json({ error: "restore_not_verified" }, { status: 409 });
+      } else {
+        const stats = await facts(env, "main").benchmarkStats();
+        if (stats.total !== 1 || stats.exposures !== 1 || stats.outcomes !== 0 || stats.watermark !== 1) return Response.json({ error: "restore_not_verified" }, { status: 409 });
+      }
+      return Response.json({ verified: await gate.testVerifyRestore(body.caseId, body.generation, String(body.name), actor) });
     }
     if (path === "/reconcile-authority") return Response.json({ status: await c.setGrant("rehearsal-admin", actor, [], "reconcile") });
     return new Response("not found", { status: 404 });
