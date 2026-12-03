@@ -24,6 +24,11 @@ assert.deepEqual(draining, { state: "draining", generation: initial.generation +
 assert.equal((await post("/gate/open", JSON.stringify({ generation: draining.generation }))).body.opened, false);
 assert.equal((await post("/gate/restart")).status, 500);
 assert.deepEqual((await post("/gate/status")).body, draining);
+const outstanding = (await post("/gate/outstanding")).body;
+assert.equal(outstanding.operations.length, 1);
+assert.match(outstanding.operations[0].id, /^[0-9a-f-]{36}$/);
+assert.equal(outstanding.operations[0].kind, "control");
+assert.equal(outstanding.next, null);
 assert.equal((await post("/checkpoint")).status, 409);
 assert.equal((await post("/replay")).status, 503);
 assert.deepEqual((await post("/read")).body, before);
