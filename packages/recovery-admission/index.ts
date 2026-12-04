@@ -5,6 +5,7 @@ export type AdmissionContext =
   | { type: "capture"; runId: string; producerId: string; events?: CaptureFingerprint[] }
   | { type: "report-job"; jobId: string }
   | { type: "facts-watermark"; objectId: string; final: boolean }
+  | { type: "facts-lifecycle"; objectId: string; action: "pause" | "resume" | "stop" | "rollback"; revision: number; operationId: string }
   | { type: "report-schedule"; scheduledAtMs: number; jobId?: string }
   | { type: "catalog-alarm" | "catalog-recovery" };
 

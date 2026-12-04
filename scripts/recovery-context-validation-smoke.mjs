@@ -22,4 +22,19 @@ await assert.rejects(gate.begin("control", { type: "facts-watermark", objectId, 
 assert.equal(transactions, 0);
 for (const final of [false, true]) await assert.rejects(gate.begin("report", { type: "facts-watermark", objectId, final }), /entered transaction/);
 assert.equal(transactions, 2);
-console.log("PASS watermark context validation rejects malformed input before storage (Node shim)");
+const lifecycle = { type: "facts-lifecycle", objectId, action: "pause", revision: 2, operationId: "control-op" };
+const badLifecycle = [
+  { ...lifecycle, objectId: "a".repeat(63) },
+  { ...lifecycle, action: "unexpected" },
+  { ...lifecycle, revision: -1 },
+  { ...lifecycle, revision: 1.5 },
+  { ...lifecycle, operationId: "x".repeat(129) },
+  { ...lifecycle, operationId: "bad/operation" },
+  { ...lifecycle, extra: true },
+];
+for (const context of badLifecycle) await assert.rejects(gate.begin("control", context), /Invalid recovery operation context/);
+await assert.rejects(gate.begin("report", lifecycle), /Invalid recovery operation context/);
+assert.equal(transactions, 2);
+await assert.rejects(gate.begin("control", lifecycle), /entered transaction/);
+assert.equal(transactions, 3);
+console.log("PASS watermark and lifecycle contexts reject malformed input before storage (Node shim)");

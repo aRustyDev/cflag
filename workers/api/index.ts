@@ -283,8 +283,23 @@ export class ExperimentCatalog extends SmokeStore {
     }
     if (!env.RECOVERY_GATE) throw new Error("Recovery admission unavailable");
     const gate = env.RECOVERY_GATE.getByName("recovery/" + scopeName(env.CFLAG_PROJECT, env.CFLAG_ENVIRONMENT));
+    // Test profile only: record entry before the cross-object admission call.
+    // The marker remains on any uncertain outcome and is not independent of
+    // a restore of this object. It is not a production quiescence proof.
+    const entry = `cflag/recovery/alarm-entry/${crypto.randomUUID()}`;
+    this.ctx.storage.kv.put(entry, Date.now());
+    await this.ctx.storage.sync();
+    if (env.CFLAG_TEST_FAULTS === true && env.CFLAG_ENVIRONMENT === "local" && this.ctx.storage.kv.get("cflag/recovery/alarm-test-fail-before-admission") === true) {
+      this.ctx.storage.kv.delete("cflag/recovery/alarm-test-fail-before-admission");
+      await this.ctx.storage.sync();
+      throw new Error("Injected failure after alarm entry");
+    }
     const lease = await gate.beginCatalogAlarm();
-    if (!lease) return;
+    if (!lease) {
+      this.ctx.storage.kv.delete(entry);
+      await this.ctx.storage.sync();
+      return;
+    }
     const more = new Jobs(this.ctx.storage).migrateLegacyBatch();
     if (more) {
       if (await gate.testRecordCatalogAlarmIntent(lease.id) === null) throw new Error("Recovery alarm intent unavailable");
@@ -294,6 +309,12 @@ export class ExperimentCatalog extends SmokeStore {
     // An already-queued older alarm can run after a newer schedule intent was
     // recorded. Keep the marker until explicit held reconciliation.
     if (!await gate.finish(lease.id)) throw new Error("Recovery alarm lease was not released");
+    this.ctx.storage.kv.delete(entry);
+    await this.ctx.storage.sync();
+  }
+
+  private testAlarmEntered(): boolean {
+    return !this.ctx.storage.kv.list({ prefix: "cflag/recovery/alarm-entry/", limit: 1 })[Symbol.iterator]().next().done;
   }
 
   async testRecoveryMigration(action: string, value: number): Promise<boolean> {
@@ -301,11 +322,13 @@ export class ExperimentCatalog extends SmokeStore {
     const env = this.env as Env;
     if (!env.CFLAG_TEST_FAULTS || !env.CFLAG_RECOVERY_TEST_GATE || env.CFLAG_ENVIRONMENT !== "local" || !env.RECOVERY_GATE) throw new Error("Recovery test unavailable");
     const gate = env.RECOVERY_GATE.getByName("recovery/" + scopeName(env.CFLAG_PROJECT, env.CFLAG_ENVIRONMENT));
-    if (action === "arm" || action === "arm-fail-before" || action === "arm-fail-after") {
+    if (action === "alarm-entry-present") return this.testAlarmEntered();
+    if (action === "arm" || action === "arm-fail-before" || action === "arm-fail-after" || action === "arm-fail-on-entry") {
       if (!Number.isSafeInteger(value) || value < 100 || value > 60000) return false;
       const result = await withAdmission(gate, "control", async lease => {
         if (await gate.testRecordCatalogAlarmIntent(lease.id) === null) throw new Error("Recovery alarm intent unavailable");
         if (action === "arm-fail-before") throw new Error("Injected failure before alarm scheduling");
+        if (action === "arm-fail-on-entry") this.ctx.storage.kv.put("cflag/recovery/alarm-test-fail-before-admission", true);
         await this.ctx.storage.setAlarm(Date.now() + value);
         if (action === "arm-fail-after") throw new Error("Injected failure after alarm scheduling");
         return true;
@@ -313,14 +336,23 @@ export class ExperimentCatalog extends SmokeStore {
       return result.admitted;
     }
     if (action === "resume" || action === "resume-fail-after-batch" || action === "resume-fail-after-release") {
+      // Deleting an alarm does not cancel an already-running handler. Refuse
+      // a local reconciliation while one has recorded entry; recheck after
+      // each intervening await and retain a claimed lease on uncertainty. An
+      // alarm can still enter while the completion RPC below is in flight;
+      // neither this marker nor its absence proves quiescence or authorizes
+      // reopening, particularly after restoring this object's storage.
+      if (this.testAlarmEntered()) return false;
       const recovery = await gate.beginCatalogRecovery(value);
-      if (!recovery) return false;
+      if (!recovery || this.testAlarmEntered()) return false;
       await this.ctx.storage.deleteAlarm();
+      if (this.testAlarmEntered()) return false;
       // Bound each local test recovery request to one transactional batch. If
       // more work remains, retain the deferred revision while dropping the
       // recovery lease so another held request can continue from persisted progress.
       const more = new Jobs(this.ctx.storage).migrateLegacyBatch();
       await this.ctx.storage.sync();
+      if (this.testAlarmEntered()) return false;
       if (action === "resume-fail-after-batch") throw new Error("Injected failure after migration batch");
       if (more) {
         if (!await gate.finish(recovery.id)) throw new Error("Recovery alarm lease was not released");
@@ -488,6 +520,13 @@ export class ExperimentCatalog extends SmokeStore {
 }
 
 export class Capture extends WorkerEntrypoint<Env, { producerId: string }> {
+  async testRecoveryLifecycle(runId: string, action: LifecycleAction, revision: number, operationId: string, fault?: "delay-after-admission" | "fail-after-sync") {
+    if (this.env.CFLAG_TEST_FAULTS !== true || this.env.CFLAG_RECOVERY_TEST_GATE !== true || this.env.CFLAG_ENVIRONMENT !== "local" || this.env.CFLAG_POC_FIXTURES !== true) throw new Error("Recovery test unavailable");
+    const run = fixtureRuns.find(candidate => candidate.runId === runId && candidate.project === this.env.CFLAG_PROJECT && candidate.environment === this.env.CFLAG_ENVIRONMENT);
+    if (!run) throw new Error("Unknown test run");
+    const facts = this.env.FACTS.getByName(scopedFactsName(run.project, run.environment, run.runId));
+    return fault ? facts.testRecoveryLifecycle(run, action, revision, operationId, fault) : facts.applyLifecycle(run, action, revision, operationId);
+  }
   async testRecoveryWatermark(runId: string, final: boolean, fault?: "delay-after-admission" | "fail-after-sync"): Promise<number> {
     if (this.env.CFLAG_TEST_FAULTS !== true || this.env.CFLAG_RECOVERY_TEST_GATE !== true || this.env.CFLAG_ENVIRONMENT !== "local" || !/^[A-Za-z0-9_.:-]{1,128}$/.test(runId) || typeof final !== "boolean") throw new Error("Recovery test unavailable");
     const facts = this.env.FACTS.getByName(scopedFactsName(this.env.CFLAG_PROJECT, this.env.CFLAG_ENVIRONMENT, runId));
