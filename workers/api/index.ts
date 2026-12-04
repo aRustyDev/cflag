@@ -310,12 +310,20 @@ export class ExperimentCatalog extends SmokeStore {
       }, known => known, { type: "catalog-alarm" });
       return result.admitted;
     }
-    if (action === "resume") {
+    if (action === "resume" || action === "resume-fail-after-batch") {
       const recovery = await gate.beginCatalogRecovery(value);
       if (!recovery) return false;
       await this.ctx.storage.deleteAlarm();
-      while (new Jobs(this.ctx.storage).migrateLegacyBatch()) { /* local synthetic fixture only */ }
+      // Bound each local test recovery request to one transactional batch. If
+      // more work remains, retain the deferred revision while dropping the
+      // recovery lease so another held request can continue from persisted progress.
+      const more = new Jobs(this.ctx.storage).migrateLegacyBatch();
       await this.ctx.storage.sync();
+      if (action === "resume-fail-after-batch") throw new Error("Injected failure after migration batch");
+      if (more) {
+        if (!await gate.finish(recovery.id)) throw new Error("Recovery alarm lease was not released");
+        return false;
+      }
       return gate.completeCatalogRecovery(recovery.id, recovery.revision);
     }
     return false;

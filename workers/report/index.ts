@@ -59,6 +59,7 @@ async function admitted(env: Env, work: (lease?: AdmissionLease, gate?: DurableO
   const gate = env.RECOVERY_GATE.getByName("recovery/" + scopeName(env.CFLAG_PROJECT, env.CFLAG_ENVIRONMENT));
   const result = await withAdmission(gate, "report", lease => work(lease, gate), known => known, context);
   if (!result.admitted) throw new Error("Recovery hold");
+  if (result.retained) throw new Error("Recovery report result uncertain");
 }
 
 export class ReportRunner extends WorkerEntrypoint<Env> {
@@ -72,7 +73,7 @@ export class ReportRunner extends WorkerEntrypoint<Env> {
   async run(jobId: string): Promise<void> {
     if (productionReleaseHeld(this.env)) throw new Error("Production release hold");
     const context = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(jobId) ? { type: "report-job" as const, jobId } : undefined;
-    await admitted(this.env, () => runJob(this.env, jobId), context);
+    await admitted(this.env, () => runJob(this.env, jobId, !!this.env.CFLAG_RECOVERY_TEST_GATE), context);
   }
   async aggregate(runId: string, asOfMs: number, maxSequence: number): Promise<AggregateResult> {
     if (productionReleaseHeld(this.env)) throw new Error("Production release hold");
@@ -102,7 +103,7 @@ export default {
       await catalog.enqueueReports(controller.scheduledTime);
       for (const jobId of await catalog.eligibleReports(20)) {
         if (env.CFLAG_RECOVERY_TEST_GATE && (!lease || !gate || !await gate.selectScheduledJob(lease.id, jobId))) throw new Error("Recovery report context unavailable");
-        const known = await runJob(env, jobId);
+        const known = await runJob(env, jobId, !!env.CFLAG_RECOVERY_TEST_GATE);
         if (env.CFLAG_RECOVERY_TEST_GATE && !known) return false;
       }
       if (!env.CFLAG_POC_FIXTURES && !env.CFLAG_TEST_FAULTS) return true;
