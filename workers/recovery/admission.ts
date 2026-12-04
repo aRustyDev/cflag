@@ -51,11 +51,11 @@ export class RecoveryAdmission extends DurableObject {
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS recovery_catalog_alarm_clock (id INTEGER PRIMARY KEY CHECK(id = 1), revision INTEGER NOT NULL)");
     ctx.storage.sql.exec("INSERT OR IGNORE INTO recovery_catalog_alarm_clock(id, revision) SELECT 1, COALESCE(MAX(revision), 0) FROM recovery_catalog_deferred");
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS recovery_capture_evidence (cursor INTEGER PRIMARY KEY AUTOINCREMENT, operation_id TEXT NOT NULL UNIQUE, recorded_at_ms INTEGER NOT NULL, generation INTEGER NOT NULL, context TEXT NOT NULL, sequences TEXT NOT NULL)");
-    if ((env as { CFLAG_RECOVERY_TEST_CONTROLS?: boolean }).CFLAG_RECOVERY_TEST_CONTROLS) new TestRecoveryDecisions(ctx.storage).prepare();
+    if ((env as { CFLAG_RECOVERY_TEST_CONTROLS?: boolean }).CFLAG_RECOVERY_TEST_CONTROLS === true) new TestRecoveryDecisions(ctx.storage).prepare();
   }
 
   private testDecisions(): TestRecoveryDecisions {
-    if (!(this.env as { CFLAG_RECOVERY_TEST_CONTROLS?: boolean }).CFLAG_RECOVERY_TEST_CONTROLS) throw new Error("Recovery decision test unavailable");
+    if ((this.env as { CFLAG_RECOVERY_TEST_CONTROLS?: boolean }).CFLAG_RECOVERY_TEST_CONTROLS !== true) throw new Error("Recovery decision test unavailable");
     return new TestRecoveryDecisions(this.ctx.storage);
   }
 
@@ -172,6 +172,7 @@ export class RecoveryAdmission extends DurableObject {
 
   /** Persist receipt evidence before releasing a successful capture lease. */
   async completeCapture(id: string, sequences: number[]): Promise<boolean> {
+    if ((this.env as { CFLAG_RECOVERY_TEST_CONTROLS?: boolean }).CFLAG_RECOVERY_TEST_CONTROLS !== true) return false;
     if (!uuid.test(id) || !Array.isArray(sequences) || sequences.length < 1 || sequences.length > 50 || sequences.some(sequence => !Number.isSafeInteger(sequence) || sequence < 1)) return false;
     const result = this.ctx.storage.transactionSync(() => {
       const row = this.ctx.storage.sql.exec<{ generation: number; context: string | null }>("SELECT d.generation, d.context FROM recovery_operation_details d JOIN recovery_operations o ON o.id = d.id WHERE o.id = ? AND o.kind = 'capture'", id).toArray()[0];
@@ -204,7 +205,7 @@ export class RecoveryAdmission extends DurableObject {
 
   /** Local test only: record a pending alarm before scheduling it. */
   async testRecordCatalogAlarmIntent(id: string): Promise<number | null> {
-    if (!(this.env as { CFLAG_RECOVERY_TEST_CONTROLS?: boolean }).CFLAG_RECOVERY_TEST_CONTROLS || !uuid.test(id)) return null;
+    if ((this.env as { CFLAG_RECOVERY_TEST_CONTROLS?: boolean }).CFLAG_RECOVERY_TEST_CONTROLS !== true || !uuid.test(id)) return null;
     const result = this.ctx.storage.transactionSync(() => {
       const row = this.ctx.storage.sql.exec<{ context: string | null }>("SELECT d.context FROM recovery_operation_details d JOIN recovery_operations o ON o.id = d.id WHERE o.id = ? AND o.kind = 'control'", id).toArray()[0];
       if (!row?.context) return null;
@@ -239,6 +240,7 @@ export class RecoveryAdmission extends DurableObject {
 
   /** Test-only callers must independently authorize and reconcile this work. */
   async beginCatalogRecovery(generation: number): Promise<{ id: string; revision: number } | null> {
+    if ((this.env as { CFLAG_RECOVERY_TEST_CONTROLS?: boolean }).CFLAG_RECOVERY_TEST_CONTROLS !== true) return null;
     const result = this.ctx.storage.transactionSync(() => {
       const current = this.statusSync();
       const pending = this.ctx.storage.sql.exec<{ revision: number }>("SELECT revision FROM recovery_catalog_deferred WHERE id = 1").toArray()[0];
@@ -255,6 +257,7 @@ export class RecoveryAdmission extends DurableObject {
 
   /** A later deferred alarm invalidates the observed revision and keeps the hold. */
   async completeCatalogRecovery(id: string, revision: number): Promise<boolean> {
+    if ((this.env as { CFLAG_RECOVERY_TEST_CONTROLS?: boolean }).CFLAG_RECOVERY_TEST_CONTROLS !== true) return false;
     if (!uuid.test(id) || !Number.isSafeInteger(revision) || revision < 1) return false;
     const result = this.ctx.storage.transactionSync(() => {
       const current = this.statusSync();
@@ -288,7 +291,7 @@ export class RecoveryAdmission extends DurableObject {
 
   /** Test-only one-use claim of a report reservation made before dispatch. */
   async testClaimReservedReport(id: string, generation: number, jobId: string): Promise<boolean> {
-    if (!(this.env as { CFLAG_RECOVERY_TEST_CONTROLS?: boolean }).CFLAG_RECOVERY_TEST_CONTROLS || !uuid.test(id) || !uuid.test(jobId) || !Number.isSafeInteger(generation) || generation < 0) return false;
+    if ((this.env as { CFLAG_RECOVERY_TEST_CONTROLS?: boolean }).CFLAG_RECOVERY_TEST_CONTROLS !== true || !uuid.test(id) || !uuid.test(jobId) || !Number.isSafeInteger(generation) || generation < 0) return false;
     const result = this.ctx.storage.transactionSync(() => {
       const row = this.ctx.storage.sql.exec<{ generation: number; context: string | null }>("SELECT d.generation, d.context FROM recovery_operation_details d JOIN recovery_operations o ON o.id = d.id WHERE o.id = ? AND o.kind = 'report'", id).toArray()[0];
       if (!row?.context || row.generation !== generation) return false;
@@ -302,6 +305,7 @@ export class RecoveryAdmission extends DurableObject {
   }
 
   async finish(id: string): Promise<boolean> {
+    if ((this.env as { CFLAG_RECOVERY_TEST_CONTROLS?: boolean }).CFLAG_RECOVERY_TEST_CONTROLS !== true) return false;
     const result = this.ctx.storage.transactionSync(() => {
       const deleted = this.ctx.storage.sql.exec("DELETE FROM recovery_operations WHERE id = ?", id).rowsWritten;
       if (!deleted) return false;
@@ -331,11 +335,12 @@ export class RecoveryAdmission extends DurableObject {
   }
 
   async open(generation: number): Promise<boolean> {
+    if ((this.env as { CFLAG_RECOVERY_TEST_CONTROLS?: boolean }).CFLAG_RECOVERY_TEST_CONTROLS !== true) return false;
     if (!Number.isSafeInteger(generation) || generation < 0) return false;
     const result = this.ctx.storage.transactionSync(() => {
       const current = this.statusSync();
       if (current.state !== "held" || current.active !== 0 || current.generation !== generation || this.ctx.storage.sql.exec("SELECT id FROM recovery_catalog_deferred WHERE id = 1").toArray().length) return false;
-      if ((this.env as { CFLAG_RECOVERY_TEST_CONTROLS?: boolean }).CFLAG_RECOVERY_TEST_CONTROLS && (this.testDecisions().checkpointInProgress() || !this.testDecisions().completeOnOpen(generation))) return false;
+      if (this.testDecisions().checkpointInProgress() || !this.testDecisions().completeOnOpen(generation)) return false;
       this.ctx.storage.sql.exec("UPDATE recovery_admission SET state = 'open' WHERE id = 1");
       return true;
     });
