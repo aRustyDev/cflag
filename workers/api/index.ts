@@ -41,10 +41,12 @@ interface Env extends AdminEnv {
 
 class SmokeStore extends DurableObject {
   async writeMarker(marker: string): Promise<void> {
+    if (productionReleaseHeld(this.env as Env)) throw new Error("Production release hold");
     this.ctx.storage.sql.exec("INSERT OR REPLACE INTO topology_smoke (id, marker) VALUES (1, ?)", marker);
   }
 
   async readMarker(): Promise<string | null> {
+    if (productionReleaseHeld(this.env as Env)) throw new Error("Production release hold");
     return this.ctx.storage.sql.exec<{ marker: string }>("SELECT marker FROM topology_smoke WHERE id = 1").toArray()[0]?.marker ?? null;
   }
 }
@@ -54,7 +56,7 @@ export class ExperimentCatalog extends SmokeStore {
     super(ctx, env);
     // The test recovery profile must not mutate storage merely by waking an
     // object. It initializes explicitly under an admission lease instead.
-    if ((env as Env).CFLAG_RECOVERY_TEST_GATE) return;
+    if (productionReleaseHeld(env as Env) || (env as Env).CFLAG_RECOVERY_TEST_GATE) return;
     if (this.initializeStorage()) {
       ctx.blockConcurrencyWhile(async () => {
         if (await ctx.storage.getAlarm() === null) await ctx.storage.setAlarm(Date.now());
@@ -63,6 +65,7 @@ export class ExperimentCatalog extends SmokeStore {
   }
 
   private initializeStorage(): boolean {
+    if (productionReleaseHeld(this.env as Env)) throw new Error("Production release hold");
     const ctx = this.ctx;
     const env = this.env;
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS topology_smoke (id INTEGER PRIMARY KEY, marker TEXT NOT NULL)");
@@ -98,6 +101,7 @@ export class ExperimentCatalog extends SmokeStore {
   }
 
   async testInitializeRecoveryCatalog(): Promise<boolean> {
+    if (productionReleaseHeld(this.env as Env)) throw new Error("Production release hold");
     const env = this.env as Env;
     if (!env.CFLAG_TEST_FAULTS || !env.CFLAG_RECOVERY_TEST_GATE || env.CFLAG_ENVIRONMENT !== "local" || !env.RECOVERY_GATE) throw new Error("Recovery test unavailable");
     const gate = env.RECOVERY_GATE.getByName("recovery/" + scopeName(env.CFLAG_PROJECT, env.CFLAG_ENVIRONMENT));
@@ -112,6 +116,7 @@ export class ExperimentCatalog extends SmokeStore {
     return result.admitted;
   }
   async testRecoveryInventory(generation: number) {
+    if (productionReleaseHeld(this.env as Env)) throw new Error("Production release hold");
     const env = this.env as Env;
     if (!env.CFLAG_TEST_FAULTS || !env.CFLAG_RECOVERY_TEST_GATE || env.CFLAG_ENVIRONMENT !== "local" || !env.RECOVERY_GATE) throw new Error("Recovery test unavailable");
     const gate = env.RECOVERY_GATE.getByName("recovery/" + scopeName(env.CFLAG_PROJECT, env.CFLAG_ENVIRONMENT));
@@ -122,6 +127,7 @@ export class ExperimentCatalog extends SmokeStore {
     return after.state === "held" && after.active === 0 && after.generation === generation ? inventory : null;
   }
   async testRetirementEvidence(runId: string): Promise<boolean> {
+    if (productionReleaseHeld(this.env as Env)) throw new Error("Production release hold");
     const env = this.env as Env;
     if (!env.CFLAG_TEST_FAULTS || !env.CFLAG_RECOVERY_TEST_GATE || env.CFLAG_ENVIRONMENT !== "local") throw new Error("Recovery test unavailable");
     return this.ctx.storage.transactionSync(() => {
@@ -132,6 +138,7 @@ export class ExperimentCatalog extends SmokeStore {
     });
   }
   private hasRole(actor: string, role: string): boolean {
+    if (productionReleaseHeld(this.env as Env)) throw new Error("Production release hold");
     if (!(this.env as Env).CFLAG_AUTHORITY_ENABLED) return true;
     const grant = this.ctx.storage.sql.exec<{ roles: string }>("SELECT roles FROM authority_grants WHERE actor = ?", actor).toArray()[0];
     if (!grant) return false;
@@ -139,21 +146,28 @@ export class ExperimentCatalog extends SmokeStore {
     return role === "read" ? roles.length > 0 : roles.includes(role);
   }
 
-  async authorized(actor: string, role: string): Promise<boolean> { return this.hasRole(actor, role); }
+  async authorized(actor: string, role: string): Promise<boolean> {
+    if (productionReleaseHeld(this.env as Env)) throw new Error("Production release hold"); return this.hasRole(actor, role); }
 
-  private controls() { return new LifecycleControls(this.ctx.storage, (actor, role) => this.hasRole(actor, role)); }
-  private retention() { return new Retention(this.ctx.storage, (actor, role) => this.hasRole(actor, role)); }
-  async retentionStatus(actor: string, runId: string) { return this.retention().status(actor, runId); }
-  async verifyRetention(actor: string, runId: string, snapshotId: string) { const result = this.retention().verify(actor, runId, snapshotId); await this.ctx.storage.sync(); return result; }
-  async beginRetention(actor: string, runId: string, attested: boolean) { const result = this.retention().begin(actor, runId, attested); await this.ctx.storage.sync(); return result; }
-  async finishRetention(actor: string, runId: string) { const result = this.retention().finish(actor, runId); await this.ctx.storage.sync(); return result; }
-  async approveControl(actor: string, runId: string, action: LifecycleAction, revision: number, key: string) { return this.controls().approve(actor, runId, action, revision, key); }
-  async claimControl(actor: string, runId: string, action: LifecycleAction, revision: number, approvalId: string, key: string) { return this.controls().claim(actor, runId, action, revision, approvalId, key); }
-  async releaseControl(runId: string, token: string) { return this.controls().release(runId, token); }
-  async cancelExpiredResume(runId: string, token: string) { return this.controls().cancelExpiredResume(runId, token); }
-  async finishControl(runId: string, token: string, receipt: LifecycleGateReceipt, observedDigest: string) { return this.controls().finish(runId, token, receipt, observedDigest); }
+  private retention() { if (productionReleaseHeld(this.env as Env)) throw new Error("Production release hold"); return new Retention(this.ctx.storage, (actor, role) => this.hasRole(actor, role)); }
+  async retentionStatus(actor: string, runId: string) { if (productionReleaseHeld(this.env as Env)) throw new Error("Production release hold"); return this.retention().status(actor, runId); }
+  async verifyRetention(actor: string, runId: string, snapshotId: string) { if (productionReleaseHeld(this.env as Env)) throw new Error("Production release hold"); const result = this.retention().verify(actor, runId, snapshotId); await this.ctx.storage.sync(); return result; }
+  async beginRetention(actor: string, runId: string, attested: boolean) { if (productionReleaseHeld(this.env as Env)) throw new Error("Production release hold"); const result = this.retention().begin(actor, runId, attested); await this.ctx.storage.sync(); return result; }
+  async finishRetention(actor: string, runId: string) { if (productionReleaseHeld(this.env as Env)) throw new Error("Production release hold"); const result = this.retention().finish(actor, runId); await this.ctx.storage.sync(); return result; }
+  private controls() { if (productionReleaseHeld(this.env as Env)) throw new Error("Production release hold"); return new LifecycleControls(this.ctx.storage, (actor, role) => this.hasRole(actor, role)); }
+  async approveControl(actor: string, runId: string, action: LifecycleAction, revision: number, key: string) {
+    if (productionReleaseHeld(this.env as Env)) throw new Error("Production release hold"); return this.controls().approve(actor, runId, action, revision, key); }
+  async claimControl(actor: string, runId: string, action: LifecycleAction, revision: number, approvalId: string, key: string) {
+    if (productionReleaseHeld(this.env as Env)) throw new Error("Production release hold"); return this.controls().claim(actor, runId, action, revision, approvalId, key); }
+  async releaseControl(runId: string, token: string) {
+    if (productionReleaseHeld(this.env as Env)) throw new Error("Production release hold"); return this.controls().release(runId, token); }
+  async cancelExpiredResume(runId: string, token: string) {
+    if (productionReleaseHeld(this.env as Env)) throw new Error("Production release hold"); return this.controls().cancelExpiredResume(runId, token); }
+  async finishControl(runId: string, token: string, receipt: LifecycleGateReceipt, observedDigest: string) {
+    if (productionReleaseHeld(this.env as Env)) throw new Error("Production release hold"); return this.controls().finish(runId, token, receipt, observedDigest); }
 
   async setGrant(actor: string, subject: string, roles: string[], key: string): Promise<number> {
+    if (productionReleaseHeld(this.env as Env)) throw new Error("Production release hold");
     const result = this.ctx.storage.transactionSync(() => {
       if (!this.hasRole(actor, "admin")) return 403;
       const sql = this.ctx.storage.sql;
@@ -175,6 +189,7 @@ export class ExperimentCatalog extends SmokeStore {
   }
 
   async approvePublish(actor: string, runId: string, revision: number, digest: string, appId: string, key: string) {
+    if (productionReleaseHeld(this.env as Env)) throw new Error("Production release hold");
     const result = this.ctx.storage.transactionSync(() => {
       const sql = this.ctx.storage.sql;
       if (actor.startsWith("service:") || !this.hasRole(actor, "approver")) return { status: 403 };
@@ -197,6 +212,7 @@ export class ExperimentCatalog extends SmokeStore {
   }
 
   async approveClose(actor: string, runId: string, expectedRevision: number, key: string) {
+    if (productionReleaseHeld(this.env as Env)) throw new Error("Production release hold");
     const result = this.ctx.storage.transactionSync(() => {
       const sql = this.ctx.storage.sql;
       if (actor.startsWith("service:") || !this.hasRole(actor, "approver")) return { status: 403 };
@@ -219,6 +235,7 @@ export class ExperimentCatalog extends SmokeStore {
   }
 
   async closeEnrollment(actor: string, runId: string, expectedRevision: number, approvalId: string, key: string): Promise<{ status: number; run?: DraftRun }> {
+    if (productionReleaseHeld(this.env as Env)) throw new Error("Production release hold");
     const result = this.ctx.storage.transactionSync(() => {
       const sql = this.ctx.storage.sql;
       if (!this.hasRole(actor, "operator")) return { status: 403 };
@@ -249,8 +266,10 @@ export class ExperimentCatalog extends SmokeStore {
     return result;
   }
 
-  async submitReport(runId: string, actor: string, key: string) { if (!this.hasRole(actor, "operator")) return { status: 403, job: null }; const result = new Jobs(this.ctx.storage).submit(runId, actor, key); await this.ctx.storage.sync(); return result; }
+  async submitReport(runId: string, actor: string, key: string) {
+    if (productionReleaseHeld(this.env as Env)) throw new Error("Production release hold"); if (!this.hasRole(actor, "operator")) return { status: 403, job: null }; const result = new Jobs(this.ctx.storage).submit(runId, actor, key); await this.ctx.storage.sync(); return result; }
   async publicationAudit(actor: string, runId: string) {
+    if (productionReleaseHeld(this.env as Env)) throw new Error("Production release hold");
     if (!this.hasRole(actor, "admin")) return { status: 403 };
     const sql = this.ctx.storage.sql;
     if (!sql.exec("SELECT id FROM runs WHERE id = ?", runId).toArray().length) return { status: 404 };
@@ -270,8 +289,10 @@ export class ExperimentCatalog extends SmokeStore {
     ).toArray();
     return { status: 200, approvals, lifecycleApprovals, controlApprovals, controls, actions, publication };
   }
-  async reportJob(id: string) { return new Jobs(this.ctx.storage).get(id); }
+  async reportJob(id: string) {
+    if (productionReleaseHeld(this.env as Env)) throw new Error("Production release hold"); return new Jobs(this.ctx.storage).get(id); }
   async latestReport(runId: string) {
+    if (productionReleaseHeld(this.env as Env)) throw new Error("Production release hold");
     const jobs = new Jobs(this.ctx.storage);
     return jobs.migrationPending()
       ? { migrating: true as const }
@@ -279,6 +300,12 @@ export class ExperimentCatalog extends SmokeStore {
   }
   async alarm() {
     const env = this.env as Env;
+    if (productionReleaseHeld(env)) {
+      // Rearming preserves an opportunity to resume migration after release.
+      // This changes alarm metadata and is not a coordinated recovery hold.
+      await this.ctx.storage.setAlarm(Date.now() + 60_000);
+      return;
+    }
     if (!env.CFLAG_RECOVERY_TEST_GATE) {
       if (new Jobs(this.ctx.storage).migrateLegacyBatch()) await this.ctx.storage.setAlarm(Date.now() + 100);
       return;
@@ -299,6 +326,7 @@ export class ExperimentCatalog extends SmokeStore {
   }
 
   async testRecoveryMigration(action: string, value: number): Promise<boolean> {
+    if (productionReleaseHeld(this.env as Env)) throw new Error("Production release hold");
     const env = this.env as Env;
     if (!env.CFLAG_TEST_FAULTS || !env.CFLAG_RECOVERY_TEST_GATE || env.CFLAG_ENVIRONMENT !== "local" || !env.RECOVERY_GATE) throw new Error("Recovery test unavailable");
     const gate = env.RECOVERY_GATE.getByName("recovery/" + scopeName(env.CFLAG_PROJECT, env.CFLAG_ENVIRONMENT));
@@ -323,11 +351,16 @@ export class ExperimentCatalog extends SmokeStore {
     }
     return false;
   }
-  async enqueueReports(time: number) { new Jobs(this.ctx.storage).enqueueCron(time); await this.ctx.storage.sync(); }
-  async eligibleReports(limit: number) { return new Jobs(this.ctx.storage).eligible(limit); }
-  async claimReport(id: string) { const job = new Jobs(this.ctx.storage).claim(id); await this.ctx.storage.sync(); return job; }
-  async updateReport(id: string, token: string, action: "watermark" | "complete" | "failure", value: number | BinaryAggregateV1 | null) { const result = new Jobs(this.ctx.storage).update(id, token, action, value); await this.ctx.storage.sync(); return result; }
+  async enqueueReports(time: number) {
+    if (productionReleaseHeld(this.env as Env)) throw new Error("Production release hold"); new Jobs(this.ctx.storage).enqueueCron(time); await this.ctx.storage.sync(); }
+  async eligibleReports(limit: number) {
+    if (productionReleaseHeld(this.env as Env)) throw new Error("Production release hold"); return new Jobs(this.ctx.storage).eligible(limit); }
+  async claimReport(id: string) {
+    if (productionReleaseHeld(this.env as Env)) throw new Error("Production release hold"); const job = new Jobs(this.ctx.storage).claim(id); await this.ctx.storage.sync(); return job; }
+  async updateReport(id: string, token: string, action: "watermark" | "complete" | "failure", value: number | BinaryAggregateV1 | null) {
+    if (productionReleaseHeld(this.env as Env)) throw new Error("Production release hold"); const result = new Jobs(this.ctx.storage).update(id, token, action, value); await this.ctx.storage.sync(); return result; }
   async createDraft(actor: string, key: string, digest: string, run: DraftRun): Promise<{ status: number; run?: DraftRun }> {
+    if (productionReleaseHeld(this.env as Env)) throw new Error("Production release hold");
     const result = this.ctx.storage.transactionSync(() => {
       const sql = this.ctx.storage.sql;
       if (!this.hasRole(actor, "operator")) return { status: 403 };
@@ -350,11 +383,13 @@ export class ExperimentCatalog extends SmokeStore {
   }
 
   async getDraft(runId: string): Promise<DraftRun | null> {
+    if (productionReleaseHeld(this.env as Env)) throw new Error("Production release hold");
     const row = this.ctx.storage.sql.exec<{ record: string }>("SELECT record FROM runs WHERE id = ?", runId).toArray()[0];
     return row ? JSON.parse(row.record) as DraftRun : null;
   }
 
   async claimPublish(runId: string, revision: number, actor: string, key: string, requestDigest: string, definition: string, digest: string, appId: string, approvalId?: string) {
+    if (productionReleaseHeld(this.env as Env)) throw new Error("Production release hold");
     const result = this.ctx.storage.transactionSync(() => {
       const sql = this.ctx.storage.sql;
       if (!this.hasRole(actor, "operator")) return { status: 403 };
@@ -402,6 +437,7 @@ export class ExperimentCatalog extends SmokeStore {
   }
 
   async markLedgerInitialized(runId: string, token: string): Promise<boolean> {
+    if (productionReleaseHeld(this.env as Env)) throw new Error("Production release hold");
     const result = this.ctx.storage.transactionSync(() => {
       const sql = this.ctx.storage.sql;
       const intent = sql.exec<{ lease_token: string; lease_until: number }>("SELECT lease_token, lease_until FROM publish_intents WHERE run_id = ?", runId).toArray()[0];
@@ -417,6 +453,7 @@ export class ExperimentCatalog extends SmokeStore {
   }
 
   async finishPublish(runId: string, token: string, actor: string, key: string, state: "confirmed" | "conflict" | "retryable", testConfirmedAtMs?: number) {
+    if (productionReleaseHeld(this.env as Env)) throw new Error("Production release hold");
     const result = this.ctx.storage.transactionSync(() => {
       const sql = this.ctx.storage.sql;
       const intent = sql.exec<{ digest: string; app_id: string; lease_token: string; lease_until: number }>("SELECT digest, app_id, lease_token, lease_until FROM publish_intents WHERE run_id = ?", runId).toArray()[0];
@@ -442,6 +479,7 @@ export class ExperimentCatalog extends SmokeStore {
   }
 
   async confirmFixture(runId: string): Promise<void> {
+    if (productionReleaseHeld(this.env as Env)) throw new Error("Production release hold");
     const env = this.env as Env;
     if (!env.CFLAG_TEST_FAULTS) throw new Error("Test fixtures disabled");
     const run = await this.getDraft(runId);
@@ -453,6 +491,7 @@ export class ExperimentCatalog extends SmokeStore {
   }
 
   async reserveOperation(operationId: string, inputDigest: string, record: string): Promise<Reservation> {
+    if (productionReleaseHeld(this.env as Env)) throw new Error("Production release hold");
     const result = this.ctx.storage.transactionSync(() => {
       const existing = this.ctx.storage.sql.exec<{ input_digest: string; record: string; completed: number }>("SELECT input_digest, record, completed FROM fixture_operations WHERE operation_id = ?", operationId).toArray()[0];
       if (existing) return existing.input_digest === inputDigest ? { ok: true as const, record: existing.record, completed: existing.completed === 1 } : { ok: false as const };
@@ -463,9 +502,11 @@ export class ExperimentCatalog extends SmokeStore {
     return result;
   }
   async getOperation(operationId: string): Promise<StoredOperation | null> {
+    if (productionReleaseHeld(this.env as Env)) throw new Error("Production release hold");
     return this.ctx.storage.sql.exec<{ record: string; completed: number }>("SELECT record, completed FROM fixture_operations WHERE operation_id = ?", operationId).toArray()[0] ?? null;
   }
   async completeOperation(operationId: string) {
+    if (productionReleaseHeld(this.env as Env)) throw new Error("Production release hold");
     this.ctx.storage.sql.exec("UPDATE fixture_operations SET completed = 1 WHERE operation_id = ?", operationId);
     await this.ctx.storage.sync();
   }
@@ -481,6 +522,7 @@ export class Capture extends WorkerEntrypoint<Env, { producerId: string }> {
     return this.env.CATALOG.getByName(scopedCatalogName(this.env.CFLAG_PROJECT, this.env.CFLAG_ENVIRONMENT)).testInitializeRecoveryCatalog();
   }
   async testRecoveryInventory(generation: number) {
+    if (productionReleaseHeld(this.env as Env)) throw new Error("Production release hold");
     if (!this.env.CFLAG_TEST_FAULTS || !this.env.CFLAG_RECOVERY_TEST_GATE || this.env.CFLAG_ENVIRONMENT !== "local") throw new Error("Recovery test unavailable");
     return this.env.CATALOG.getByName(scopedCatalogName(this.env.CFLAG_PROJECT, this.env.CFLAG_ENVIRONMENT)).testRecoveryInventory(generation);
   }

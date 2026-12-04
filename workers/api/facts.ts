@@ -1,4 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
+import { productionReleaseHeld } from "../../packages/release-hold";
 import runs from "../fixture/runs.json";
 import { scopeName } from "../names";
 import { withAdmission } from "../../packages/recovery-admission";
@@ -85,10 +86,13 @@ export class ExperimentFacts extends DurableObject {
 
   constructor(ctx: DurableObjectState, env: Cloudflare.Env) {
     super(ctx, env);
-    if ((env as RecoveryTestEnv).CFLAG_RECOVERY_TEST_GATE) return;
-    this.initializeStorage();
+    if (productionReleaseHeld(env as RecoveryTestEnv) || (env as RecoveryTestEnv).CFLAG_RECOVERY_TEST_GATE) return;
+    this.#initializeStorage();
   }
-  private initializeStorage(): void {
+  #assertReleaseOpen(): void {
+    if (productionReleaseHeld(this.env as RecoveryTestEnv)) throw new Error("Production release hold");
+  }
+  #initializeStorage(): void {
     const ctx = this.ctx;
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS topology_smoke (id INTEGER PRIMARY KEY, marker TEXT NOT NULL)");
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS run_contract (id INTEGER PRIMARY KEY CHECK(id = 1), contract TEXT NOT NULL)");
@@ -107,6 +111,7 @@ export class ExperimentFacts extends DurableObject {
 
   /** Best-effort observation during existing traffic; never wakes an idle object. */
   private sampleStorage(run: Run): void {
+    this.#assertReleaseOpen();
     const now = Date.now();
     if (this.lastStorageSampleAtMs !== null && now >= this.lastStorageSampleAtMs && now - this.lastStorageSampleAtMs < 60_000) return;
     try {
@@ -117,23 +122,27 @@ export class ExperimentFacts extends DurableObject {
     } catch { /* Observation must never change a committed capture result. */ }
   }
   async testInitializeRecoveryFacts(): Promise<boolean> {
+    this.#assertReleaseOpen();
     const env = this.env as RecoveryTestEnv;
     if (!env.CFLAG_TEST_FAULTS || !env.CFLAG_RECOVERY_TEST_GATE || env.CFLAG_ENVIRONMENT !== "local" || !env.RECOVERY_GATE) throw new Error("Recovery test unavailable");
     const gate = env.RECOVERY_GATE.getByName("recovery/" + scopeName(env.CFLAG_PROJECT, env.CFLAG_ENVIRONMENT));
     const result = await withAdmission(gate, "control", async () => {
-      this.initializeStorage();
+      this.#initializeStorage();
       await this.ctx.storage.sync();
       return true;
     }, known => known);
     return result.admitted;
   }
   async writeMarker(marker: string): Promise<void> {
+    this.#assertReleaseOpen();
     this.ctx.storage.sql.exec("INSERT OR REPLACE INTO topology_smoke (id, marker) VALUES (1, ?)", marker);
   }
   async readMarker(): Promise<string | null> {
+    this.#assertReleaseOpen();
     return this.ctx.storage.sql.exec<{ marker: string }>("SELECT marker FROM topology_smoke WHERE id = 1").toArray()[0]?.marker ?? null;
   }
   async aggregate(asOfMs: number, maxSequence: number): Promise<BinaryAggregateV1> {
+    this.#assertReleaseOpen();
     if (this.ctx.storage.sql.exec("SELECT id FROM retired_run WHERE id = 1").toArray().length) throw new Error("Run retired");
     if (!Number.isSafeInteger(asOfMs) || asOfMs < 0 || !Number.isSafeInteger(maxSequence) || maxSequence < 0) throw new Error("Invalid aggregate inputs");
     const stored = this.ctx.storage.sql.exec<{ contract: string }>("SELECT contract FROM run_contract WHERE id = 1").toArray()[0];
@@ -173,6 +182,7 @@ export class ExperimentFacts extends DurableObject {
       crossoverSubjects: row.crossovers };
   }
   async benchmarkStats() {
+    this.#assertReleaseOpen();
     const cursor = this.ctx.storage.sql.exec<{ total: number; exposures: number; outcomes: number; watermark: number }>(
       "SELECT COUNT(*) AS total, COALESCE(SUM(kind = 'exposure'), 0) AS exposures, COALESCE(SUM(kind = 'outcome'), 0) AS outcomes, COALESCE(MAX(seq), 0) AS watermark FROM facts"
     );
@@ -181,6 +191,7 @@ export class ExperimentFacts extends DurableObject {
   }
 
   async watermark(final: boolean): Promise<number> {
+    this.#assertReleaseOpen();
     return this.ctx.storage.transactionSync(() => {
       const row = this.ctx.storage.sql.exec<{ contract: string }>("SELECT contract FROM run_contract WHERE id = 1").toArray()[0];
       if (!row) throw new Error("Missing contract");
@@ -196,6 +207,7 @@ export class ExperimentFacts extends DurableObject {
     });
   }
   async initialize(run: Run): Promise<boolean> {
+    this.#assertReleaseOpen();
     const contract = JSON.stringify(run);
     const result = this.ctx.storage.transactionSync(() => {
       if (this.ctx.storage.sql.exec("SELECT id FROM retired_run WHERE id = 1").toArray().length) return false;
@@ -210,6 +222,7 @@ export class ExperimentFacts extends DurableObject {
 
   /** Seal before deleting so an in-flight append cannot recreate retired facts. */
   async retire(run: Run): Promise<boolean> {
+    this.#assertReleaseOpen();
     const result = this.ctx.storage.transactionSync(() => {
       const sql = this.ctx.storage.sql;
       const retired = sql.exec<{ run_id: string }>("SELECT run_id FROM retired_run WHERE id = 1").toArray()[0];
@@ -225,6 +238,7 @@ export class ExperimentFacts extends DurableObject {
   }
 
   async testRetirementEvidence(runId: string): Promise<boolean> {
+    this.#assertReleaseOpen();
     const env = this.env as RecoveryTestEnv;
     if (!env.CFLAG_TEST_FAULTS || !env.CFLAG_RECOVERY_TEST_GATE || env.CFLAG_ENVIRONMENT !== "local") throw new Error("Recovery test unavailable");
     return this.ctx.storage.transactionSync(() => {
@@ -236,6 +250,7 @@ export class ExperimentFacts extends DurableObject {
   }
 
   async applyLifecycle(run: Run, action: LifecycleAction, revision: number, operationId: string): Promise<LifecycleGateReceipt | null> {
+    this.#assertReleaseOpen();
     if (!["pause", "resume", "stop", "rollback"].includes(action) || !Number.isSafeInteger(revision) || !operationId) return null;
     const result = this.ctx.storage.transactionSync(() => {
       const sql = this.ctx.storage.sql;
@@ -267,6 +282,7 @@ export class ExperimentFacts extends DurableObject {
     return result;
   }
   async inspectLifecycle(run: Run, operationId: string) {
+    this.#assertReleaseOpen();
     return this.ctx.storage.transactionSync(() => {
       const sql = this.ctx.storage.sql;
       const contract = sql.exec<{ contract: string }>("SELECT contract FROM run_contract WHERE id = 1").toArray()[0];
@@ -277,6 +293,7 @@ export class ExperimentFacts extends DurableObject {
     });
   }
   async append(run: Run, events: HashedFact[], interruptBeforeCommit = false, producerId = "cflag-fixture", initializeFixture = false, testReceiptTime?: number): Promise<CaptureResult> {
+    this.#assertReleaseOpen();
     const contract = JSON.stringify(run);
     try {
       const counts = this.ctx.storage.transactionSync(() => {
