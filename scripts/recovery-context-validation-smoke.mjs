@@ -37,4 +37,15 @@ await assert.rejects(gate.begin("report", lifecycle), /Invalid recovery operatio
 assert.equal(transactions, 2);
 await assert.rejects(gate.begin("control", lifecycle), /entered transaction/);
 assert.equal(transactions, 3);
-console.log("PASS watermark and lifecycle contexts reject malformed input before storage (Node shim)");
+const append = { type: "facts-append", objectId, runId: "run-id", producerId: "producer", events: [{ eventRef: "a".repeat(64), factDigest: "b".repeat(64) }] };
+for (const context of [
+  { ...append, objectId: "x" }, { ...append, runId: "bad/run" }, { ...append, producerId: "" },
+  { ...append, events: [] }, { ...append, events: Array(51).fill(append.events[0]) },
+  { ...append, events: [{ ...append.events[0], extra: true }] }, { ...append, events: [{ eventRef: "x", factDigest: "b".repeat(64) }] },
+  { ...append, extra: true },
+]) await assert.rejects(gate.begin("capture", context), /Invalid recovery operation context/);
+await assert.rejects(gate.begin("control", append), /Invalid recovery operation context/);
+assert.equal(transactions, 3);
+await assert.rejects(gate.begin("capture", append), /entered transaction/);
+assert.equal(transactions, 4);
+console.log("PASS watermark, lifecycle and append contexts reject malformed input before storage (Node shim)");
