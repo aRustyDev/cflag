@@ -25,10 +25,12 @@ interface Env {
 
 // A known result requires a settled RPC chain and an acknowledged completion.
 // All rejected calls, expired deadlines and unconfirmed writes remain held.
-async function runJob(env: Env, jobId: string): Promise<boolean> {
+async function runJob(env: Env, jobId: string, unclaimedIsUncertain = false): Promise<boolean> {
   const catalog = env.CATALOG.getByName(scopedCatalogName(env.CFLAG_PROJECT, env.CFLAG_ENVIRONMENT));
   const job = await catalog.claimReport(jobId);
-  if (!job) return true;
+  // A null claim may mean that a different worker is still executing this job.
+  // A recovery reservation must not treat that ambiguity as a settled outcome.
+  if (!job) return !unclaimedIsUncertain;
   if (!job.leaseToken) return false;
   const token = job.leaseToken;
   const startedAt = Date.now();
@@ -64,7 +66,7 @@ export class ReportRunner extends WorkerEntrypoint<Env> {
     if (!this.env.CFLAG_TEST_FAULTS || !this.env.CFLAG_RECOVERY_TEST_GATE || this.env.CFLAG_ENVIRONMENT !== "local" || !this.env.RECOVERY_GATE) throw new Error("Recovery test unavailable");
     const gate = this.env.RECOVERY_GATE.getByName("recovery/" + scopeName(this.env.CFLAG_PROJECT, this.env.CFLAG_ENVIRONMENT));
     if (!await gate.testClaimReservedReport(id, generation, jobId)) throw new Error("Recovery report reservation unavailable");
-    if (!await runJob(this.env, jobId)) throw new Error("Recovery report result uncertain");
+    if (!await runJob(this.env, jobId, true)) throw new Error("Recovery report result uncertain");
     if (!await gate.finish(id)) throw new Error("Recovery report reservation was not released");
   }
   async run(jobId: string): Promise<void> {

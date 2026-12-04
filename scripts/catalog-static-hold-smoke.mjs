@@ -5,7 +5,9 @@ import { ExperimentCatalog } from "../workers/api/index.ts";
 for (const hold of [true, undefined, null, "false"]) {
   const alarms = [];
   let failAlarm = false;
-  const storage = new Proxy({ async setAlarm(when) { if (failAlarm) throw new Error("synthetic alarm failure"); alarms.push(when); } }, {
+  let failRead = false;
+  let newerAlarm = null;
+  const storage = new Proxy({ async getAlarm() { if (failRead) throw new Error("synthetic alarm read failure"); return newerAlarm; }, async setAlarm(when) { if (failAlarm) throw new Error("synthetic alarm failure"); alarms.push(when); } }, {
     get(target, key) { if (key in target) return target[key]; throw new Error(`Unexpected storage access: ${String(key)}`); },
   });
   const ctx = { storage, blockConcurrencyWhile() { throw new Error("constructor must not initialize"); } };
@@ -18,6 +20,13 @@ for (const hold of [true, undefined, null, "false"]) {
   for (const name of methods) await assert.rejects(async () => catalog[name](), /Production release hold/, `${name} must reject before storage`);
   const before = Date.now(); await catalog.alarm();
   assert.equal(alarms.length, 1); assert(alarms[0] >= before + 60_000 && alarms[0] <= Date.now() + 60_000);
+  newerAlarm = before + 120_000;
+  await catalog.alarm();
+  assert.equal(alarms.length, 1, "a newer scheduled alarm must not be overwritten");
+  failRead = true;
+  await assert.rejects(catalog.alarm(), /synthetic alarm read failure/, "an uncertain alarm read must propagate");
+  assert.equal(alarms.length, 1, "a failed read must not replace a potentially newer alarm");
+  failRead = false; newerAlarm = null;
   failAlarm = true;
   await assert.rejects(catalog.alarm(), /synthetic alarm failure/, "rearm failure must propagate");
 }

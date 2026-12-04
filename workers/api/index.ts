@@ -269,9 +269,10 @@ export class ExperimentCatalog extends SmokeStore {
   async alarm() {
     const env = this.env as Env;
     if (productionReleaseHeld(env)) {
-      // Rearming preserves an opportunity to resume migration after release.
-      // This changes alarm metadata and is not a coordinated recovery hold.
-      await this.ctx.storage.setAlarm(Date.now() + 60_000);
+      // During an alarm, getAlarm returns a time only if another alarm was
+      // scheduled after this handler began. Preserve that newer schedule.
+      // Rearming is not a coordinated recovery hold or durable reconciliation.
+      if (await this.ctx.storage.getAlarm() === null) await this.ctx.storage.setAlarm(Date.now() + 60_000);
       return;
     }
     if (!env.CFLAG_RECOVERY_TEST_GATE) {
