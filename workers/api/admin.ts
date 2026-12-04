@@ -4,6 +4,7 @@ import type { ExperimentFacts } from "./facts";
 import { publish, definition, digest } from "./publish";
 import { control } from "./control";
 import type { LifecycleAction } from "./facts";
+import { emitDiagnostic } from "../../packages/diagnostics";
 import type { ReportRunner } from "../report";
 import { scopedCatalogName, scopeName } from "../names";
 import type { RecoveryAdmission } from "../recovery/admission";
@@ -239,10 +240,10 @@ export async function handleAdmin(request: Request, env: AdminEnv, ctx: Executio
         const gate = env.RECOVERY_GATE.getByName("recovery/" + scopeName(env.CFLAG_PROJECT, env.CFLAG_ENVIRONMENT));
         const reservation = await gate.begin("report", { type: "report-job", jobId: result.job.jobId });
         if (reservation && request.headers.get("X-Cflag-Test-Fault") !== "recovery-lost-report-dispatch") {
-          ctx.waitUntil(env.REPORT_RUNNER.runReserved(result.job.jobId, reservation.id, reservation.generation).catch(() => console.log(JSON.stringify({ event: "report_dispatch_failed" }))));
+          ctx.waitUntil(env.REPORT_RUNNER.runReserved(result.job.jobId, reservation.id, reservation.generation).catch(() => emitDiagnostic({ event: "report_dispatch_failed", scope: { project: env.CFLAG_PROJECT, environment: env.CFLAG_ENVIRONMENT, runId: result.job!.runId, policyRevision: result.job!.revision }, jobId: result.job!.jobId, trigger: result.job!.trigger, phase: result.job!.phase })));
         }
       } else {
-        ctx.waitUntil(env.REPORT_RUNNER.run(result.job.jobId).catch(() => console.log(JSON.stringify({ event: "report_dispatch_failed" }))));
+        ctx.waitUntil(env.REPORT_RUNNER.run(result.job.jobId).catch(() => emitDiagnostic({ event: "report_dispatch_failed", scope: { project: env.CFLAG_PROJECT, environment: env.CFLAG_ENVIRONMENT, runId: result.job!.runId, policyRevision: result.job!.revision }, jobId: result.job!.jobId, trigger: result.job!.trigger, phase: result.job!.phase })));
       }
     }
     return reply({ jobId: result.job.jobId, statusUrl: `/v1/report-jobs/${result.job.jobId}` }, 202);

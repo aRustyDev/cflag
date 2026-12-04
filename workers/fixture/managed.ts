@@ -3,6 +3,7 @@ import { productionReleaseHeld } from "../../packages/release-hold";
 import type { Capture } from "../api";
 import { scopeName } from "../names";
 import { evaluate, eventId, exposure, outcome, type Decision, type RunConfig } from "../../packages/sdk";
+import { emitDiagnostic, type CaptureStatus, type DiagnosticSink, type Scope } from "../../packages/diagnostics";
 import { withAdmission } from "../../packages/recovery-admission";
 import type { RecoveryAdmission } from "../recovery/admission";
 
@@ -10,7 +11,7 @@ type ExperienceRecord = { kind: "experience"; decision: Decision; eventId: strin
 type CaptureSkip = "not_enrolled" | "outside_outcome_window" | "delivery_closed" | "rejected";
 type ConversionRecord = { kind: "conversion"; enrollment: Decision["enrollment"]; metric: string | null; eventId: string | null; occurredAtMs: number; captureStatus?: CaptureSkip };
 type RecordData = ExperienceRecord | ConversionRecord;
-interface Env { FLAGS: Flagship; CFLAG_CAPTURE: Service<Capture>; FIXTURE_OPERATIONS: DurableObjectNamespace<FixtureOperations>; CFLAG_MANAGED_RUN: RunConfig | null; CFLAG_SUBJECT_SECRET: string; CFLAG_TEST_FAULTS: boolean }
+interface Env { FLAGS: Flagship; CFLAG_CAPTURE: Service<Capture>; FIXTURE_OPERATIONS: DurableObjectNamespace<FixtureOperations>; CFLAG_MANAGED_RUN: RunConfig | null; CFLAG_SUBJECT_SECRET: string; CFLAG_TEST_FAULTS: boolean; CFLAG_CAPTURE_LAG_MS: number }
 interface RecoveryTestEnv { CFLAG_TEST_FAULTS: boolean; CFLAG_RECOVERY_TEST_GATE?: boolean; CFLAG_PROJECT: string; CFLAG_ENVIRONMENT: string; RECOVERY_GATE?: DurableObjectNamespace<RecoveryAdmission> }
 
 export class FixtureOperations extends DurableObject {
@@ -79,6 +80,9 @@ async function matchesLegacyDigest(stored: { record: string; digest: string }, k
 export async function managedAction(request: Request, env: Env, kind: "experience" | "conversion"): Promise<Response> {
   const config = env.CFLAG_MANAGED_RUN;
   if (!config) return new Response("Run not configured", { status: 503 });
+  const correlationId = crypto.randomUUID();
+  const sink: DiagnosticSink | undefined = env.CFLAG_TEST_FAULTS && request.headers.get("X-Cflag-Test-Telemetry") === "fail" ? () => { throw new Error("Injected diagnostic sink failure"); } : undefined;
+  let scope: Scope = { project: config.project, environment: config.environment, runId: config.runId, policyRevision: config.policyRevision };
   let input: { operationId?: string; userId?: string; experienceOperationId?: string };
   try { input = await request.json(); } catch { return new Response("Invalid JSON", { status: 400 }); }
   if (!input || typeof input.operationId !== "string" || !input.operationId) return new Response("Invalid operation", { status: 400 });
@@ -92,8 +96,9 @@ export async function managedAction(request: Request, env: Env, kind: "experienc
   if (!stored) {
     let record: RecordData;
     if (kind === "experience") {
-      const decision = await evaluate(env.FLAGS, config, env.CFLAG_SUBJECT_SECRET, input.userId);
-      if (!decision.enrollment) console.log(JSON.stringify({ event: "evaluation_baseline", runId: config.runId, reason: decision.reason }));
+      const decision = await evaluate(env.FLAGS, config, env.CFLAG_SUBJECT_SECRET, input.userId, evidence => {
+        emitDiagnostic({ event: "evaluation_diagnostic", scope, correlationId, ...evidence }, sink);
+      });
       record = { kind, decision, conversionEvent: config.conversionEvent, eventId: eventId(input.operationId, config.runId, "exposure"), occurredAtMs: Date.now() };
     } else {
       const prior = await store.get(input.experienceOperationId!);
@@ -120,29 +125,41 @@ export async function managedAction(request: Request, env: Env, kind: "experienc
     stored = reserved;
   }
   const record = JSON.parse(stored.record) as RecordData;
+  const enrollment = record.kind === "experience" ? record.decision.enrollment : record.enrollment;
+  if (enrollment) scope = { ...scope, runId: enrollment.runId, policyRevision: enrollment.policyRevision };
   const fault = env.CFLAG_TEST_FAULTS ? request.headers.get("X-Cflag-Test-Fault") : null;
+  let captureStartedAt = 0;
+  let captureStatus: CaptureStatus = "unavailable";
   try {
     let receipt = null;
     if (record.kind === "conversion") {
       if (!stored.effect) await store.complete(input.operationId);
       if (record.captureStatus) return Response.json({ record, receipt });
       if (!record.enrollment || !record.metric || !record.eventId) throw new Error("Missing outcome context");
+      captureStartedAt = Date.now();
       receipt = await outcome(env.CFLAG_CAPTURE, record.enrollment, record.metric, record.eventId, record.occurredAtMs);
       if (!receipt.ok) {
+        captureStatus = receipt.reason ?? receipt.error;
         const status = receipt.reason === "enrollment_held" ? "rejected" : receipt.reason ?? "rejected";
         const skipped = await store.skipCapture(input.operationId, status);
-        console.log(JSON.stringify({ event: "outcome_skipped", runId: record.enrollment.runId, status }));
+        emitDiagnostic({ event: "outcome_skipped", scope, correlationId, kind, status: captureStatus, durationMs: Date.now() - captureStartedAt }, sink);
         return Response.json({ record: skipped, receipt: null });
       }
     } else if (record.decision.enrollment) {
+      captureStartedAt = Date.now();
       receipt = await exposure(env.CFLAG_CAPTURE, record.decision.enrollment, record.eventId, record.occurredAtMs, fault === "before_commit");
-      if (!receipt.ok) throw new Error("Capture rejected");
+      if (!receipt.ok) { captureStatus = receipt.reason ?? receipt.error; throw new Error("Capture rejected"); }
+    }
+    if (receipt) {
+      const durationMs = Date.now() - captureStartedAt;
+      emitDiagnostic({ event: "capture_completed", scope, correlationId, kind, status: "ok", durationMs }, sink);
+      if (durationMs > env.CFLAG_CAPTURE_LAG_MS) emitDiagnostic({ event: "capture_lag", scope, correlationId, kind, status: "ok", durationMs }, sink);
     }
     if (receipt && fault === "lost_reply") throw new Error("Injected lost reply");
     if (record.kind === "experience" && !stored.effect) await store.complete(input.operationId);
     return Response.json({ record, receipt });
   } catch {
-    console.log(JSON.stringify({ event: "capture_failure", runId: config.runId, kind }));
+    emitDiagnostic({ event: captureStatus === "enrollment_held" ? "capture_held" : "capture_failure", scope, correlationId, kind, status: captureStatus, ...(captureStartedAt ? { durationMs: Date.now() - captureStartedAt } : {}) }, sink);
     return new Response("Capture failed", { status: 503 });
   }
 }

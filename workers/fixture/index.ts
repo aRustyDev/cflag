@@ -16,6 +16,7 @@ import { evaluate, type RunConfig } from "../../packages/sdk";
 export { FixtureOperations };
 
 interface Env {
+  CFLAG_CAPTURE_LAG_MS: number;
   FLAGS: Flagship;
   FIXTURE_OPERATIONS: DurableObjectNamespace<FixtureOperations>;
   CFLAG_MANAGED_RUN: RunConfig | null;

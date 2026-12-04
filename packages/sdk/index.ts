@@ -1,4 +1,5 @@
 import type { Capture } from "../../workers/api";
+import { safeVariant, type DiagnosticCategory, type SafeVariant } from "../diagnostics/index.ts";
 
 export interface RunConfig {
   flagKey: string; runId: string; policyRevision: number; startsAtMs: number;
@@ -8,9 +9,20 @@ export interface RunConfig {
 type Policy = { schemaVersion: number; runId: string; policyRevision: number; arm: string; startsAtMs: number; endsAtMs: number };
 export type Enrollment = { subjectKey: string; runId: string; policyRevision: number; arm: "control" | "treatment" };
 export type Decision = { experience: "baseline" | "control" | "treatment"; enrollment: Enrollment | null; reason: string };
+export type EvaluationEvidence = { category: DiagnosticCategory; observedRevision: number | null; observedVariant: SafeVariant };
 
-export async function evaluate(flags: Flagship, config: RunConfig, secret: string, userId?: string): Promise<Decision> {
-  const baseline = (reason: string): Decision => ({ experience: "baseline", enrollment: null, reason });
+export async function evaluate(flags: Flagship, config: RunConfig, secret: string, userId?: string, observer?: (evidence: EvaluationEvidence) => void): Promise<Decision> {
+  let evidence: EvaluationEvidence = { category: "evaluation_error", observedRevision: null, observedVariant: "unknown" };
+  const notify = (category: DiagnosticCategory) => {
+    try {
+      const result = observer?.({ ...evidence, category }) as unknown;
+      if (result && typeof (result as PromiseLike<unknown>).then === "function") Promise.resolve(result).catch(() => {});
+    } catch { /* Observability must not affect evaluation. */ }
+  };
+  const baseline = (reason: string, category: DiagnosticCategory = reason as DiagnosticCategory): Decision => {
+    notify(category);
+    return { experience: "baseline", enrollment: null, reason };
+  };
   if (!userId) return baseline("missing_identity");
   if (!secret) return baseline("missing_subject_secret");
   const encoder = new TextEncoder();
@@ -22,10 +34,17 @@ export async function evaluate(flags: Flagship, config: RunConfig, secret: strin
   try { result = await flags.getObjectDetails(config.flagKey, fallback, { targetingKey: subjectKey }); }
   catch { return baseline("evaluation_error"); }
   const policy = result.value;
+  evidence = { category: "evaluation_error", observedRevision: Number.isSafeInteger(policy?.policyRevision) && policy.policyRevision >= 0 ? policy.policyRevision : null, observedVariant: safeVariant(result.variant) };
   if (result.errorCode) return baseline("evaluation_error");
   if (Date.now() < config.startsAtMs || Date.now() >= config.endsAtMs) return baseline("outside_enrollment_window");
   if (result.reason !== "SPLIT" && !(config.coveragePct === 100 && result.reason === "TARGETING_MATCH" && result.variant === "treatment")) return baseline("ineligible");
-  if (!policy || policy.schemaVersion !== 1 || policy.runId !== config.runId || policy.policyRevision !== config.policyRevision || policy.startsAtMs !== config.startsAtMs || policy.endsAtMs !== config.endsAtMs || (policy.arm !== "control" && policy.arm !== "treatment") || result.variant !== policy.arm) return baseline("policy_mismatch");
+  if (!policy || policy.schemaVersion !== 1) return baseline("policy_mismatch", "schema_mismatch");
+  if (policy.runId !== config.runId) return baseline("policy_mismatch", "run_mismatch");
+  if (policy.policyRevision !== config.policyRevision) return baseline("policy_mismatch", "revision_mismatch");
+  if (policy.startsAtMs !== config.startsAtMs || policy.endsAtMs !== config.endsAtMs) return baseline("policy_mismatch", "window_mismatch");
+  if (policy.arm !== "control" && policy.arm !== "treatment") return baseline("policy_mismatch", "unknown_variation");
+  if (result.variant !== policy.arm) return baseline("policy_mismatch", "variation_mismatch");
+  notify("enrolled");
   return { experience: policy.arm, enrollment: { subjectKey, runId: config.runId, policyRevision: config.policyRevision, arm: policy.arm }, reason: "enrolled" };
 }
 

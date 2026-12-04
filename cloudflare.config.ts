@@ -5,6 +5,11 @@ import { productionProfile } from "./production-profile.ts";
 const compatibilityDate = "2026-11-30";
 const project = process.env.CFLAG_PROJECT ?? "cflag";
 const environment = process.env.CFLAG_ENVIRONMENT ?? "local";
+const captureLagMs = Number(process.env.CFLAG_CAPTURE_LAG_MS ?? 1000);
+const reportLagMs = Number(process.env.CFLAG_REPORT_LAG_MS ?? 60000);
+if (!Number.isSafeInteger(captureLagMs) || captureLagMs < 1 || !Number.isSafeInteger(reportLagMs) || reportLagMs < 1) {
+  throw new Error("Diagnostic lag thresholds must be positive integer milliseconds");
+}
 const recoveryTestGate = process.env.CFLAG_RECOVERY_TEST_GATE ?? "0";
 const appAccessTestGate = process.env.CFLAG_APP_ACCESS_TEST_GATE ?? "0";
 if (!["0", "1"].includes(appAccessTestGate) || (appAccessTestGate === "1" && (environment !== "local" || process.env.CFLAG_TEST_FAULTS !== "1"))) {
@@ -62,6 +67,7 @@ export const apiWorker = defineWorker({
     FACTS: facts,
     CFLAG_PROJECT: bindings.text(project),
     CFLAG_ENVIRONMENT: bindings.text(environment),
+    CFLAG_CAPTURE_LAG_MS: bindings.json(captureLagMs),
     ...(production ? { CFLAG_PRODUCTION_RELEASE_HOLD: bindings.json(true) } : {}),
     FLAGSHIP_ACCOUNT_ID: bindings.text(process.env.FLAGSHIP_ACCOUNT_ID ?? ""),
     FLAGSHIP_APP_ID: bindings.text(flagshipAppId),
@@ -95,6 +101,7 @@ export const reportWorker = defineWorker({
     CATALOG: catalog, FACTS: facts,
     CFLAG_PROJECT: bindings.text(project),
     CFLAG_ENVIRONMENT: bindings.text(environment),
+    CFLAG_REPORT_LAG_MS: bindings.json(reportLagMs),
     ...(production ? { CFLAG_PRODUCTION_RELEASE_HOLD: bindings.json(true) } : {}),
     CFLAG_TEST_FAULTS: bindings.json(process.env.CFLAG_TEST_FAULTS === "1"),
     CFLAG_POC_FIXTURES: bindings.json(process.env.CFLAG_POC_FIXTURES === "1"),
@@ -113,6 +120,7 @@ export default defineConfig({
     previewUrls: false,
     env: {
       CFLAG_TEST_FAULTS: bindings.json(process.env.CFLAG_TEST_FAULTS === "1"),
+      CFLAG_CAPTURE_LAG_MS: bindings.json(captureLagMs),
       CFLAG_ENVIRONMENT: bindings.text(environment),
       ...(production ? { CFLAG_PRODUCTION_RELEASE_HOLD: bindings.json(true) } : {}),
       ...(production || appAccessTestGate === "1" ? { CFLAG_APP_ACCESS_ISSUER: bindings.text(process.env.ACCESS_ISSUER ?? ""), CFLAG_APP_ACCESS_AUDIENCE: bindings.text(production?.appAudience ?? process.env.CFLAG_APP_ACCESS_AUDIENCE ?? "") } : {}),
