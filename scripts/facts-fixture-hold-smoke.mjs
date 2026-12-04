@@ -10,7 +10,7 @@ for (const ObjectClass of [ExperimentFacts, FixtureOperations]) {
   for (const hold of [true, undefined, null, "false"]) {
     const storage = new Proxy({}, { get(_target, name) { throw new Error(`Unexpected storage access: ${String(name)}`); } });
     const object = new ObjectClass({ storage }, { CFLAG_ENVIRONMENT: "production", CFLAG_PRODUCTION_RELEASE_HOLD: hold });
-    for (const method of methods) await assert.rejects(object[method](), /Production release hold/, `${ObjectClass.name}.${method} must reject before storage`);
+    for (const method of methods) await assert.rejects(async () => object[method](), /Production release hold/, `${ObjectClass.name}.${method} must reject before storage`);
   }
   for (const environment of ["local", "staging"]) {
     let statements = 0;
