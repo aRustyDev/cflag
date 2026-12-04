@@ -97,6 +97,26 @@ try {
   const dispatchedJob = await dispatched.json();
   let held = await gate("hold");
   for (let i = 0; held.state === "draining" && i < 40; i++) { await delay(100); held = await gate("status"); }
+  // If the hold wins before the runner's child watermark admission, the
+  // claimed report remains uncertain instead of being considered drained.
+  if (held.state === "draining") {
+    assert.deepEqual(held, { state: "draining", generation: 3, active: 1 });
+    const outstanding = (await gate("outstanding")).operations;
+    assert.equal(outstanding.length, 1);
+    assert.deepEqual(outstanding[0].context, { type: "report-job", jobId: dispatchedJob.jobId });
+    await stop(); await start(); // Stop the disposable runner before test-only resolution.
+    const stoppedJob = JSON.parse((await query(`SELECT record FROM report_jobs WHERE id = '${dispatchedJob.jobId}'`))[0][0]);
+    assert.equal(stoppedJob.state, "pending");
+    assert.equal(stoppedJob.watermark, null);
+    assert.equal(stoppedJob.error, "report_unavailable");
+    assert.equal(await gate("open", { generation: 3 }), false);
+    const claimed = { id: outstanding[0].id, generation: outstanding[0].generation, jobId: dispatchedJob.jobId };
+    assert.equal(await gate("finish", { id: claimed.id }), false);
+    // This synthetic assertion follows process termination and inspection; it
+    // is not an authorized production resolution mechanism.
+    assert.equal(await gate("test-complete-report", claimed), true);
+    held = await gate("status");
+  }
   assert.deepEqual(held, { state: "held", generation: 3, active: 0 });
   const observedJob = await query(`SELECT record FROM report_jobs WHERE id = '${dispatchedJob.jobId}'`);
   const observedSnapshots = await query("SELECT id FROM report_snapshots ORDER BY id");
@@ -115,9 +135,20 @@ try {
   assert.equal(await gate("open", { generation: 4 }), false, "undelivered report reservation must survive restart and block reopening");
   const reservedInput = { jobId: reservedJob.jobId, id: reserved.operations[0].id, generation: reserved.operations[0].generation };
   assert.equal((await post("/__poc/recovery-report-reserved", { ...reservedInput, jobId: "00000000-0000-4000-8000-000000000000" })).status, 503, "reservation must be bound to its job");
-  assert.equal((await post("/__poc/recovery-report-reserved", reservedInput)).status, 200, "pre-hold reservation may finish while draining");
+  assert.equal((await post("/__poc/recovery-report-reserved", reservedInput)).status, 503, "a draining hold denies the later child watermark admission");
+  assert.deepEqual(await gate("status"), { state: "draining", generation: 4, active: 1 });
+  assert.equal(await gate("finish", { id: reservedInput.id }), false);
+  await stop(); await start();
+  const deferredJob = JSON.parse((await query(`SELECT record FROM report_jobs WHERE id = '${reservedJob.jobId}'`))[0][0]);
+  assert.equal(deferredJob.state, "pending");
+  assert.equal(deferredJob.watermark, null);
+  assert.equal(deferredJob.error, "report_unavailable");
+  assert.equal(await gate("open", { generation: 4 }), false);
+  // Local synthetic resolution after the disposable runner has stopped and its
+  // job state has been inspected. Production settlement is not established.
+  assert.equal(await gate("test-complete-report", reservedInput), true);
   assert.deepEqual(await gate("status"), { state: "held", generation: 4, active: 0 });
-  assert.equal((await post("/__poc/recovery-report-reserved", reservedInput)).status, 503, "completed dispatch cannot be claimed twice");
+  assert.equal((await post("/__poc/recovery-report-reserved", reservedInput)).status, 503, "resolved dispatch cannot be claimed twice");
   assert.equal(await gate("open", { generation: 4 }), true);
   assert.equal((await post("/__poc/recovery-report-reserved", reservedInput)).status, 503, "late dispatch cannot execute after reopening");
   // Simulate a claimed dispatch whose execution has not yet reported a result.
