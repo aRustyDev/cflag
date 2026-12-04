@@ -104,10 +104,26 @@ try {
   assert.deepEqual(await query(`SELECT record FROM report_jobs WHERE id = '${dispatchedJob.jobId}'`), observedJob);
   assert.deepEqual(await query("SELECT id FROM report_snapshots ORDER BY id"), observedSnapshots);
   assert.equal(await gate("open", { generation: 3 }), true);
+  const reservedResponse = await post(`/v1/runs/${firstRun.runId}/report-jobs`, {}, { "Cf-Access-Jwt-Assertion": token, "Idempotency-Key": "reserved-delayed", "X-Cflag-Test-Fault": "recovery-lost-report-dispatch" });
+  assert.equal(reservedResponse.status, 202, await reservedResponse.clone().text());
+  const reservedJob = await reservedResponse.json();
+  const reserved = await gate("outstanding");
+  assert.equal(reserved.operations.length, 1);
+  assert.deepEqual(reserved.operations[0].context, { type: "report-job", jobId: reservedJob.jobId });
+  assert.deepEqual(await gate("hold"), { state: "draining", generation: 4, active: 1 });
+  await stop(); await start();
+  assert.equal(await gate("open", { generation: 4 }), false, "undelivered report reservation must survive restart and block reopening");
+  const reservedInput = { jobId: reservedJob.jobId, id: reserved.operations[0].id, generation: reserved.operations[0].generation };
+  assert.equal((await post("/__poc/recovery-report-reserved", { ...reservedInput, jobId: "00000000-0000-4000-8000-000000000000" })).status, 503, "reservation must be bound to its job");
+  assert.equal((await post("/__poc/recovery-report-reserved", reservedInput)).status, 200, "pre-hold reservation may finish while draining");
+  assert.deepEqual(await gate("status"), { state: "held", generation: 4, active: 0 });
+  assert.equal((await post("/__poc/recovery-report-reserved", reservedInput)).status, 503, "completed dispatch cannot be claimed twice");
+  assert.equal(await gate("open", { generation: 4 }), true);
+  assert.equal((await post("/__poc/recovery-report-reserved", reservedInput)).status, 503, "late dispatch cannot execute after reopening");
   const invalid = await create({}, "invalid");
   assert.equal(invalid.status, 400);
   const uncertain = await gate("outstanding");
   assert.equal(uncertain.operations.length, 1); assert.equal(uncertain.operations[0].kind, "control");
-  assert.deepEqual(await gate("hold"), { state: "draining", generation: 4, active: 1 });
+  assert.deepEqual(await gate("hold"), { state: "draining", generation: 5, active: 1 });
   console.log("PASS local admin hold blocks requests and preserves uncertain control work across restart");
 } finally { await stop(); await rm(root, { recursive: true, force: true }); }

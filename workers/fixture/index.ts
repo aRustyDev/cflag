@@ -123,6 +123,13 @@ export default {
       try { await env.CFLAG_RECOVERY_REPORT.run(body.jobId); return Response.json({ ok: true }); }
       catch { return new Response("Report failed", { status: 503 }); }
     }
+    if (env.CFLAG_TEST_FAULTS && env.CFLAG_RECOVERY_TEST_GATE && env.CFLAG_ENVIRONMENT === "local" && url.pathname === "/__poc/recovery-report-reserved" && request.method === "POST") {
+      if (!env.CFLAG_RECOVERY_REPORT) return new Response("Test binding unavailable", { status: 503 });
+      const body = await request.json() as { jobId?: unknown; id?: unknown; generation?: unknown };
+      if (typeof body.jobId !== "string" || typeof body.id !== "string" || typeof body.generation !== "number") return new Response("Invalid request", { status: 400 });
+      try { await env.CFLAG_RECOVERY_REPORT.runReserved(body.jobId, body.id, body.generation); return Response.json({ ok: true }); }
+      catch { return new Response("Recovery report reservation unavailable", { status: 503 }); }
+    }
     if (env.CFLAG_TEST_FAULTS && url.pathname === "/__poc/report-test" && request.method === "POST") {
       const body = await request.json() as { action: string; id: string; token?: string; value?: number };
       return Response.json(await env.CFLAG_CAPTURE.testReport(body.action, body.id, body.token, body.value));
