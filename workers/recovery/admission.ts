@@ -36,6 +36,7 @@ function validContext(kind: AdmissionKind, context: unknown): context is Admissi
     });
   }
   if (kind === "report" && value.type === "report-job") return keys.length === 2 && typeof value.jobId === "string" && uuid.test(value.jobId);
+  if (kind === "control" && value.type === "facts-lifecycle") return keys.length === 5 && keys.every(key => ["type", "objectId", "action", "revision", "operationId"].includes(key)) && typeof value.objectId === "string" && /^[0-9a-f]{64}$/.test(value.objectId) && typeof value.action === "string" && ["pause", "resume", "stop", "rollback"].includes(value.action) && Number.isSafeInteger(value.revision) && (value.revision as number) >= 0 && typeof value.operationId === "string" && safeIdentifier.test(value.operationId);
   if (kind === "report" && value.type === "facts-watermark") return keys.length === 3 && keys.every(key => ["type", "objectId", "final"].includes(key)) && typeof value.objectId === "string" && /^[0-9a-f]{64}$/.test(value.objectId) && typeof value.final === "boolean";
   if (kind === "report" && value.type === "report-schedule") return (keys.length === 2 || (keys.length === 3 && typeof value.jobId === "string" && uuid.test(value.jobId))) && Number.isSafeInteger(value.scheduledAtMs) && (value.scheduledAtMs as number) >= 0 && keys.every(key => ["type", "scheduledAtMs", "jobId"].includes(key));
   if (kind === "control" && (value.type === "catalog-alarm" || value.type === "catalog-recovery")) return keys.length === 1;
