@@ -26,7 +26,7 @@ export async function digest(value: unknown): Promise<string> {
   return Array.from(new Uint8Array(bytes), (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
-function observed(value: unknown) {
+export function observed(value: unknown) {
   if (!value || typeof value !== "object") throw new Error("Invalid flag response");
   const flag = value as Record<string, unknown>;
   if (typeof flag.key !== "string" || typeof flag.enabled !== "boolean" || typeof flag.default_variation !== "string" || !flag.variations || !Array.isArray(flag.rules)) throw new Error("Invalid flag response");

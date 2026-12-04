@@ -1,0 +1,13 @@
+import assert from "node:assert/strict";
+const worker = process.env.CFLAG_HOLD_REHEARSAL_WORKER ?? "";
+assert.match(worker, /^cflag-hold-rehearsal-[a-f0-9]{12}$/);
+const base = new URL(process.env.CFLAG_HOLD_REHEARSAL_BASE ?? "");
+assert.equal(base.protocol, "http:"); assert.equal(base.hostname, "127.0.0.1");
+assert(base.port && base.pathname === "/" && !base.search && !base.hash && !base.username && !base.password);
+const identity = await fetch(new URL("/__rehearsal_identity", base), { redirect: "error", signal: AbortSignal.timeout(10000) });
+assert(identity.ok); assert.equal((await identity.json()).worker, worker);
+const response = await fetch(new URL("/check", base), { redirect: "error", signal: AbortSignal.timeout(30000) });
+assert.equal(response.status, 200, await response.clone().text());
+const result = await response.json();
+assert.deepEqual(result, { apiStatus: 503, appStatus: 503, capture: true, metric: true, run: true, aggregate: true, scheduled: true });
+console.log(JSON.stringify({ result: "PASS", worker, checks: result, limitation: "Synthetic bindings only; no production, drain, coordinated hold or recovery target qualification." }));

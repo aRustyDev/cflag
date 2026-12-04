@@ -1,5 +1,17 @@
 import { DurableObject } from "cloudflare:workers";
+import { productionReleaseHeld } from "../../packages/release-hold";
 import runs from "../fixture/runs.json";
+import { scopeName } from "../names";
+import { captureEventReference, withAdmission } from "../../packages/recovery-admission";
+import type { RecoveryAdmission } from "../recovery/admission";
+
+interface RecoveryTestEnv {
+  CFLAG_TEST_FAULTS: boolean;
+  CFLAG_RECOVERY_TEST_GATE?: boolean;
+  CFLAG_PROJECT: string;
+  CFLAG_ENVIRONMENT: string;
+  RECOVERY_GATE?: DurableObjectNamespace<RecoveryAdmission>;
+}
 
 export type Fact = {
   schemaVersion: 1;
@@ -10,7 +22,15 @@ export type Fact = {
 } & ({ kind: "exposure"; arm: "control" | "treatment" } | { kind: "outcome"; conversionEvent: string });
 
 export type CommitReceipt = { producerId: string; eventId: string; sequence: number };
-export type CaptureResult = { ok: true; inserted: number; duplicates: number; receipts: CommitReceipt[]; accounting?: { rowsRead: number; rowsWritten: number } } | { ok: false; error: "invalid" | "unknown_run" | "conflict"; reason?: "outside_outcome_window" | "delivery_closed" };
+export type CaptureResult = { ok: true; inserted: number; duplicates: number; receipts: CommitReceipt[]; accounting?: { rowsRead: number; rowsWritten: number } } | { ok: false; error: "invalid" | "unknown_run" | "conflict"; reason?: "outside_outcome_window" | "delivery_closed" | "enrollment_held" };
+export type LifecycleAction = "pause" | "resume" | "stop" | "rollback";
+export type LifecycleGateState = "active" | "paused" | "stopped" | "rolled_back";
+export interface LifecycleGateReceipt {
+  action: LifecycleAction;
+  state: LifecycleGateState;
+  revision: number;
+  boundaryMs: number;
+}
 export const fixtureRuns = Object.values(runs).map((run) => ({
   ...run, project: "cflag", environment: "local", conversionEvent: "converted",
   attributionMs: 86400000, deliveryGraceMs: 3600000,
@@ -63,6 +83,14 @@ export interface BinaryAggregateV1 {
 export class ExperimentFacts extends DurableObject {
   constructor(ctx: DurableObjectState, env: Cloudflare.Env) {
     super(ctx, env);
+    if (productionReleaseHeld(env as RecoveryTestEnv) || (env as RecoveryTestEnv).CFLAG_RECOVERY_TEST_GATE) return;
+    this.#initializeStorage();
+  }
+  #assertReleaseOpen(): void {
+    if (productionReleaseHeld(this.env as RecoveryTestEnv)) throw new Error("Production release hold");
+  }
+  #initializeStorage(): void {
+    const ctx = this.ctx;
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS topology_smoke (id INTEGER PRIMARY KEY, marker TEXT NOT NULL)");
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS run_contract (id INTEGER PRIMARY KEY CHECK(id = 1), contract TEXT NOT NULL)");
     ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS facts (
@@ -71,15 +99,33 @@ export class ExperimentFacts extends DurableObject {
       occurred_at_ms INTEGER NOT NULL, received_at_ms INTEGER NOT NULL, policy_revision INTEGER NOT NULL,
       arm TEXT, conversion_event TEXT, digest TEXT NOT NULL, UNIQUE(producer_id, event_id))`);
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS final_receipt_gate (id INTEGER PRIMARY KEY CHECK(id = 1), watermark INTEGER NOT NULL)");
+    ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS lifecycle_gate (id INTEGER PRIMARY KEY CHECK(id = 1), state TEXT NOT NULL, revision INTEGER NOT NULL)");
+    ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS lifecycle_gate_events (operation_id TEXT PRIMARY KEY, action TEXT NOT NULL, revision INTEGER NOT NULL, receipt TEXT NOT NULL)");
+    ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS enrollment_holds (start_ms INTEGER NOT NULL, start_sequence INTEGER NOT NULL, end_ms INTEGER)");
     ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS facts_attribution ON facts(kind, subject_key, occurred_at_ms, seq)");
   }
+  async testInitializeRecoveryFacts(): Promise<boolean> {
+    this.#assertReleaseOpen();
+    const env = this.env as RecoveryTestEnv;
+    if (!env.CFLAG_TEST_FAULTS || !env.CFLAG_RECOVERY_TEST_GATE || env.CFLAG_ENVIRONMENT !== "local" || !env.RECOVERY_GATE) throw new Error("Recovery test unavailable");
+    const gate = env.RECOVERY_GATE.getByName("recovery/" + scopeName(env.CFLAG_PROJECT, env.CFLAG_ENVIRONMENT));
+    const result = await withAdmission(gate, "control", async () => {
+      this.#initializeStorage();
+      await this.ctx.storage.sync();
+      return true;
+    }, known => known);
+    return result.admitted;
+  }
   async writeMarker(marker: string): Promise<void> {
+    this.#assertReleaseOpen();
     this.ctx.storage.sql.exec("INSERT OR REPLACE INTO topology_smoke (id, marker) VALUES (1, ?)", marker);
   }
   async readMarker(): Promise<string | null> {
+    this.#assertReleaseOpen();
     return this.ctx.storage.sql.exec<{ marker: string }>("SELECT marker FROM topology_smoke WHERE id = 1").toArray()[0]?.marker ?? null;
   }
   async aggregate(asOfMs: number, maxSequence: number): Promise<BinaryAggregateV1> {
+    this.#assertReleaseOpen();
     if (!Number.isSafeInteger(asOfMs) || asOfMs < 0 || !Number.isSafeInteger(maxSequence) || maxSequence < 0) throw new Error("Invalid aggregate inputs");
     const stored = this.ctx.storage.sql.exec<{ contract: string }>("SELECT contract FROM run_contract WHERE id = 1").toArray()[0];
     const contract = stored ? JSON.parse(stored.contract) as Run : null;
@@ -118,6 +164,7 @@ export class ExperimentFacts extends DurableObject {
       crossoverSubjects: row.crossovers };
   }
   async benchmarkStats() {
+    this.#assertReleaseOpen();
     const cursor = this.ctx.storage.sql.exec<{ total: number; exposures: number; outcomes: number; watermark: number }>(
       "SELECT COUNT(*) AS total, COALESCE(SUM(kind = 'exposure'), 0) AS exposures, COALESCE(SUM(kind = 'outcome'), 0) AS outcomes, COALESCE(MAX(seq), 0) AS watermark FROM facts"
     );
@@ -126,6 +173,34 @@ export class ExperimentFacts extends DurableObject {
   }
 
   async watermark(final: boolean): Promise<number> {
+    this.#assertReleaseOpen();
+    return this.#admittedWatermark(final);
+  }
+  async testRecoveryWatermark(final: boolean, fault: "delay-after-admission" | "fail-after-sync"): Promise<number> {
+    this.#assertReleaseOpen();
+    const env = this.env as RecoveryTestEnv;
+    if (env.CFLAG_TEST_FAULTS !== true || env.CFLAG_RECOVERY_TEST_GATE !== true || env.CFLAG_ENVIRONMENT !== "local" || !["delay-after-admission", "fail-after-sync"].includes(fault)) throw new Error("Recovery test unavailable");
+    return this.#admittedWatermark(final, fault);
+  }
+  async #admittedWatermark(final: boolean, fault?: "delay-after-admission" | "fail-after-sync"): Promise<number> {
+    const env = this.env as RecoveryTestEnv;
+    if (!env.CFLAG_RECOVERY_TEST_GATE) return this.#watermark(final);
+    if (!env.RECOVERY_GATE) throw new Error("Recovery admission unavailable");
+    if (typeof final !== "boolean") throw new Error("Invalid watermark request");
+    const gate = env.RECOVERY_GATE.getByName("recovery/" + scopeName(env.CFLAG_PROJECT, env.CFLAG_ENVIRONMENT));
+    // The direct DO call needs its own lease: its caller may stop waiting while
+    // this object is still committing the final receipt gate.
+    const result = await withAdmission(gate, "report", async () => {
+      if (fault === "delay-after-admission") await new Promise(resolve => setTimeout(resolve, 2500));
+      const watermark = this.#watermark(final);
+      await this.ctx.storage.sync();
+      if (fault === "fail-after-sync") throw new Error("Injected uncertain watermark result");
+      return watermark;
+    }, () => true, { type: "facts-watermark", objectId: this.ctx.id.toString(), final });
+    if (!result.admitted) throw new Error("Recovery hold");
+    return result.value;
+  }
+  #watermark(final: boolean): number {
     return this.ctx.storage.transactionSync(() => {
       const row = this.ctx.storage.sql.exec<{ contract: string }>("SELECT contract FROM run_contract WHERE id = 1").toArray()[0];
       if (!row) throw new Error("Missing contract");
@@ -141,6 +216,7 @@ export class ExperimentFacts extends DurableObject {
     });
   }
   async initialize(run: Run): Promise<boolean> {
+    this.#assertReleaseOpen();
     const contract = JSON.stringify(run);
     const result = this.ctx.storage.transactionSync(() => {
       const existing = this.ctx.storage.sql.exec<{ contract: string }>("SELECT contract FROM run_contract WHERE id = 1").toArray()[0];
@@ -151,7 +227,106 @@ export class ExperimentFacts extends DurableObject {
     await this.ctx.storage.sync();
     return result;
   }
+
+  async applyLifecycle(run: Run, action: LifecycleAction, revision: number, operationId: string): Promise<LifecycleGateReceipt | null> {
+    this.#assertReleaseOpen();
+    return this.#admittedLifecycle(run, action, revision, operationId);
+  }
+  async testRecoveryLifecycle(run: Run, action: LifecycleAction, revision: number, operationId: string, fault: "delay-after-admission" | "fail-after-sync"): Promise<LifecycleGateReceipt | null> {
+    this.#assertReleaseOpen();
+    const env = this.env as RecoveryTestEnv;
+    if (env.CFLAG_TEST_FAULTS !== true || env.CFLAG_RECOVERY_TEST_GATE !== true || env.CFLAG_ENVIRONMENT !== "local" || !["delay-after-admission", "fail-after-sync"].includes(fault)) throw new Error("Recovery test unavailable");
+    return this.#admittedLifecycle(run, action, revision, operationId, fault);
+  }
+  async #admittedLifecycle(run: Run, action: LifecycleAction, revision: number, operationId: string, fault?: "delay-after-admission" | "fail-after-sync"): Promise<LifecycleGateReceipt | null> {
+    if (!["pause", "resume", "stop", "rollback"].includes(action) || !Number.isSafeInteger(revision) || !operationId) return null;
+    const env = this.env as RecoveryTestEnv;
+    if (!env.CFLAG_RECOVERY_TEST_GATE) return this.#applyLifecycle(run, action, revision, operationId);
+    if (!env.RECOVERY_GATE) throw new Error("Recovery admission unavailable");
+    if (revision < 0 || !/^[A-Za-z0-9_.:-]{1,128}$/.test(operationId)) throw new Error("Invalid lifecycle recovery context");
+    const gate = env.RECOVERY_GATE.getByName("recovery/" + scopeName(env.CFLAG_PROJECT, env.CFLAG_ENVIRONMENT));
+    const result = await withAdmission(gate, "control", async () => {
+      if (fault === "delay-after-admission") await new Promise(resolve => setTimeout(resolve, 2500));
+      const receipt = await this.#applyLifecycle(run, action, revision, operationId);
+      if (fault === "fail-after-sync") throw new Error("Injected uncertain lifecycle result");
+      return receipt;
+    }, () => true, { type: "facts-lifecycle", objectId: this.ctx.id.toString(), action, revision, operationId });
+    if (!result.admitted) throw new Error("Recovery hold");
+    return result.value;
+  }
+  async #applyLifecycle(run: Run, action: LifecycleAction, revision: number, operationId: string): Promise<LifecycleGateReceipt | null> {
+    const result = this.ctx.storage.transactionSync(() => {
+      const sql = this.ctx.storage.sql;
+      const stored = sql.exec<{ contract: string }>("SELECT contract FROM run_contract WHERE id = 1").toArray()[0];
+      if (!stored || stored.contract !== JSON.stringify(run)) return null;
+      const previous = sql.exec<{ action: string; revision: number; receipt: string }>(
+        "SELECT action, revision, receipt FROM lifecycle_gate_events WHERE operation_id = ?", operationId
+      ).toArray()[0];
+      if (previous) return previous.action === action && previous.revision === revision ? JSON.parse(previous.receipt) as LifecycleGateReceipt : null;
+      const current = sql.exec<{ state: LifecycleGateState; revision: number }>("SELECT state, revision FROM lifecycle_gate WHERE id = 1").toArray()[0] ?? { state: "active", revision: 1 };
+      if (revision !== current.revision + 1 || current.state === "stopped" || current.state === "rolled_back") return null;
+      if (action === "pause" && (current.state !== "active" || Date.now() >= run.endsAtMs)) return null;
+      if (action === "resume" && (current.state !== "paused" || Date.now() >= run.endsAtMs)) return null;
+
+      const boundaryMs = Date.now();
+      if (action === "pause" || ((action === "stop" || action === "rollback") && current.state === "active")) {
+        const sequence = sql.exec<{ seq: number }>("SELECT COALESCE(MAX(seq), 0) AS seq FROM facts").one().seq;
+        sql.exec("INSERT INTO enrollment_holds(start_ms, start_sequence, end_ms) VALUES (?, ?, NULL)", boundaryMs, sequence);
+      } else if (action === "resume") {
+        sql.exec("UPDATE enrollment_holds SET end_ms = ? WHERE end_ms IS NULL", boundaryMs);
+      }
+      const state: LifecycleGateState = action === "pause" ? "paused" : action === "resume" ? "active" : action === "stop" ? "stopped" : "rolled_back";
+      const receipt: LifecycleGateReceipt = { action, state, revision, boundaryMs };
+      sql.exec("INSERT INTO lifecycle_gate(id, state, revision) VALUES (1, ?, ?) ON CONFLICT(id) DO UPDATE SET state = excluded.state, revision = excluded.revision", state, revision);
+      sql.exec("INSERT INTO lifecycle_gate_events(operation_id, action, revision, receipt) VALUES (?, ?, ?, ?)", operationId, action, revision, JSON.stringify(receipt));
+      return receipt;
+    });
+    await this.ctx.storage.sync();
+    return result;
+  }
+  async inspectLifecycle(run: Run, operationId: string) {
+    this.#assertReleaseOpen();
+    return this.ctx.storage.transactionSync(() => {
+      const sql = this.ctx.storage.sql;
+      const contract = sql.exec<{ contract: string }>("SELECT contract FROM run_contract WHERE id = 1").toArray()[0];
+      if (!contract || contract.contract !== JSON.stringify(run)) return null;
+      const event = sql.exec<{ receipt: string }>("SELECT receipt FROM lifecycle_gate_events WHERE operation_id = ?", operationId).toArray()[0];
+      const gate = sql.exec<{ state: LifecycleGateState; revision: number }>("SELECT state, revision FROM lifecycle_gate WHERE id = 1").toArray()[0] ?? { state: "active", revision: 1 };
+      return { gate, receipt: event ? JSON.parse(event.receipt) as LifecycleGateReceipt : null };
+    });
+  }
   async append(run: Run, events: HashedFact[], interruptBeforeCommit = false, producerId = "cflag-fixture", initializeFixture = false, testReceiptTime?: number): Promise<CaptureResult> {
+    this.#assertReleaseOpen();
+    return this.#admittedAppend(run, events, interruptBeforeCommit, producerId, initializeFixture, testReceiptTime);
+  }
+  async testRecoveryAppend(run: Run, events: HashedFact[], producerId: string, fault: "delay-after-admission" | "fail-after-sync"): Promise<CaptureResult> {
+    this.#assertReleaseOpen();
+    const env = this.env as RecoveryTestEnv;
+    if (env.CFLAG_TEST_FAULTS !== true || env.CFLAG_RECOVERY_TEST_GATE !== true || env.CFLAG_ENVIRONMENT !== "local" || !["delay-after-admission", "fail-after-sync"].includes(fault)) throw new Error("Recovery test unavailable");
+    return this.#admittedAppend(run, events, false, producerId, false, undefined, fault);
+  }
+  async #admittedAppend(run: Run, events: HashedFact[], interruptBeforeCommit: boolean, producerId: string, initializeFixture: boolean, testReceiptTime?: number, fault?: "delay-after-admission" | "fail-after-sync"): Promise<CaptureResult> {
+    const env = this.env as RecoveryTestEnv;
+    if (!env.CFLAG_RECOVERY_TEST_GATE) return this.#appendFacts(run, events, interruptBeforeCommit, producerId, initializeFixture, testReceiptTime);
+    if (!env.RECOVERY_GATE) throw new Error("Recovery admission unavailable");
+    if (!run || typeof run.runId !== "string" || !/^[A-Za-z0-9_.:-]{1,128}$/.test(run.runId) || typeof producerId !== "string" || !/^[A-Za-z0-9_.:-]{1,128}$/.test(producerId) || !Array.isArray(events) || events.length < 1 || events.length > 50) throw new Error("Invalid recovery capture context");
+    // Snapshot before awaiting hashing/admission so the context and the
+    // operation use exactly the same events if a caller mutates its arguments.
+    const copiedRun = structuredClone(run), copiedEvents = structuredClone(events);
+    if (copiedEvents.some(event => !event || !event.fact || typeof event.fact.eventId !== "string" || !event.fact.eventId || typeof event.digest !== "string" || !/^[0-9a-f]{64}$/.test(event.digest))) throw new Error("Invalid recovery capture context");
+    const fingerprints = await Promise.all(copiedEvents.map(async ({ fact, digest }) => ({ eventRef: await captureEventReference(producerId, fact.eventId), factDigest: digest })));
+    const gate = env.RECOVERY_GATE.getByName("recovery/" + scopeName(env.CFLAG_PROJECT, env.CFLAG_ENVIRONMENT));
+    // A parent Capture lease does not prove a direct facts RPC has settled.
+    const result = await withAdmission(gate, "capture", async () => {
+      if (fault === "delay-after-admission") await new Promise(resolve => setTimeout(resolve, 2500));
+      const capture = await this.#appendFacts(copiedRun, copiedEvents, interruptBeforeCommit, producerId, initializeFixture, testReceiptTime);
+      if (fault === "fail-after-sync") throw new Error("Injected uncertain facts append result");
+      return capture;
+    }, () => true, { type: "facts-append", objectId: this.ctx.id.toString(), runId: copiedRun.runId, producerId, events: fingerprints });
+    if (!result.admitted) throw new Error("Recovery hold");
+    return result.value;
+  }
+  async #appendFacts(run: Run, events: HashedFact[], interruptBeforeCommit: boolean, producerId: string, initializeFixture: boolean, testReceiptTime?: number): Promise<CaptureResult> {
     const contract = JSON.stringify(run);
     try {
       const counts = this.ctx.storage.transactionSync(() => {
@@ -180,6 +355,23 @@ export class ExperimentFacts extends DurableObject {
           if (fact.kind === "outcome" && fact.occurredAtMs >= end) throw new Error("outside_outcome_window");
           if (closed || receiptTime >= run.endsAtMs + run.attributionMs + run.deliveryGraceMs) throw new Error("delivery_closed");
           if (fact.policyRevision !== run.policyRevision || fact.occurredAtMs < run.startsAtMs || fact.occurredAtMs >= end || (fact.kind === "outcome" && fact.conversionEvent !== run.conversionEvent)) throw new Error("invalid");
+          if (fact.kind === "exposure") {
+            const holdLookup = this.ctx.storage.sql.exec<{ start_ms: number; start_sequence: number }>(
+              "SELECT start_ms, start_sequence FROM enrollment_holds WHERE start_ms <= ? AND (end_ms IS NULL OR ? < end_ms) ORDER BY start_ms DESC LIMIT 1",
+              fact.occurredAtMs, fact.occurredAtMs
+            );
+            const hold = holdLookup.toArray()[0];
+            rowsRead += holdLookup.rowsRead;
+            if (hold) {
+              const assignmentLookup = this.ctx.storage.sql.exec<{ arm: string; policy_revision: number }>(
+                "SELECT arm, policy_revision FROM facts WHERE kind = 'exposure' AND subject_key = ? AND (occurred_at_ms < ? OR seq <= ?) ORDER BY occurred_at_ms, seq LIMIT 1",
+                fact.subjectKey, hold.start_ms, hold.start_sequence
+              );
+              const assignment = assignmentLookup.toArray()[0];
+              rowsRead += assignmentLookup.rowsRead;
+              if (!assignment || assignment.arm !== fact.arm || assignment.policy_revision !== fact.policyRevision) throw new Error("enrollment_held");
+            }
+          }
           const write = this.ctx.storage.sql.exec("INSERT INTO facts(producer_id,event_id,schema_version,kind,subject_key,occurred_at_ms,received_at_ms,policy_revision,arm,conversion_event,digest) VALUES(?,?,?,?,?,?,?,?,?,?,?)", producerId, fact.eventId, fact.schemaVersion, fact.kind, fact.subjectKey, fact.occurredAtMs, receiptTime, fact.policyRevision, fact.kind === "exposure" ? fact.arm : null, fact.kind === "outcome" ? fact.conversionEvent : null, digest);
           rowsWritten += write.rowsWritten;
           inserted++;
@@ -192,7 +384,7 @@ export class ExperimentFacts extends DurableObject {
       await this.ctx.storage.sync();
       return { ok: true, ...counts };
     } catch (error) {
-      if (error instanceof Error && (error.message === "outside_outcome_window" || error.message === "delivery_closed")) {
+      if (error instanceof Error && (error.message === "outside_outcome_window" || error.message === "delivery_closed" || error.message === "enrollment_held")) {
         return { ok: false, error: "invalid", reason: error.message };
       }
       if (error instanceof Error && (error.message === "conflict" || error.message === "invalid")) return { ok: false, error: error.message };

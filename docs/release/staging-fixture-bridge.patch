@@ -1,0 +1,28 @@
+diff --git a/workers/fixture/managed.ts b/workers/fixture/managed.ts
+index acba3c7..90a3d81 100644
+--- a/workers/fixture/managed.ts
++++ b/workers/fixture/managed.ts
+@@ -13,10 +13,13 @@ export class FixtureOperations extends DurableObject {
+   constructor(ctx: DurableObjectState, env: Cloudflare.Env) {
+     super(ctx, env);
+     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS operations (id TEXT PRIMARY KEY, digest TEXT NOT NULL, record TEXT NOT NULL, effect INTEGER NOT NULL DEFAULT 0)");
++    ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS retired_runs (run_id TEXT PRIMARY KEY)");
+   }
+   async get(id: string) { return this.ctx.storage.sql.exec<{ digest: string; record: string; effect: number }>("SELECT digest, record, effect FROM operations WHERE id = ?", id).toArray()[0] ?? null; }
+-  async reserve(id: string, digest: string, record: string) {
++  async isRetired(runId: string) { return this.ctx.storage.sql.exec("SELECT run_id FROM retired_runs WHERE run_id = ?", runId).toArray().length > 0; }
++  async reserve(id: string, digest: string, record: string, runId?: string) {
+     return this.ctx.storage.transactionSync(() => {
++      if (runId && this.ctx.storage.sql.exec("SELECT run_id FROM retired_runs WHERE run_id = ?", runId).toArray().length) return null;
+       const old = this.ctx.storage.sql.exec<{ digest: string; record: string; effect: number }>("SELECT digest, record, effect FROM operations WHERE id = ?", id).toArray()[0];
+       if (old) return old.digest === digest ? old : null;
+       this.ctx.storage.sql.exec("INSERT INTO operations (id, digest, record) VALUES (?, ?, ?)", id, digest, record);
+@@ -89,7 +92,7 @@ export async function managedAction(request: Request, env: Env, kind: "experienc
+         ...(!enrollment ? { captureStatus: "not_enrolled" as const } : !metric ? { captureStatus: "rejected" as const } : {}),
+       };
+     }
+-    const reserved = await store.reserve(input.operationId, digest, JSON.stringify(record));
++    const reserved = await store.reserve(input.operationId, digest, JSON.stringify(record), config.runId);
+     if (!reserved) return new Response("Operation conflict", { status: 409 });
+     stored = reserved;
+   }

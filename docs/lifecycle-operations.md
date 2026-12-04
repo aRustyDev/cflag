@@ -1,0 +1,19 @@
+# Managed run lifecycle
+
+A confirmed run starts at lifecycle revision 1. The policy revision and the original schedule do not change when an operator changes lifecycle state. A human approver and a separate operator authorize each action for the run, action, lifecycle revision, confirmed policy digest and Flagship app. The administrator audit includes the approval, executor, boundary, lifecycle revision, original policy revision and observed digest. Retrying the same successful request returns the original response. A conflicting action or stale revision is rejected.
+
+| State | Allowed action | Result |
+| --- | --- | --- |
+| Active | Pause | Hold new enrollment; observe the confirmed policy with the flag disabled. |
+| Paused | Resume | Reconcile the original policy with the flag enabled, then reopen enrollment before the original end time. |
+| Active or paused | Stop | Hold new enrollment and disable the flag. Stop is terminal. |
+| Active or paused | Rollback | Hold new enrollment and disable the flag, returning new evaluations to its excluded baseline. Rollback is terminal and does not erase or rewrite the confirmed policy or historical data. |
+| Active or paused, after the original enrollment end | Close enrollment | Record the ended window without changing the policy or fact contract. |
+
+The fact owner serializes each lifecycle boundary with fact receipts. A new exposure dated inside a held interval is accepted only for a subject whose original attributed arm and policy were already established before that boundary. A delayed exposure whose event time precedes the boundary may still arrive, subject to the existing receipt window. Accepted event retries retain the same receipt; outcomes continue to follow the original attribution and delivery windows. A new application operation can evaluate to baseline while the flag is disabled. Already reserved operations retain their original decisions, event IDs and receipts. The original enrollment end, immutable facts and completed snapshots remain unchanged.
+
+A pause, stop or rollback closes the fact gate before attempting the Flagship update. Resume opens the gate only after management read-back matches the same confirmed policy. Flagship can propagate an update later than management read-back; the fact gate remains the enrollment authority if an edge observes an older enabled policy. An integration must await its exposure receipt before applying an enrolled experience. Direct use of Flagship without the fact gate is outside this guarantee.
+
+If policy read-back differs from either the confirmed enabled definition or its disabled form, or if the Flagship request fails, the operation stays pending and a competing lifecycle action is rejected. Restore the confirmed scoped definition and retry the original request. If its approver or executor has been revoked, a current human approver can authorize the same pending action and revision and a current operator can resume that same operation with a new request key. The operation retains its identity and the audit records the reauthorization. A resume that never crossed the fact gate before the end of enrollment is reconciled back to a disabled policy on retry, then recorded as expired; an operator can subsequently approve a terminal stop. A resume that did cross the gate before the deadline retains its original boundary when its response is recovered later.
+
+Flagship's management update replaces the flag definition. The controller reads the current definition first and preserves its optional description and metadata, but the management API does not provide a compare-and-swap guarantee in this workflow. Operators must not edit the same flag concurrently outside the lifecycle controller. An out-of-band edit or delayed management write can require investigation and another reconciliation; management read-back is not proof that every edge has observed the same revision.
