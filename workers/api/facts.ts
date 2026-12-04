@@ -192,6 +192,33 @@ export class ExperimentFacts extends DurableObject {
 
   async watermark(final: boolean): Promise<number> {
     this.#assertReleaseOpen();
+    return this.#admittedWatermark(final);
+  }
+  async testRecoveryWatermark(final: boolean, fault: "delay-after-admission" | "fail-after-sync"): Promise<number> {
+    this.#assertReleaseOpen();
+    const env = this.env as RecoveryTestEnv;
+    if (env.CFLAG_TEST_FAULTS !== true || env.CFLAG_RECOVERY_TEST_GATE !== true || env.CFLAG_ENVIRONMENT !== "local" || !["delay-after-admission", "fail-after-sync"].includes(fault)) throw new Error("Recovery test unavailable");
+    return this.#admittedWatermark(final, fault);
+  }
+  async #admittedWatermark(final: boolean, fault?: "delay-after-admission" | "fail-after-sync"): Promise<number> {
+    const env = this.env as RecoveryTestEnv;
+    if (!env.CFLAG_RECOVERY_TEST_GATE) return this.#watermark(final);
+    if (!env.RECOVERY_GATE) throw new Error("Recovery admission unavailable");
+    if (typeof final !== "boolean") throw new Error("Invalid watermark request");
+    const gate = env.RECOVERY_GATE.getByName("recovery/" + scopeName(env.CFLAG_PROJECT, env.CFLAG_ENVIRONMENT));
+    // The direct DO call needs its own lease: its caller may stop waiting while
+    // this object is still committing the final receipt gate.
+    const result = await withAdmission(gate, "report", async () => {
+      if (fault === "delay-after-admission") await new Promise(resolve => setTimeout(resolve, 2500));
+      const watermark = this.#watermark(final);
+      await this.ctx.storage.sync();
+      if (fault === "fail-after-sync") throw new Error("Injected uncertain watermark result");
+      return watermark;
+    }, () => true, { type: "facts-watermark", objectId: this.ctx.id.toString(), final });
+    if (!result.admitted) throw new Error("Recovery hold");
+    return result.value;
+  }
+  #watermark(final: boolean): number {
     return this.ctx.storage.transactionSync(() => {
       const row = this.ctx.storage.sql.exec<{ contract: string }>("SELECT contract FROM run_contract WHERE id = 1").toArray()[0];
       if (!row) throw new Error("Missing contract");

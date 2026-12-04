@@ -342,7 +342,7 @@ export class ExperimentCatalog extends SmokeStore {
       }, known => known, { type: "catalog-alarm" });
       return result.admitted;
     }
-    if (action === "resume" || action === "resume-fail-after-batch") {
+    if (action === "resume" || action === "resume-fail-after-batch" || action === "resume-fail-after-release") {
       const recovery = await gate.beginCatalogRecovery(value);
       if (!recovery) return false;
       await this.ctx.storage.deleteAlarm();
@@ -354,6 +354,7 @@ export class ExperimentCatalog extends SmokeStore {
       if (action === "resume-fail-after-batch") throw new Error("Injected failure after migration batch");
       if (more) {
         if (!await gate.finish(recovery.id)) throw new Error("Recovery alarm lease was not released");
+        if (action === "resume-fail-after-release") throw new Error("Injected lost response after partial recovery release");
         return false;
       }
       return gate.completeCatalogRecovery(recovery.id, recovery.revision);
@@ -522,6 +523,11 @@ export class ExperimentCatalog extends SmokeStore {
 }
 
 export class Capture extends WorkerEntrypoint<Env, { producerId: string }> {
+  async testRecoveryWatermark(runId: string, final: boolean, fault?: "delay-after-admission" | "fail-after-sync"): Promise<number> {
+    if (this.env.CFLAG_TEST_FAULTS !== true || this.env.CFLAG_RECOVERY_TEST_GATE !== true || this.env.CFLAG_ENVIRONMENT !== "local" || !/^[A-Za-z0-9_.:-]{1,128}$/.test(runId) || typeof final !== "boolean") throw new Error("Recovery test unavailable");
+    const facts = this.env.FACTS.getByName(scopedFactsName(this.env.CFLAG_PROJECT, this.env.CFLAG_ENVIRONMENT, runId));
+    return fault ? facts.testRecoveryWatermark(final, fault) : facts.watermark(final);
+  }
   async testInitializeRecoveryFacts(runId: string): Promise<boolean> {
     if (!this.env.CFLAG_TEST_FAULTS || !this.env.CFLAG_RECOVERY_TEST_GATE || this.env.CFLAG_ENVIRONMENT !== "local" || !/^[A-Za-z0-9_.:-]{1,128}$/.test(runId)) throw new Error("Recovery test unavailable");
     return this.env.FACTS.getByName(scopedFactsName(this.env.CFLAG_PROJECT, this.env.CFLAG_ENVIRONMENT, runId)).testInitializeRecoveryFacts();
