@@ -1,7 +1,7 @@
 // Exercises the actual ReportRunner with Node shims and controlled RPCs.
 // It does not emulate Workers persistence, RPC transport, or authorization.
 import assert from "node:assert/strict";
-import { ReportRunner } from "../workers/report/index.ts";
+import reportWorker, { ReportRunner } from "../workers/report/index.ts";
 
 const jobId = "00000000-0000-4000-8000-000000000001";
 const leaseId = "00000000-0000-4000-8000-000000000002";
@@ -14,6 +14,8 @@ function deferred() {
 function fixture({ claimReport, aggregate, updateReport }) {
   let claimed = false, finishes = 0;
   const gate = {
+    async begin() { return { id: leaseId, generation }; },
+    async selectScheduledJob(id, job) { return id === leaseId && job === jobId; },
     async testClaimReservedReport(id, gen, job) {
       if (claimed || id !== leaseId || gen !== generation || job !== jobId) return false;
       claimed = true; return true;
@@ -24,10 +26,29 @@ function fixture({ claimReport, aggregate, updateReport }) {
     CFLAG_TEST_FAULTS: true, CFLAG_RECOVERY_TEST_GATE: true,
     CFLAG_ENVIRONMENT: "local", CFLAG_PROJECT: "synthetic",
     RECOVERY_GATE: { getByName: () => gate },
-    CATALOG: { getByName: () => ({ claimReport, updateReport }) },
+    CATALOG: { getByName: () => ({ claimReport, updateReport, async enqueueReports() {}, async eligibleReports() { return [jobId]; } }) },
     FACTS: { getByName: () => ({ aggregate }) },
   };
-  return { runner: new ReportRunner({}, env), gate, finishes: () => finishes };
+  return { runner: new ReportRunner({}, env), env, gate, finishes: () => finishes };
+}
+
+// Ordinary and scheduled gated invocations can race a separate runner too.
+// An ambiguous claim must leave each invocation's own lease outstanding.
+for (const invoke of [
+  f => f.runner.run(jobId),
+  f => reportWorker.scheduled({ scheduledTime: 1, cron: "* * * * *" }, f.env),
+]) {
+  const f = fixture({ claimReport: async () => null, aggregate: async () => { throw new Error("unexpected aggregate"); }, updateReport: async () => { throw new Error("unexpected update"); } });
+  await assert.rejects(invoke(f), /result uncertain/);
+  assert.equal(f.finishes(), 0);
+}
+
+// The ordinary non-recovery behavior still treats a declined claim as a no-op.
+{
+  const f = fixture({ claimReport: async () => null, aggregate: async () => { throw new Error("unexpected aggregate"); }, updateReport: async () => { throw new Error("unexpected update"); } });
+  f.env.CFLAG_RECOVERY_TEST_GATE = false;
+  await f.runner.run(jobId);
+  assert.equal(f.finishes(), 0);
 }
 const job = { runId: "synthetic", leaseToken: "token", watermark: 1, asOfMs: 1, trigger: "manual", phase: "interim", attempts: 1 };
 
@@ -66,4 +87,4 @@ const job = { runId: "synthetic", leaseToken: "token", watermark: 1, asOfMs: 1, 
   await assert.rejects(f.runner.runReserved(jobId, leaseId, generation), /reservation unavailable/);
   assert.equal(f.finishes(), 0);
 }
-console.log("PASS unclaimed, in-flight and lost-completion report reservations remain conservative (Node shim)");
+console.log("PASS gated report invocations retain ambiguous, in-flight and lost-completion work (Node shim)");
