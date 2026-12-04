@@ -35,6 +35,14 @@ function validContext(kind: AdmissionKind, context: unknown): context is Admissi
       return Object.keys(event).length === 2 && typeof event.eventRef === "string" && /^[0-9a-f]{64}$/.test(event.eventRef) && typeof event.factDigest === "string" && /^[0-9a-f]{64}$/.test(event.factDigest);
     });
   }
+  if (kind === "capture" && value.type === "facts-append") {
+    if (keys.length !== 5 || !keys.every(key => ["type", "objectId", "runId", "producerId", "events"].includes(key)) || typeof value.objectId !== "string" || !/^[0-9a-f]{64}$/.test(value.objectId) || typeof value.runId !== "string" || !safeIdentifier.test(value.runId) || typeof value.producerId !== "string" || !safeIdentifier.test(value.producerId)) return false;
+    return Array.isArray(value.events) && value.events.length >= 1 && value.events.length <= 50 && value.events.every((item: unknown) => {
+      if (!item || typeof item !== "object" || Array.isArray(item)) return false;
+      const event = item as Record<string, unknown>;
+      return Object.keys(event).length === 2 && typeof event.eventRef === "string" && /^[0-9a-f]{64}$/.test(event.eventRef) && typeof event.factDigest === "string" && /^[0-9a-f]{64}$/.test(event.factDigest);
+    });
+  }
   if (kind === "report" && value.type === "report-job") return keys.length === 2 && typeof value.jobId === "string" && uuid.test(value.jobId);
   if (kind === "control" && value.type === "facts-lifecycle") return keys.length === 5 && keys.every(key => ["type", "objectId", "action", "revision", "operationId"].includes(key)) && typeof value.objectId === "string" && /^[0-9a-f]{64}$/.test(value.objectId) && typeof value.action === "string" && ["pause", "resume", "stop", "rollback"].includes(value.action) && Number.isSafeInteger(value.revision) && (value.revision as number) >= 0 && typeof value.operationId === "string" && safeIdentifier.test(value.operationId);
   if (kind === "report" && value.type === "facts-watermark") return keys.length === 3 && keys.every(key => ["type", "objectId", "final"].includes(key)) && typeof value.objectId === "string" && /^[0-9a-f]{64}$/.test(value.objectId) && typeof value.final === "boolean";
@@ -60,6 +68,9 @@ export class RecoveryAdmission extends DurableObject {
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS recovery_admission (id INTEGER PRIMARY KEY CHECK (id = 1), state TEXT NOT NULL, generation INTEGER NOT NULL)");
     ctx.storage.sql.exec("INSERT OR IGNORE INTO recovery_admission(id, state, generation) VALUES (1, 'held', 0)");
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS recovery_hold_start (id INTEGER PRIMARY KEY CHECK(id = 1), generation INTEGER NOT NULL, started_at_ms INTEGER NOT NULL)");
+    if ((env as { CFLAG_RECOVERY_AUTH_HOLD_ENABLED?: boolean }).CFLAG_RECOVERY_AUTH_HOLD_ENABLED === true) {
+      ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS recovery_authenticated_holds (request_id TEXT PRIMARY KEY, actor TEXT NOT NULL, scope TEXT NOT NULL, expected_generation INTEGER NOT NULL, evidence_digest TEXT NOT NULL, observed_state TEXT NOT NULL, observed_generation INTEGER NOT NULL, observed_active INTEGER NOT NULL, recorded_at_ms INTEGER NOT NULL)");
+    }
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS recovery_operations (id TEXT PRIMARY KEY, kind TEXT NOT NULL)");
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS recovery_operation_details (id TEXT PRIMARY KEY, generation INTEGER NOT NULL, started_at_ms INTEGER NOT NULL, context TEXT)");
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS recovery_test_report_claims (id TEXT PRIMARY KEY)");
@@ -404,6 +415,53 @@ export class RecoveryAdmission extends DurableObject {
         this.ctx.storage.sql.exec("INSERT INTO recovery_hold_start(id, generation, started_at_ms) VALUES (1, ?, ?) ON CONFLICT(id) DO UPDATE SET generation = excluded.generation, started_at_ms = excluded.started_at_ms", current.generation + 1, Date.now());
       }
       return this.statusSync();
+    });
+    await this.ctx.storage.sync();
+    return result;
+  }
+
+  /**
+   * Restricted-binding prototype. The caller must authenticate and journal the
+   * request before invoking this method. A direct namespace binding bypasses
+   * that boundary. No production configuration enables this method.
+   *
+   * While this coordinator history is retained, idempotent replays return the
+   * original observation without reapplying a hold. PITR can erase that history
+   * and permit replay; the observation is not current-state evidence.
+   */
+  async requestAuthenticatedHold(input: { requestId: string; actor: string; scope: string; generation: number; evidenceDigest: string }): Promise<
+    | { result: "applied" | "duplicate"; observed: RecoveryAdmissionStatus }
+    | { result: "stale" | "conflict" }
+  > {
+    const env = this.env as { CFLAG_RECOVERY_AUTH_HOLD_ENABLED?: boolean; CFLAG_PROJECT?: string; CFLAG_ENVIRONMENT?: string };
+    if (env.CFLAG_RECOVERY_AUTH_HOLD_ENABLED !== true) throw new Error("Authenticated recovery hold unavailable");
+    if (!input || typeof input.requestId !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(input.requestId) ||
+        typeof input.actor !== "string" || !safeIdentifier.test(input.actor) || input.actor.startsWith("service:") ||
+        typeof env.CFLAG_PROJECT !== "string" || !safeIdentifier.test(env.CFLAG_PROJECT) || typeof env.CFLAG_ENVIRONMENT !== "string" || !safeIdentifier.test(env.CFLAG_ENVIRONMENT) ||
+        input.scope !== `${env.CFLAG_PROJECT}/${env.CFLAG_ENVIRONMENT}` || !Number.isSafeInteger(input.generation) || input.generation < 0 ||
+        typeof input.evidenceDigest !== "string" || !/^[0-9a-f]{64}$/.test(input.evidenceDigest)) throw new Error("Invalid authenticated hold request");
+    const result = this.ctx.storage.transactionSync(() => {
+      const prior = this.ctx.storage.sql.exec<{ actor: string; scope: string; expected_generation: number; evidence_digest: string; observed_state: RecoveryAdmissionState; observed_generation: number; observed_active: number }>("SELECT actor, scope, expected_generation, evidence_digest, observed_state, observed_generation, observed_active FROM recovery_authenticated_holds WHERE request_id = ?", input.requestId).toArray()[0];
+      if (prior) {
+        if (prior.actor !== input.actor || prior.scope !== input.scope || prior.expected_generation !== input.generation || prior.evidence_digest !== input.evidenceDigest) return { result: "conflict" as const };
+        return { result: "duplicate" as const, observed: { state: prior.observed_state, generation: prior.observed_generation, active: prior.observed_active } };
+      }
+      const before = this.statusSync();
+      if (!Number.isSafeInteger(before.generation) || before.generation < 0 || !["open", "held", "draining"].includes(before.state) || (before.state === "held" && before.active !== 0)) throw new Error("Invalid recovery state");
+      if (before.generation !== input.generation) return { result: "stale" as const };
+      if (before.state === "open" && before.generation === Number.MAX_SAFE_INTEGER) throw new Error("Recovery generation exhausted");
+      const observed: RecoveryAdmissionStatus = before.state === "open"
+        ? { state: before.active ? "draining" : "held", generation: before.generation + 1, active: before.active }
+        : before;
+      // Intent and transition commit atomically. Storage acknowledgement is
+      // awaited before responding; a lost response may be retried by ID.
+      const now = Date.now();
+      this.ctx.storage.sql.exec("INSERT INTO recovery_authenticated_holds(request_id, actor, scope, expected_generation, evidence_digest, observed_state, observed_generation, observed_active, recorded_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", input.requestId, input.actor, input.scope, input.generation, input.evidenceDigest, observed.state, observed.generation, observed.active, now);
+      if (before.state === "open") {
+        this.ctx.storage.sql.exec("UPDATE recovery_admission SET state = ?, generation = ? WHERE id = 1", observed.state, observed.generation);
+        this.ctx.storage.sql.exec("INSERT INTO recovery_hold_start(id, generation, started_at_ms) VALUES (1, ?, ?) ON CONFLICT(id) DO UPDATE SET generation = excluded.generation, started_at_ms = excluded.started_at_ms", observed.generation, now);
+      }
+      return { result: "applied" as const, observed };
     });
     await this.ctx.storage.sync();
     return result;

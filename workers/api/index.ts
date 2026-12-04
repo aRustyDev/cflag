@@ -311,6 +311,15 @@ export class ExperimentCatalog extends SmokeStore {
       if (new Jobs(this.ctx.storage).migrateLegacyBatch()) await this.ctx.storage.setAlarm(Date.now() + 100);
       return;
     }
+    // A recovery freeze prevents newly entered or queued handlers from crossing
+    // the remote-completion window. Preserve a durable local rearm obligation.
+    // This state is in the catalog and can itself be rolled back by PITR.
+    const frozen = this.ctx.storage.transactionSync(() => {
+      if (!this.ctx.storage.kv.get("cflag/recovery/alarm-frozen")) return false;
+      this.ctx.storage.kv.put("cflag/recovery/alarm-frozen-fired", true);
+      return true;
+    });
+    if (frozen) { await this.ctx.storage.sync(); return; }
     if (!env.RECOVERY_GATE) throw new Error("Recovery admission unavailable");
     const gate = env.RECOVERY_GATE.getByName("recovery/" + scopeName(env.CFLAG_PROJECT, env.CFLAG_ENVIRONMENT));
     // Test profile only: record entry before the cross-object admission call.
@@ -353,6 +362,33 @@ export class ExperimentCatalog extends SmokeStore {
     if (!env.CFLAG_TEST_FAULTS || !env.CFLAG_RECOVERY_TEST_GATE || env.CFLAG_ENVIRONMENT !== "local" || !env.RECOVERY_GATE) throw new Error("Recovery test unavailable");
     const gate = env.RECOVERY_GATE.getByName("recovery/" + scopeName(env.CFLAG_PROJECT, env.CFLAG_ENVIRONMENT));
     if (action === "alarm-entry-present") return this.testAlarmEntered();
+    if (action === "alarm-frozen") return this.ctx.storage.kv.get("cflag/recovery/alarm-frozen") === true;
+    if (action === "alarm-frozen-fired") return this.ctx.storage.kv.get("cflag/recovery/alarm-frozen-fired") === true;
+    if (action === "fire-frozen-alarm") { await this.alarm(); return true; }
+    if (action === "thaw") {
+      // No reopening decision is made here. A caller must already have opened
+      // the test gate; acquire a lease before restoring alarm delivery.
+      if (this.ctx.storage.kv.get("cflag/recovery/alarm-frozen") !== true) return false;
+      const result = await withAdmission(gate, "control", async lease => {
+        // Always schedule a new alarm: a frozen callback may have been consumed
+        // or a previous schedule may have failed. Intent precedes scheduling.
+        if (await gate.testRecordCatalogAlarmIntent(lease.id) === null) throw new Error("Recovery alarm intent unavailable");
+        const thawed = await this.ctx.storage.transaction(async () => {
+          // Two callers can both have acquired leases before either reaches
+          // this transaction. Only the first may remove the freeze/rearm.
+          if (this.ctx.storage.kv.get("cflag/recovery/alarm-frozen") !== true) return false;
+          const target = Date.now() + 100;
+          const current = await this.ctx.storage.getAlarm();
+          if (current === null || current > target) await this.ctx.storage.setAlarm(target);
+          this.ctx.storage.kv.delete("cflag/recovery/alarm-frozen");
+          this.ctx.storage.kv.delete("cflag/recovery/alarm-frozen-fired");
+          return true;
+        });
+        await this.ctx.storage.sync();
+        return thawed;
+      }, () => true, { type: "catalog-alarm" });
+      return result.admitted && result.value;
+    }
     if (action === "arm" || action === "arm-fail-before" || action === "arm-fail-after" || action === "arm-fail-on-entry") {
       if (!Number.isSafeInteger(value) || value < 100 || value > 60000) return false;
       const result = await withAdmission(gate, "control", async lease => {
@@ -365,16 +401,20 @@ export class ExperimentCatalog extends SmokeStore {
       }, known => known, { type: "catalog-alarm" });
       return result.admitted;
     }
-    if (action === "resume" || action === "resume-fail-after-batch" || action === "resume-fail-after-release") {
-      // Deleting an alarm does not cancel an already-running handler. Refuse
-      // a local reconciliation while one has recorded entry; recheck after
-      // each intervening await and retain a claimed lease on uncertainty. An
-      // alarm can still enter while the completion RPC below is in flight;
-      // neither this marker nor its absence proves quiescence or authorizes
-      // reopening, particularly after restoring this object's storage.
+    if (action === "resume" || action === "resume-fail-after-batch" || action === "resume-fail-after-release" || action === "resume-delay-completion") {
+      // Deleting an alarm does not cancel an already-running handler. An
+      // observed entry prevents recovery; after claiming recovery, atomically
+      // recheck entries and freeze future handlers before any further await.
       if (this.testAlarmEntered()) return false;
       const recovery = await gate.beginCatalogRecovery(value);
-      if (!recovery || this.testAlarmEntered()) return false;
+      if (!recovery) return false;
+      const frozen = this.ctx.storage.transactionSync(() => {
+        if (this.testAlarmEntered()) return false;
+        this.ctx.storage.kv.put("cflag/recovery/alarm-frozen", true);
+        return true;
+      });
+      if (!frozen) return false;
+      await this.ctx.storage.sync();
       await this.ctx.storage.deleteAlarm();
       if (this.testAlarmEntered()) return false;
       // Bound each local test recovery request to one transactional batch. If
@@ -389,6 +429,7 @@ export class ExperimentCatalog extends SmokeStore {
         if (action === "resume-fail-after-release") throw new Error("Injected lost response after partial recovery release");
         return false;
       }
+      if (action === "resume-delay-completion") await new Promise(resolve => setTimeout(resolve, 2500));
       return gate.completeCatalogRecovery(recovery.id, recovery.revision);
     }
     return false;
@@ -555,6 +596,15 @@ export class ExperimentCatalog extends SmokeStore {
 }
 
 export class Capture extends WorkerEntrypoint<Env, { producerId: string }> {
+  async testRecoveryAppend(runId: string, input: unknown, fault?: "delay-after-admission" | "fail-after-sync"): Promise<CaptureResult> {
+    if (this.env.CFLAG_TEST_FAULTS !== true || this.env.CFLAG_RECOVERY_TEST_GATE !== true || this.env.CFLAG_ENVIRONMENT !== "local" || this.env.CFLAG_POC_FIXTURES !== true) throw new Error("Recovery test unavailable");
+    const run = fixtureRuns.find(candidate => candidate.runId === runId && candidate.project === this.env.CFLAG_PROJECT && candidate.environment === this.env.CFLAG_ENVIRONMENT);
+    const normalized = normalizeFacts(input);
+    if (!run || !normalized) throw new Error("Invalid recovery test input");
+    const events = await hashFacts(normalized);
+    const facts = this.env.FACTS.getByName(scopedFactsName(run.project, run.environment, run.runId));
+    return fault ? facts.testRecoveryAppend(run, events, "cflag-fixture", fault) : facts.append(run, events, false, "cflag-fixture");
+  }
   async testRecoveryLifecycle(runId: string, action: LifecycleAction, revision: number, operationId: string, fault?: "delay-after-admission" | "fail-after-sync") {
     if (this.env.CFLAG_TEST_FAULTS !== true || this.env.CFLAG_RECOVERY_TEST_GATE !== true || this.env.CFLAG_ENVIRONMENT !== "local" || this.env.CFLAG_POC_FIXTURES !== true) throw new Error("Recovery test unavailable");
     const run = fixtureRuns.find(candidate => candidate.runId === runId && candidate.project === this.env.CFLAG_PROJECT && candidate.environment === this.env.CFLAG_ENVIRONMENT);

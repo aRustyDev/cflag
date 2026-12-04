@@ -1,5 +1,6 @@
 import { createLocalJWKSet, createRemoteJWKSet, customFetch, errors, jwtVerify, type JSONWebKeySet } from "jose";
 import type { RecoveryDecisionAudit, RecoveryDecisionRequest } from "./decision-audit";
+import type { RecoveryAdmission } from "./admission";
 
 /** No configuration currently exposes or binds this experimental surface. */
 type DecisionEnv = {
@@ -13,6 +14,8 @@ type DecisionEnv = {
   CFLAG_TEST_FAULTS?: boolean;
   CFLAG_RECOVERY_DECISION_TEST_KEYS?: JSONWebKeySet;
   RECOVERY_DECISION_AUDIT?: DurableObjectNamespace<RecoveryDecisionAudit>;
+  CFLAG_RECOVERY_AUTH_HOLD_ENABLED?: boolean;
+  RECOVERY_AUTH_HOLD?: DurableObjectNamespace<RecoveryAdmission>;
 };
 class KeysUnavailable extends Error {}
 const resolvers = new Map<string, ReturnType<typeof createRemoteJWKSet>>();
@@ -49,7 +52,7 @@ async function limitedBody(request: Request): Promise<unknown> {
   return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
 }
 
-/** Authenticate and record a request only. This cannot hold or reopen traffic. */
+/** Record authenticated requests; the separately enabled start_hold path may place a hold, but cannot reopen traffic. */
 export async function handleRecoveryDecisionRequest(request: Request, env: DecisionEnv): Promise<Response> {
   if (env.CFLAG_RECOVERY_DECISION_ENABLED !== true) return response(503, "recovery_control_unavailable");
   const issuer = env.CFLAG_RECOVERY_ACCESS_ISSUER, audience = env.CFLAG_RECOVERY_ACCESS_AUDIENCE;
@@ -85,14 +88,38 @@ export async function handleRecoveryDecisionRequest(request: Request, env: Decis
   try { body = await limitedBody(request); } catch { return response(400, "invalid_request"); }
   if (!body || typeof body !== "object" || Array.isArray(body)) return response(400, "invalid_request");
   const value = body as Record<string, unknown>;
-  if (Object.keys(value).sort().join(",") !== "action,evidenceDigest,generation" || !["request_hold", "request_reopen"].includes(value.action as string) ||
+  if (Object.keys(value).sort().join(",") !== "action,evidenceDigest,generation" || !["request_hold", "request_reopen", "start_hold"].includes(value.action as string) ||
       !Number.isSafeInteger(value.generation) || (value.generation as number) < 0 || typeof value.evidenceDigest !== "string" || !/^[0-9a-f]{64}$/.test(value.evidenceDigest)) return response(400, "invalid_request");
+  if (value.action === "start_hold" && (env.CFLAG_RECOVERY_AUTH_HOLD_ENABLED !== true || !env.RECOVERY_AUTH_HOLD)) return response(503, "hold_unavailable");
   const scope = `${project}/${environment}`;
   const input: RecoveryDecisionRequest = { requestId, actor, scope, generation: value.generation as number, action: value.action as RecoveryDecisionRequest["action"], evidenceDigest: value.evidenceDigest };
   try {
-    const result = await env.RECOVERY_DECISION_AUDIT.getByName(`recovery-decisions/${scope}`).record(input);
+    const audit = env.RECOVERY_DECISION_AUDIT.getByName(`recovery-decisions/${scope}`);
+    const result = await audit.record(input);
     if (result === "conflict") return response(409, "idempotency_conflict");
     if (result !== "recorded" && result !== "duplicate") return response(503, "audit_unavailable");
+    // The explicit hold control is a separate, unconfigured trusted binding.
+    // Legacy hold and reopen requests remain record-only; a distinct action
+    // cannot replay a previously recorded request into an effect. The journal
+    // must acknowledge the intent before changing admission state.
+    if (input.action === "start_hold") {
+      if (env.CFLAG_RECOVERY_AUTH_HOLD_ENABLED !== true || !env.RECOVERY_AUTH_HOLD) return response(503, "hold_unavailable");
+      // Claim and persist dispatch before any coordinator RPC. Once dispatched,
+      // a lost response remains uncertain; retries do not automatically invoke
+      // the coordinator again. An operator must reconcile this case separately.
+      const dispatch = await audit.claimHoldDispatch(input.requestId);
+      if (dispatch.status === "pending") return response(503, "hold_outcome_uncertain");
+      let hold;
+      if (dispatch.status === "completed") hold = dispatch.outcome;
+      else {
+        hold = await env.RECOVERY_AUTH_HOLD.getByName(`recovery/${scope}`).requestAuthenticatedHold(input);
+        if (!await audit.completeHoldDispatch(input.requestId, hold)) return response(503, "hold_outcome_uncertain");
+      }
+      if (hold.result === "stale") return response(409, "stale_generation");
+      if (hold.result === "conflict") return response(409, "idempotency_conflict");
+      if (!("observed" in hold)) return response(503, "hold_unavailable");
+      return Response.json({ status: dispatch.status === "completed" ? "duplicate" : hold.result, effect: "historical_hold_transition_recorded", currentStateVerified: false, observedAtRequest: hold.observed }, { status: dispatch.status === "completed" || hold.result === "duplicate" ? 200 : 202, headers: { "Cache-Control": "no-store" } });
+    }
     return Response.json({ status: result, effect: "request_recorded_only" }, { status: result === "recorded" ? 202 : 200, headers: { "Cache-Control": "no-store" } });
-  } catch { return response(503, "audit_unavailable"); }
+  } catch { return response(503, "recovery_action_unavailable"); }
 }

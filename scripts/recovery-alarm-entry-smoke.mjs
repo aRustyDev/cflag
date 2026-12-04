@@ -15,10 +15,12 @@ function fixture(gate, values = new Map()) {
     delete(key) { return values.delete(key); },
     list({ prefix, limit }) { return [...values.entries()].filter(([key]) => key.startsWith(prefix)).slice(0, limit); },
   };
-  const storage = { kv, async sync() {}, async deleteAlarm() {}, transactionSync(fn) { return fn(); },
+  let alarmAt = null, rejectSet = false;
+  const storage = { kv, async sync() {}, async deleteAlarm() { alarmAt = null; }, async getAlarm() { return alarmAt; }, async setAlarm(time) { if (rejectSet) throw new Error("alarm unavailable"); alarmAt = time; }, transactionSync(fn) { return fn(); },
+    async transaction(fn) { const snapshot = new Map(values), prior = alarmAt; try { return await fn(); } catch (error) { values.clear(); for (const [key, value] of snapshot) values.set(key, value); alarmAt = prior; throw error; } },
     sql: { exec(query) { assert.match(query, /SELECT name FROM report_migrations/); return { toArray: () => [{ name: "already-migrated" }] }; } } };
   const env = { CFLAG_ENVIRONMENT: "local", CFLAG_PROJECT: "fixture", CFLAG_TEST_FAULTS: true, CFLAG_RECOVERY_TEST_GATE: true, RECOVERY_GATE: { getByName: () => gate } };
-  return { catalog: new ExperimentCatalog({ storage }, env), values };
+  return { catalog: new ExperimentCatalog({ storage }, env), values, env, get alarmAt() { return alarmAt; }, rejectSet(value) { rejectSet = value; } };
 }
 
 // A handler that has entered but has not received admission blocks a local
@@ -63,18 +65,58 @@ function fixture(gate, values = new Map()) {
   assert.equal(await restarted.catalog.testRecoveryMigration("resume", 3), false);
 }
 
-// Known limitation: an alarm may enter after the last local check while the
-// remote completion is pending. The coordinator can still report completion;
-// the catalog marker is not an independently enforced reopening fence.
+// An alarm entering while the completion RPC is pending records a durable
+// frozen-fired obligation instead of reaching the coordinator or migration.
 {
-  const completing = deferred(), completion = deferred(), entered = deferred(), decision = deferred();
-  const gate = { async beginCatalogRecovery() { return { id: "recovery-lease", revision: 1 }; }, completeCatalogRecovery() { completing.resolve(); return completion.promise; }, beginCatalogAlarm() { entered.resolve(); return decision.promise; } };
+  const completing = deferred(), completion = deferred(); let admissions = 0, finished = 0, recorded = 0, open = false;
+  const gate = { async beginCatalogRecovery() { return { id: "recovery-lease", revision: 1 }; }, completeCatalogRecovery() { completing.resolve(); return completion.promise; }, async beginCatalogAlarm() { admissions++; throw new Error("frozen alarm reached coordinator"); }, async begin() { return open ? { id: "thaw-lease", generation: 4 } : null; }, async testRecordCatalogAlarmIntent() { recorded++; return 2; }, async finish() { finished++; return true; } };
   const f = fixture(gate), resume = f.catalog.testRecoveryMigration("resume", 4);
   await completing.promise;
-  const alarm = f.catalog.alarm(); await entered.promise;
-  assert.equal(f.values.size, 1);
+  assert.equal(await f.catalog.testRecoveryMigration("alarm-frozen", 0), true);
+  await f.catalog.alarm();
+  assert.equal(admissions, 0);
+  assert.equal(await f.catalog.testRecoveryMigration("alarm-frozen-fired", 0), true);
   completion.resolve(true);
-  assert.equal(await resume, true, "documented limitation: remote completion does not inspect the local marker");
-  decision.resolve(null); await alarm;
+  assert.equal(await resume, true);
+  const restarted = fixture(gate, f.values);
+  assert.equal(await restarted.catalog.testRecoveryMigration("thaw", 0), false, "held gate cannot thaw");
+  assert.equal(await restarted.catalog.testRecoveryMigration("alarm-frozen-fired", 0), true);
+  open = true;
+  restarted.rejectSet(true);
+  await assert.rejects(restarted.catalog.testRecoveryMigration("thaw", 0), /alarm unavailable/);
+  assert.equal(await restarted.catalog.testRecoveryMigration("alarm-frozen", 0), true);
+  assert.equal(await restarted.catalog.testRecoveryMigration("alarm-frozen-fired", 0), true);
+  assert.equal(finished, 0, "failed rearm retains the thaw lease");
+  restarted.rejectSet(false);
+  assert.equal(await restarted.catalog.testRecoveryMigration("thaw", 0), true);
+  assert(restarted.alarmAt !== null);
+  assert.equal(await restarted.catalog.testRecoveryMigration("alarm-frozen", 0), false);
+  assert.equal(await restarted.catalog.testRecoveryMigration("alarm-frozen-fired", 0), false);
+  assert.equal(recorded, 2); assert.equal(finished, 1);
+  assert.equal(await restarted.catalog.testRecoveryMigration("thaw", 0), false, "a repeated thaw does not create a second schedule");
 }
-console.log("PASS observed alarm entry checks; reproduced remaining remote-completion race (Node shim)");
+
+// A hold that races an admitted thaw must see its lease until the rearm and
+// local freeze removal settle. A lost finish response does not erase the
+// already-recorded coordinator intent or the newly scheduled alarm.
+{
+  const entered = deferred(), proceed = deferred(); let active = 0, intent = false;
+  const gate = {
+    async begin() { active++; return { id: "thaw-lease", generation: 1 }; },
+    async testRecordCatalogAlarmIntent() { intent = true; entered.resolve(); await proceed.promise; return 1; },
+    async finish() { active--; throw new Error("lost finish response"); },
+  };
+  const values = new Map([["cflag/recovery/alarm-frozen", true], ["cflag/recovery/alarm-frozen-fired", true]]);
+  const f = fixture(gate, values);
+  const thaw = f.catalog.testRecoveryMigration("thaw", 0);
+  await entered.promise;
+  assert.equal(active, 1); assert.equal(intent, true);
+  assert.equal(await f.catalog.testRecoveryMigration("alarm-frozen", 0), true);
+  await f.catalog.alarm();
+  proceed.resolve();
+  await assert.rejects(thaw, /lost finish response/);
+  assert(f.alarmAt !== null); assert.equal(intent, true);
+  assert.equal(await f.catalog.testRecoveryMigration("alarm-frozen", 0), false);
+  assert.equal(await f.catalog.testRecoveryMigration("thaw", 0), false);
+}
+console.log("PASS entered alarms block reconciliation; frozen callbacks are durably rearmed (Node shim)");

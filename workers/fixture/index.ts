@@ -115,6 +115,12 @@ export default {
       if (typeof body.generation !== "number") return new Response("Invalid generation", { status: 400 });
       return Response.json(await env.CFLAG_CAPTURE.testRecoveryInventory(body.generation));
     }
+    if (env.CFLAG_TEST_FAULTS === true && env.CFLAG_RECOVERY_TEST_GATE === true && env.CFLAG_ENVIRONMENT === "local" && url.pathname === "/__poc/recovery-facts-append" && request.method === "POST") {
+      const body = await request.json() as { runId?: unknown; events?: unknown; fault?: unknown };
+      if (typeof body.runId !== "string" || !Array.isArray(body.events) || (body.fault !== undefined && body.fault !== "delay-after-admission" && body.fault !== "fail-after-sync")) return new Response("Invalid request", { status: 400 });
+      try { return Response.json(await env.CFLAG_CAPTURE.testRecoveryAppend(body.runId, body.events, body.fault)); }
+      catch { return new Response("Facts append unavailable", { status: 503 }); }
+    }
     if (env.CFLAG_TEST_FAULTS === true && env.CFLAG_RECOVERY_TEST_GATE === true && env.CFLAG_ENVIRONMENT === "local" && url.pathname === "/__poc/recovery-facts-lifecycle" && request.method === "POST") {
       const body = await request.json() as { runId?: unknown; action?: unknown; revision?: unknown; operationId?: unknown; fault?: unknown };
       if (typeof body.runId !== "string" || !["pause", "resume", "stop", "rollback"].includes(body.action as string) || !Number.isSafeInteger(body.revision) || typeof body.operationId !== "string" || (body.fault !== undefined && body.fault !== "delay-after-admission" && body.fault !== "fail-after-sync")) return new Response("Invalid request", { status: 400 });
