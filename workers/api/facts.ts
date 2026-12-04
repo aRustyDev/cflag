@@ -230,7 +230,31 @@ export class ExperimentFacts extends DurableObject {
 
   async applyLifecycle(run: Run, action: LifecycleAction, revision: number, operationId: string): Promise<LifecycleGateReceipt | null> {
     this.#assertReleaseOpen();
+    return this.#admittedLifecycle(run, action, revision, operationId);
+  }
+  async testRecoveryLifecycle(run: Run, action: LifecycleAction, revision: number, operationId: string, fault: "delay-after-admission" | "fail-after-sync"): Promise<LifecycleGateReceipt | null> {
+    this.#assertReleaseOpen();
+    const env = this.env as RecoveryTestEnv;
+    if (env.CFLAG_TEST_FAULTS !== true || env.CFLAG_RECOVERY_TEST_GATE !== true || env.CFLAG_ENVIRONMENT !== "local" || !["delay-after-admission", "fail-after-sync"].includes(fault)) throw new Error("Recovery test unavailable");
+    return this.#admittedLifecycle(run, action, revision, operationId, fault);
+  }
+  async #admittedLifecycle(run: Run, action: LifecycleAction, revision: number, operationId: string, fault?: "delay-after-admission" | "fail-after-sync"): Promise<LifecycleGateReceipt | null> {
     if (!["pause", "resume", "stop", "rollback"].includes(action) || !Number.isSafeInteger(revision) || !operationId) return null;
+    const env = this.env as RecoveryTestEnv;
+    if (!env.CFLAG_RECOVERY_TEST_GATE) return this.#applyLifecycle(run, action, revision, operationId);
+    if (!env.RECOVERY_GATE) throw new Error("Recovery admission unavailable");
+    if (revision < 0 || !/^[A-Za-z0-9_.:-]{1,128}$/.test(operationId)) throw new Error("Invalid lifecycle recovery context");
+    const gate = env.RECOVERY_GATE.getByName("recovery/" + scopeName(env.CFLAG_PROJECT, env.CFLAG_ENVIRONMENT));
+    const result = await withAdmission(gate, "control", async () => {
+      if (fault === "delay-after-admission") await new Promise(resolve => setTimeout(resolve, 2500));
+      const receipt = await this.#applyLifecycle(run, action, revision, operationId);
+      if (fault === "fail-after-sync") throw new Error("Injected uncertain lifecycle result");
+      return receipt;
+    }, () => true, { type: "facts-lifecycle", objectId: this.ctx.id.toString(), action, revision, operationId });
+    if (!result.admitted) throw new Error("Recovery hold");
+    return result.value;
+  }
+  async #applyLifecycle(run: Run, action: LifecycleAction, revision: number, operationId: string): Promise<LifecycleGateReceipt | null> {
     const result = this.ctx.storage.transactionSync(() => {
       const sql = this.ctx.storage.sql;
       const stored = sql.exec<{ contract: string }>("SELECT contract FROM run_contract WHERE id = 1").toArray()[0];
