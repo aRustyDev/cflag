@@ -118,6 +118,7 @@ export class Jobs {
   submit(runId: string, actor: string, key: string) {
     return this.storage.transactionSync(() => {
       const digest = JSON.stringify([runId, {}]);
+      if (!this.sql.exec("SELECT id FROM runs WHERE id = ?", runId).toArray().length) return { status: 404, job: null };
       const prior = this.sql.exec<{ digest: string; response: string }>("SELECT digest, response FROM api_idempotency WHERE actor = ? AND action = 'report-job' AND request_key = ?", actor, key).toArray()[0];
       if (prior) return prior.digest === digest ? { status: 202, job: this.read(JSON.parse(prior.response) as string) } : { status: 409, job: null };
       const row = this.sql.exec<{ record: string }>("SELECT record FROM runs WHERE id = ?", runId).toArray()[0];

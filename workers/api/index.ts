@@ -11,6 +11,8 @@ import type { CaptureResult, LifecycleAction, RunContract } from "./facts";
 import type { LifecycleGateReceipt } from "./facts";
 import { LifecycleControls } from "./lifecycle";
 import { emitDiagnostic } from "../../packages/diagnostics";
+import { Retention } from "./retention";
+import { readCatalogInventory } from "./recovery-inventory";
 import { productionReleaseHeld } from "../../packages/release-hold";
 export { ExperimentFacts } from "./facts";
 
@@ -84,6 +86,7 @@ export class ExperimentCatalog extends SmokeStore {
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS publish_approvals (id TEXT PRIMARY KEY, run_id TEXT NOT NULL, revision INTEGER NOT NULL, digest TEXT NOT NULL, app_id TEXT NOT NULL, approver TEXT NOT NULL, grant_version INTEGER NOT NULL, executor TEXT, request_key TEXT)");
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS lifecycle_approvals (id TEXT PRIMARY KEY, run_id TEXT NOT NULL, expected_revision INTEGER NOT NULL, policy_revision INTEGER NOT NULL, policy_digest TEXT NOT NULL, app_id TEXT NOT NULL, approver TEXT NOT NULL, grant_version INTEGER NOT NULL, executor TEXT, request_key TEXT)");
     LifecycleControls.prepare(ctx.storage);
+    Retention.prepare(ctx.storage);
     const authorityEnv = env as Env;
     if (authorityEnv.CFLAG_AUTHORITY_ENABLED && authorityEnv.CFLAG_AUTHORITY_BOOTSTRAP && !authorityEnv.CFLAG_AUTHORITY_BOOTSTRAP.startsWith("service:")) {
       ctx.storage.transactionSync(() => {
@@ -112,6 +115,28 @@ export class ExperimentCatalog extends SmokeStore {
     }, known => known, { type: "catalog-alarm" });
     return result.admitted;
   }
+  async testRecoveryInventory(generation: number) {
+    if (productionReleaseHeld(this.env as Env)) throw new Error("Production release hold");
+    const env = this.env as Env;
+    if (!env.CFLAG_TEST_FAULTS || !env.CFLAG_RECOVERY_TEST_GATE || env.CFLAG_ENVIRONMENT !== "local" || !env.RECOVERY_GATE) throw new Error("Recovery test unavailable");
+    const gate = env.RECOVERY_GATE.getByName("recovery/" + scopeName(env.CFLAG_PROJECT, env.CFLAG_ENVIRONMENT));
+    const status = await gate.status();
+    if (status.state !== "held" || status.active !== 0 || status.generation !== generation) return null;
+    const inventory = readCatalogInventory(this.ctx.storage, env.CFLAG_PROJECT, env.CFLAG_ENVIRONMENT);
+    const after = await gate.status();
+    return after.state === "held" && after.active === 0 && after.generation === generation ? inventory : null;
+  }
+  async testRetirementEvidence(runId: string): Promise<boolean> {
+    if (productionReleaseHeld(this.env as Env)) throw new Error("Production release hold");
+    const env = this.env as Env;
+    if (!env.CFLAG_TEST_FAULTS || !env.CFLAG_RECOVERY_TEST_GATE || env.CFLAG_ENVIRONMENT !== "local") throw new Error("Recovery test unavailable");
+    return this.ctx.storage.transactionSync(() => {
+      const sql = this.ctx.storage.sql;
+      return sql.exec("SELECT run_id FROM retention_tombstones WHERE run_id = ?", runId).toArray().length === 1 &&
+        sql.exec("SELECT id FROM runs WHERE id = ?", runId).toArray().length === 0 &&
+        sql.exec("SELECT run_id FROM retention_intents WHERE run_id = ?", runId).toArray().length === 0;
+    });
+  }
   private hasRole(actor: string, role: string): boolean {
     if (productionReleaseHeld(this.env as Env)) throw new Error("Production release hold");
     if (!(this.env as Env).CFLAG_AUTHORITY_ENABLED) return true;
@@ -124,6 +149,11 @@ export class ExperimentCatalog extends SmokeStore {
   async authorized(actor: string, role: string): Promise<boolean> {
     if (productionReleaseHeld(this.env as Env)) throw new Error("Production release hold"); return this.hasRole(actor, role); }
 
+  private retention() { if (productionReleaseHeld(this.env as Env)) throw new Error("Production release hold"); return new Retention(this.ctx.storage, (actor, role) => this.hasRole(actor, role)); }
+  async retentionStatus(actor: string, runId: string) { if (productionReleaseHeld(this.env as Env)) throw new Error("Production release hold"); return this.retention().status(actor, runId); }
+  async verifyRetention(actor: string, runId: string, snapshotId: string) { if (productionReleaseHeld(this.env as Env)) throw new Error("Production release hold"); const result = this.retention().verify(actor, runId, snapshotId); await this.ctx.storage.sync(); return result; }
+  async beginRetention(actor: string, runId: string, attested: boolean) { if (productionReleaseHeld(this.env as Env)) throw new Error("Production release hold"); const result = this.retention().begin(actor, runId, attested); await this.ctx.storage.sync(); return result; }
+  async finishRetention(actor: string, runId: string) { if (productionReleaseHeld(this.env as Env)) throw new Error("Production release hold"); const result = this.retention().finish(actor, runId); await this.ctx.storage.sync(); return result; }
   private controls() { if (productionReleaseHeld(this.env as Env)) throw new Error("Production release hold"); return new LifecycleControls(this.ctx.storage, (actor, role) => this.hasRole(actor, role)); }
   async approveControl(actor: string, runId: string, action: LifecycleAction, revision: number, key: string) {
     if (productionReleaseHeld(this.env as Env)) throw new Error("Production release hold"); return this.controls().approve(actor, runId, action, revision, key); }
@@ -418,8 +448,13 @@ export class ExperimentCatalog extends SmokeStore {
       const sql = this.ctx.storage.sql;
       if (!this.hasRole(actor, "operator")) return { status: 403 };
       const prior = sql.exec<{ digest: string; response: string }>("SELECT digest, response FROM api_idempotency WHERE actor = ? AND action = 'create-draft' AND request_key = ?", actor, key).toArray()[0];
-      if (prior) return prior.digest === digest ? { status: 201, run: JSON.parse(prior.response) as DraftRun } : { status: 409 };
+      if (prior) {
+        const previous = JSON.parse(prior.response) as DraftRun;
+        if (!sql.exec("SELECT id FROM runs WHERE id = ?", previous.runId).toArray().length) return { status: 409 };
+        return prior.digest === digest ? { status: 201, run: previous } : { status: 409 };
+      }
       if (sql.exec("SELECT id FROM runs WHERE flag_key = ?", run.flagKey).toArray().length) return { status: 409 };
+      if (sql.exec("SELECT run_id FROM retention_intents WHERE flag_key = ?", run.flagKey).toArray().length) return { status: 409 };
       const response = JSON.stringify(run);
       sql.exec("INSERT INTO runs (id, flag_key, record) VALUES (?, ?, ?)", run.runId, run.flagKey, response);
       sql.exec("INSERT INTO admin_audit(run_id, actor, request_key, revision, action, at_ms) VALUES (?, ?, ?, ?, ?, ?)", run.runId, actor, key, run.revision, "create-draft", Date.now());
@@ -590,6 +625,11 @@ export class Capture extends WorkerEntrypoint<Env, { producerId: string }> {
     if (!this.env.CFLAG_TEST_FAULTS || !this.env.CFLAG_RECOVERY_TEST_GATE || this.env.CFLAG_ENVIRONMENT !== "local") throw new Error("Recovery test unavailable");
     return this.env.CATALOG.getByName(scopedCatalogName(this.env.CFLAG_PROJECT, this.env.CFLAG_ENVIRONMENT)).testInitializeRecoveryCatalog();
   }
+  async testRecoveryInventory(generation: number) {
+    if (productionReleaseHeld(this.env as Env)) throw new Error("Production release hold");
+    if (!this.env.CFLAG_TEST_FAULTS || !this.env.CFLAG_RECOVERY_TEST_GATE || this.env.CFLAG_ENVIRONMENT !== "local") throw new Error("Recovery test unavailable");
+    return this.env.CATALOG.getByName(scopedCatalogName(this.env.CFLAG_PROJECT, this.env.CFLAG_ENVIRONMENT)).testRecoveryInventory(generation);
+  }
   async testRecoveryMigration(action: string, value: number): Promise<boolean> {
     if (!this.env.CFLAG_TEST_FAULTS || !this.env.CFLAG_RECOVERY_TEST_GATE || this.env.CFLAG_ENVIRONMENT !== "local") throw new Error("Recovery test unavailable");
     return this.env.CATALOG.getByName(scopedCatalogName(this.env.CFLAG_PROJECT, this.env.CFLAG_ENVIRONMENT)).testRecoveryMigration(action, value);
@@ -618,6 +658,13 @@ export class Capture extends WorkerEntrypoint<Env, { producerId: string }> {
     if (!run) return { ok: false, error: "unknown_run" };
     const facts = this.env.FACTS.getByName(scopedFactsName(run.project, run.environment, run.runId));
     return { ok: true, aggregate: await facts.aggregate(asOfMs, maxSequence) };
+  }
+
+  async testRetireFacts(runId: string): Promise<boolean> {
+    if (!this.env.CFLAG_TEST_FAULTS) return false;
+    const run = await this.#confirmedDraft(runId);
+    if (!run) return false;
+    return this.env.FACTS.getByName(scopedFactsName(run.project, run.environment, run.runId)).retire(factContract(run));
   }
 
   async append(runId: string, input: unknown, interruptBeforeCommit = false, testReceiptTime?: number, testEvidenceFault?: string): Promise<CaptureResult> {
@@ -753,6 +800,20 @@ export default {
     if (!env.CFLAG_RECOVERY_TEST_GATE) return handleAdmin(request, env, ctx);
     if (!env.RECOVERY_GATE) return new Response("Recovery admission unavailable", { status: 503 });
     const gate = env.RECOVERY_GATE.getByName("recovery/" + scopeName(env.CFLAG_PROJECT, env.CFLAG_ENVIRONMENT));
+    const retirement = request.method === "POST" ? /^\/v1\/runs\/([^/]+)\/retention$/.exec(new URL(request.url).pathname) : null;
+    if (retirement) {
+      const runId = retirement[1];
+      if (!/^[A-Za-z0-9_.:-]{1,128}$/.test(runId)) return new Response("Invalid run", { status: 400 });
+      const lease = await gate.begin("control", { type: "retirement", runId });
+      if (!lease) return new Response("Recovery hold", { status: 503 });
+      const response = await handleAdmin(request, env, ctx);
+      if (env.CFLAG_TEST_FAULTS && env.CFLAG_ENVIRONMENT === "local" && request.headers.get("X-Cflag-Test-Fault") === "recovery-lost-admin-result") throw new Error("Injected uncertain admin result");
+      if (response.status === 200) {
+        const body = await response.clone().json() as { status?: unknown };
+        if (body.status === "retired" && !await gate.testCompleteRetirement(lease.id, runId)) throw new Error("Retirement completion was not recorded");
+      }
+      return response;
+    }
     const result = await withAdmission(gate, "control", async () => {
       const response = await handleAdmin(request, env, ctx);
       if (env.CFLAG_TEST_FAULTS && env.CFLAG_ENVIRONMENT === "local" && request.headers.get("X-Cflag-Test-Fault") === "recovery-lost-admin-result") throw new Error("Injected uncertain admin result");

@@ -47,7 +47,7 @@ export const recoveryWorker = recoveryTestGate === "1" ? defineWorker({
   workersDev: false,
   previewUrls: false,
   exports: { RecoveryAdmission: exports.durableObject<undefined>({ storage: "sqlite" }) },
-  env: { CFLAG_RECOVERY_TEST_CONTROLS: bindings.json(true) },
+  env: { CFLAG_RECOVERY_TEST_CONTROLS: bindings.json(true), CFLAG_PROJECT: bindings.text(project), CFLAG_ENVIRONMENT: bindings.text(environment), CATALOG: catalog, FACTS: facts, FIXTURE_OPERATIONS: fixtureOperations },
 }) : null;
 
 export const apiWorker = defineWorker({
@@ -65,6 +65,7 @@ export const apiWorker = defineWorker({
   env: {
     CATALOG: catalog,
     FACTS: facts,
+    FIXTURE_OPERATIONS: fixtureOperations,
     CFLAG_PROJECT: bindings.text(project),
     CFLAG_ENVIRONMENT: bindings.text(environment),
     CFLAG_CAPTURE_LAG_MS: bindings.json(captureLagMs),
@@ -83,6 +84,7 @@ export const apiWorker = defineWorker({
     CFLAG_ADMIN_ACTORS: bindings.json(process.env.CFLAG_ADMIN_ACTORS ? JSON.parse(process.env.CFLAG_ADMIN_ACTORS) : []),
     CFLAG_PRODUCERS: bindings.json(process.env.CFLAG_PRODUCERS ? JSON.parse(process.env.CFLAG_PRODUCERS) : ["cflag-fixture"]),
     CFLAG_TEST_FAULTS: bindings.json(process.env.CFLAG_TEST_FAULTS === "1"),
+    CFLAG_RETENTION_ENABLED: bindings.json(process.env.CFLAG_RETENTION_ENABLED === "1"),
     ...(recoveryWorker ? { CFLAG_RECOVERY_TEST_GATE: bindings.json(true), RECOVERY_GATE: recoveryGate } : {}),
     REPORT_RUNNER: bindings.worker({ worker: reportName, exportName: "ReportRunner" }),
   },

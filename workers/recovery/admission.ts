@@ -1,6 +1,19 @@
 import { DurableObject } from "cloudflare:workers";
 import type { AdmissionContext, AdmissionKind } from "../../packages/recovery-admission";
 import { TestRecoveryDecisions } from "./test-decisions";
+import type { ExperimentCatalog } from "../api";
+import type { ExperimentFacts } from "../api/facts";
+import type { FixtureOperations } from "../fixture/managed";
+import { scopedCatalogName, scopedFactsName, scopeName } from "../names";
+
+interface RetirementTestEnv {
+  CFLAG_RECOVERY_TEST_CONTROLS?: boolean;
+  CFLAG_PROJECT: string;
+  CFLAG_ENVIRONMENT: string;
+  CATALOG?: DurableObjectNamespace<ExperimentCatalog>;
+  FACTS?: DurableObjectNamespace<ExperimentFacts>;
+  FIXTURE_OPERATIONS?: DurableObjectNamespace<FixtureOperations>;
+}
 
 export type RecoveryAdmissionState = "open" | "draining" | "held";
 export type RecoveryAdmissionStatus = { state: RecoveryAdmissionState; generation: number; active: number };
@@ -35,6 +48,7 @@ function validContext(kind: AdmissionKind, context: unknown): context is Admissi
   if (kind === "report" && value.type === "facts-watermark") return keys.length === 3 && keys.every(key => ["type", "objectId", "final"].includes(key)) && typeof value.objectId === "string" && /^[0-9a-f]{64}$/.test(value.objectId) && typeof value.final === "boolean";
   if (kind === "report" && value.type === "report-schedule") return (keys.length === 2 || (keys.length === 3 && typeof value.jobId === "string" && uuid.test(value.jobId))) && Number.isSafeInteger(value.scheduledAtMs) && (value.scheduledAtMs as number) >= 0 && keys.every(key => ["type", "scheduledAtMs", "jobId"].includes(key));
   if (kind === "control" && (value.type === "catalog-alarm" || value.type === "catalog-recovery")) return keys.length === 1;
+  if (kind === "control" && value.type === "retirement") return keys.length === 2 && typeof value.runId === "string" && safeIdentifier.test(value.runId);
   return false;
 }
 
@@ -338,6 +352,13 @@ export class RecoveryAdmission extends DurableObject {
   async finish(id: string): Promise<boolean> {
     if ((this.env as { CFLAG_RECOVERY_TEST_CONTROLS?: boolean }).CFLAG_RECOVERY_TEST_CONTROLS !== true) return false;
     const result = this.ctx.storage.transactionSync(() => {
+      const detail = this.ctx.storage.sql.exec<{ kind: AdmissionKind; detail_id: string | null; context: string | null }>("SELECT o.kind, d.id AS detail_id, d.context FROM recovery_operations o LEFT JOIN recovery_operation_details d ON d.id = o.id WHERE o.id = ?", id).toArray()[0];
+      if (!detail) return false;
+      if (detail.kind === "control" && !detail.detail_id) return false;
+      if (detail.context) {
+        const context: unknown = JSON.parse(detail.context);
+        if (!validContext(detail.kind, context) || context.type === "retirement") return false;
+      }
       // A claimed dispatch may still be executing. A generic resolution must
       // not race the runner and erase its reservation.
       if (this.ctx.storage.sql.exec("SELECT id FROM recovery_test_report_claims WHERE id = ?", id).toArray().length) return false;
@@ -349,6 +370,37 @@ export class RecoveryAdmission extends DurableObject {
       if (current.state === "draining" && current.active === 0) {
         this.ctx.storage.sql.exec("UPDATE recovery_admission SET state = 'held' WHERE id = 1");
       }
+      return true;
+    });
+    await this.ctx.storage.sync();
+    return result;
+  }
+
+  /** Local test caller may use this only after the retirement handler reports completion. */
+  async testCompleteRetirement(id: string, runId: string): Promise<boolean> {
+    const env = this.env as RetirementTestEnv;
+    if (!env.CFLAG_RECOVERY_TEST_CONTROLS || env.CFLAG_ENVIRONMENT !== "local" || !env.CATALOG || !env.FACTS || !env.FIXTURE_OPERATIONS || !uuid.test(id) || !safeIdentifier.test(runId)) return false;
+    const current = this.ctx.storage.sql.exec<{ context: string | null }>("SELECT d.context FROM recovery_operation_details d JOIN recovery_operations o ON o.id = d.id WHERE o.id = ? AND o.kind = 'control'", id).toArray()[0];
+    if (!current?.context) return false;
+    const original: unknown = JSON.parse(current.context);
+    if (!validContext("control", original) || original.type !== "retirement" || original.runId !== runId) return false;
+    try {
+      const [catalog, facts, fixture] = await Promise.all([
+        env.CATALOG.getByName(scopedCatalogName(env.CFLAG_PROJECT, env.CFLAG_ENVIRONMENT)).testRetirementEvidence(runId),
+        env.FACTS.getByName(scopedFactsName(env.CFLAG_PROJECT, env.CFLAG_ENVIRONMENT, runId)).testRetirementEvidence(runId),
+        env.FIXTURE_OPERATIONS.getByName(scopeName(env.CFLAG_PROJECT, env.CFLAG_ENVIRONMENT)).testRetirementEvidence(runId),
+      ]);
+      if (!catalog || !facts || !fixture) return false;
+    } catch { return false; }
+    const result = this.ctx.storage.transactionSync(() => {
+      const row = this.ctx.storage.sql.exec<{ context: string | null }>("SELECT d.context FROM recovery_operation_details d JOIN recovery_operations o ON o.id = d.id WHERE o.id = ? AND o.kind = 'control'", id).toArray()[0];
+      if (!row?.context) return false;
+      const context: unknown = JSON.parse(row.context);
+      if (!validContext("control", context) || context.type !== "retirement" || context.runId !== runId) return false;
+      this.ctx.storage.sql.exec("DELETE FROM recovery_operations WHERE id = ?", id);
+      this.ctx.storage.sql.exec("DELETE FROM recovery_operation_details WHERE id = ?", id);
+      const current = this.statusSync();
+      if (current.state === "draining" && current.active === 0) this.ctx.storage.sql.exec("UPDATE recovery_admission SET state = 'held' WHERE id = 1");
       return true;
     });
     await this.ctx.storage.sync();

@@ -70,12 +70,13 @@ export default {
     if (env.CFLAG_TEST_FAULTS && env.CFLAG_RECOVERY_TEST_GATE && env.CFLAG_ENVIRONMENT === "local" && url.pathname === "/__poc/recovery-admission" && request.method === "POST") {
       if (!env.RECOVERY_GATE || !env.CFLAG_PROJECT) return new Response("Test binding unavailable", { status: 503 });
       const gate = env.RECOVERY_GATE.getByName("recovery/" + scopeName(env.CFLAG_PROJECT, env.CFLAG_ENVIRONMENT));
-      const body = await request.json() as { action: string; generation?: number; id?: string; name?: string; token?: string; undo?: string; jobId?: string; revision?: number; after?: string; afterEvidence?: number; limit?: number; context?: AdmissionContext; sequences?: number[]; actor?: string; checkpointId?: string; caseId?: string; cursor?: number; verdict?: "matched" | "missing" | "conflict"; manifest?: unknown; inventory?: unknown };
+      const body = await request.json() as { action: string; generation?: number; id?: string; name?: string; token?: string; undo?: string; jobId?: string; runId?: string; revision?: number; after?: string; afterEvidence?: number; limit?: number; context?: AdmissionContext; sequences?: number[]; actor?: string; checkpointId?: string; caseId?: string; cursor?: number; verdict?: "matched" | "missing" | "conflict"; manifest?: unknown; inventory?: unknown };
       if (body.action === "status") return Response.json(await gate.status());
       if (body.action === "hold") return Response.json(await gate.hold());
       if (body.action === "open") return Response.json(await gate.open(body.generation ?? -1));
       if (body.action === "begin") return Response.json(await gate.begin("capture", body.context));
       if (body.action === "finish" && typeof body.id === "string") return Response.json(await gate.finish(body.id));
+      if (body.action === "test-complete-retirement" && typeof body.id === "string" && typeof body.runId === "string") return Response.json(await gate.testCompleteRetirement(body.id, body.runId));
       if (body.action === "test-claim-report" && typeof body.id === "string" && typeof body.generation === "number" && typeof body.jobId === "string") return Response.json(await gate.testClaimReservedReport(body.id, body.generation, body.jobId));
       if (body.action === "test-complete-report" && typeof body.id === "string" && typeof body.generation === "number" && typeof body.jobId === "string") return Response.json(await gate.testCompleteReservedReport(body.id, body.generation, body.jobId));
       if (body.action === "select-job" && typeof body.id === "string" && typeof body.jobId === "string") return Response.json(await gate.selectScheduledJob(body.id, body.jobId));
@@ -108,6 +109,11 @@ export default {
     }
     if (env.CFLAG_TEST_FAULTS && env.CFLAG_RECOVERY_TEST_GATE && env.CFLAG_ENVIRONMENT === "local" && url.pathname === "/__poc/recovery-catalog-initialize" && request.method === "POST") {
       return Response.json(await env.CFLAG_CAPTURE.testInitializeRecoveryCatalog());
+    }
+    if (env.CFLAG_TEST_FAULTS && env.CFLAG_RECOVERY_TEST_GATE && env.CFLAG_ENVIRONMENT === "local" && url.pathname === "/__poc/recovery-inventory" && request.method === "POST") {
+      const body = await request.json() as { generation?: unknown };
+      if (typeof body.generation !== "number") return new Response("Invalid generation", { status: 400 });
+      return Response.json(await env.CFLAG_CAPTURE.testRecoveryInventory(body.generation));
     }
     if (env.CFLAG_TEST_FAULTS === true && env.CFLAG_RECOVERY_TEST_GATE === true && env.CFLAG_ENVIRONMENT === "local" && url.pathname === "/__poc/recovery-facts-append" && request.method === "POST") {
       const body = await request.json() as { runId?: unknown; events?: unknown; fault?: unknown };
@@ -162,6 +168,13 @@ export default {
       const body = await request.json() as { runId: string };
       await env.CFLAG_CAPTURE.setupFixture(body.runId);
       return Response.json({ ok: true });
+    }
+    if (env.CFLAG_TEST_FAULTS && url.pathname === "/__poc/retire-test" && request.method === "POST") {
+      const body = await request.json() as { runId: string; store: string; project: string; environment: string };
+      if (body.store === "facts") return Response.json(await env.CFLAG_CAPTURE.testRetireFacts(body.runId));
+      if (body.store === "operations") return Response.json(await env.FIXTURE_OPERATIONS.getByName(`${body.project}/${body.environment}`).retire(body.runId));
+      if (body.store === "inspect") return Response.json(await env.FIXTURE_OPERATIONS.getByName(`${body.project}/${body.environment}`).isRetired(body.runId));
+      return new Response("Invalid store", { status: 400 });
     }
     if (env.CFLAG_TEST_FAULTS && url.pathname === "/__poc/capture-second" && request.method === "POST") {
       if (!env.CFLAG_CAPTURE_SECOND) return new Response("Test binding unavailable", { status: 503 });

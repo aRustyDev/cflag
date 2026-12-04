@@ -385,6 +385,52 @@ try {
   const crossSnapshot = await json(await req("/v1/runs/" + partial.runId + "/reports/latest"));
   assert.equal(crossSnapshot.snapshotId, crossDone.snapshotId);
   assert.equal(crossSnapshot.checks.crossoverSubjects, 1);
+  const retireTest = async (store, runId) => json(await fetch(`${base}/__poc/retire-test`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ store, runId, project: "cflag", environment: "local" }) }));
+  const shortEvent = { schemaVersion: 1, subjectKey: shortEnrollment.subjectKey, policyRevision: short.revision, arm: "control", kind: "exposure", eventId: shortExposure.eventId, occurredAtMs: shortExposure.occurredAtMs };
+  const adjacentBefore = await query("cflag-api-ExperimentFacts", `facts/cflag/local/${partial.runId}`, "SELECT * FROM facts ORDER BY seq");
+  const operationIdsBefore = (await operations()).map(row => row[0]);
+  await query("cflag-fixture-FixtureOperations", "cflag/local", `INSERT INTO operations(id,digest,record,effect) VALUES ('ambiguous-legacy', 'x', '{"kind":"conversion","eventId":null}', 1)`);
+  assert.equal(await retireTest("operations", short.runId), false);
+  assert((await operations()).some(row => row[0] === "short-exposure"));
+  await query("cflag-fixture-FixtureOperations", "cflag/local", "DELETE FROM operations WHERE id = 'ambiguous-legacy'");
+  assert.equal(await retireTest("operations", short.runId), true);
+  assert.equal(await retireTest("operations", short.runId), true);
+  const remaining = (await operations()).map(row => row[0]);
+  assert.deepEqual(remaining, operationIdsBefore.filter(id => !["short-exposure", "late-purchase"].includes(id)));
+  assert.equal(await retireTest("facts", short.runId), true);
+  assert.equal(await retireTest("facts", short.runId), true);
+  assert.deepEqual(await query("cflag-api-ExperimentFacts", `facts/cflag/local/${short.runId}`, "SELECT * FROM facts"), []);
+  assert.equal((await capture(short.runId, [shortEvent])).status, 404);
+  assert.deepEqual(await query("cflag-api-ExperimentFacts", `facts/cflag/local/${partial.runId}`, "SELECT * FROM facts ORDER BY seq"), adjacentBefore);
+  assert.deepEqual(await json(await req("/v1/runs/" + partial.runId + "/reports/latest")), crossSnapshot);
+
+  // An existing scoped operation remains replayable across run rollover, but its scope cannot be relabeled.
+  const scopedRollover = await json(await action("experience", { ...rollover, runId: run.runId }));
+  assert.equal(scopedRollover.receipt.duplicates, 1);
+  assert.equal((await action("experience", { ...rollover, runId: partial.runId })).status, 409);
+  assert.equal((await action("experience", { operationId: "invalid-scope", userId: excluded, runId: "" })).status, 400);
+
+  // After any retirement, a missing operation ID without its original run scope is ambiguous.
+  const unscopedNew = { operationId: "after-retirement-unscoped", userId: excluded };
+  assert.equal((await action("experience", unscopedNew)).status, 409);
+  assert(!(await operations()).some(row => row[0] === unscopedNew.operationId));
+  const scopedNew = { operationId: "after-retirement-scoped", userId: excluded, runId: partial.runId };
+  const scopedBaseline = await json(await action("experience", scopedNew));
+  assert.equal(scopedBaseline.record.decision.reason, "ineligible");
+  assert.equal(scopedBaseline.receipt, null);
+  assert.deepEqual(await json(await action("experience", scopedNew)), scopedBaseline);
+  assert.deepEqual(await json(await action("conversion", baselinePurchase)), baselineResult);
+
+  // A delayed, formerly valid request cannot be rebound to the adjacent run after erasure.
+  assert.equal(await retireTest("operations", run.runId), true);
+  assert.equal(await retireTest("facts", run.runId), true);
+  assert.equal((await action("experience", rollover)).status, 409);
+  assert.equal((await action("experience", { ...rollover, runId: run.runId })).status, 409);
+  assert(!(await operations()).some(row => row[0] === rollover.operationId));
+  assert.deepEqual(await query("cflag-api-ExperimentFacts", `facts/cflag/local/${partial.runId}`, "SELECT * FROM facts ORDER BY seq"), adjacentBefore);
+  await stop(); await start();
+  assert.equal((await capture(short.runId, [shortEvent])).status, 404);
+  assert.deepEqual(await query("cflag-api-ExperimentFacts", `facts/cflag/local/${partial.runId}`, "SELECT * FROM facts ORDER BY seq"), adjacentBefore);
   await stop();
   env.CFLAG_TEST_FAULTS = "0";
   await start();
@@ -394,11 +440,12 @@ try {
     ["capture", { runId: partial.runId, events: crossover }],
     ["aggregate", { runId: partial.runId, asOfMs: Date.now(), maxSequence: 100 }],
     ["managed-aggregate", { runId: partial.runId, asOfMs: Date.now(), maxSequence: 100 }],
+    ["retire-test", { runId: short.runId, store: "facts", project: "cflag", environment: "local" }],
   ]) {
     const blocked = await fetch(base + "/__poc/" + path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
     assert.equal(blocked.status, 404, path);
   }
-  assert.deepEqual(await json(await action("conversion", latePurchase)), late);
+  assert.equal((await action("conversion", latePurchase)).status, 409);
   const diagnosticNames = ["evaluation_diagnostic", "capture_completed", "capture_failure", "capture_held", "capture_lag", "fact_storage_sample", "outcome_skipped", "report_completed", "report_failed", "report_dispatch_failed", "report_lag", "report_scheduler_tick"];
   const diagnosticLines = output.split("\n").filter(line => diagnosticNames.some(name => line.includes(`"event":"${name}"`)));
   assert(diagnosticLines.some(line => line.includes('"category":"revision_mismatch"') && line.includes(`"runId":"${run.runId}"`) && line.includes('"policyRevision":2') && line.includes('"observedRevision":1')));
@@ -415,6 +462,7 @@ try {
     const payload = JSON.parse(line.slice(line.indexOf("{"), line.lastIndexOf("}") + 1));
     assert(Object.keys(payload).every(key => allowedDiagnosticFields.has(key)), `Unexpected diagnostic field: ${Object.keys(payload)}`);
   }
+
   console.log("PASS alternate Flagship app, run rollover, baseline and late purchases, fixture isolation, manual cutoff, and published reports");
 } catch (error) {
   console.error(output);

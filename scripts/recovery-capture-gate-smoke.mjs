@@ -74,10 +74,13 @@ try {
   assert.equal(await gate("finish", { id: fake.id }), true);
   // Older barrier records have no detail row; keep them visible and blocking.
   const legacy = await gate("begin");
-  const legacyQuery = await fetch(`${origin}/cdn-cgi/local/explorer/api/workers/durable_objects/namespaces/cflag-recovery-test-RecoveryAdmission/query`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ durable_object_name: "recovery/cflag/local", queries: [{ sql: `DELETE FROM recovery_operation_details WHERE id = '${legacy.id}'` }] }) });
+  const legacyQuery = await fetch(`${origin}/cdn-cgi/local/explorer/api/workers/durable_objects/namespaces/cflag-recovery-test-RecoveryAdmission/query`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ durable_object_name: "recovery/cflag/local", queries: [{ sql: `DELETE FROM recovery_operation_details WHERE id = '${legacy.id}'` }, { sql: `UPDATE recovery_operations SET kind = 'control' WHERE id = '${legacy.id}'` }] }) });
   assert.equal(legacyQuery.status, 200, await legacyQuery.clone().text());
   const oldRecord = (await gate("outstanding")).operations[0];
-  assert.deepEqual(oldRecord, { id: legacy.id, kind: "capture", generation: null, startedAtMs: null, context: null });
+  assert.deepEqual(oldRecord, { id: legacy.id, kind: "control", generation: null, startedAtMs: null, context: null });
+  assert.equal(await gate("finish", { id: legacy.id }), false, "a control lease without details may be an uncertain retirement");
+  const restoreKind = await fetch(`${origin}/cdn-cgi/local/explorer/api/workers/durable_objects/namespaces/cflag-recovery-test-RecoveryAdmission/query`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ durable_object_name: "recovery/cflag/local", queries: [{ sql: `UPDATE recovery_operations SET kind = 'capture' WHERE id = '${legacy.id}'` }] }) });
+  assert.equal(restoreKind.status, 200, await restoreKind.clone().text());
   assert.equal(await gate("finish", { id: legacy.id }), true);
   const leases = [];
   for (let i = 0; i < 3; i++) leases.push(await gate("begin", { context: { type: "capture", runId: "poc-full", producerId: "cflag-fixture" } }));

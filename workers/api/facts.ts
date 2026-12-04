@@ -105,6 +105,7 @@ export class ExperimentFacts extends DurableObject {
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS lifecycle_gate (id INTEGER PRIMARY KEY CHECK(id = 1), state TEXT NOT NULL, revision INTEGER NOT NULL)");
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS lifecycle_gate_events (operation_id TEXT PRIMARY KEY, action TEXT NOT NULL, revision INTEGER NOT NULL, receipt TEXT NOT NULL)");
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS enrollment_holds (start_ms INTEGER NOT NULL, start_sequence INTEGER NOT NULL, end_ms INTEGER)");
+    ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS retired_run (id INTEGER PRIMARY KEY CHECK(id = 1), run_id TEXT NOT NULL)");
     ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS facts_attribution ON facts(kind, subject_key, occurred_at_ms, seq)");
   }
 
@@ -142,6 +143,7 @@ export class ExperimentFacts extends DurableObject {
   }
   async aggregate(asOfMs: number, maxSequence: number): Promise<BinaryAggregateV1> {
     this.#assertReleaseOpen();
+    if (this.ctx.storage.sql.exec("SELECT id FROM retired_run WHERE id = 1").toArray().length) throw new Error("Run retired");
     if (!Number.isSafeInteger(asOfMs) || asOfMs < 0 || !Number.isSafeInteger(maxSequence) || maxSequence < 0) throw new Error("Invalid aggregate inputs");
     const stored = this.ctx.storage.sql.exec<{ contract: string }>("SELECT contract FROM run_contract WHERE id = 1").toArray()[0];
     const contract = stored ? JSON.parse(stored.contract) as Run : null;
@@ -235,6 +237,7 @@ export class ExperimentFacts extends DurableObject {
     this.#assertReleaseOpen();
     const contract = JSON.stringify(run);
     const result = this.ctx.storage.transactionSync(() => {
+      if (this.ctx.storage.sql.exec("SELECT id FROM retired_run WHERE id = 1").toArray().length) return false;
       const existing = this.ctx.storage.sql.exec<{ contract: string }>("SELECT contract FROM run_contract WHERE id = 1").toArray()[0];
       if (existing) return existing.contract === contract;
       this.ctx.storage.sql.exec("INSERT INTO run_contract(id, contract) VALUES (1, ?)", contract);
@@ -242,6 +245,35 @@ export class ExperimentFacts extends DurableObject {
     });
     await this.ctx.storage.sync();
     return result;
+  }
+
+  /** Seal before deleting so an in-flight append cannot recreate retired facts. */
+  async retire(run: Run): Promise<boolean> {
+    this.#assertReleaseOpen();
+    const result = this.ctx.storage.transactionSync(() => {
+      const sql = this.ctx.storage.sql;
+      const retired = sql.exec<{ run_id: string }>("SELECT run_id FROM retired_run WHERE id = 1").toArray()[0];
+      if (retired) return retired.run_id === run.runId;
+      const existing = sql.exec<{ contract: string }>("SELECT contract FROM run_contract WHERE id = 1").toArray()[0];
+      if (!existing || existing.contract !== JSON.stringify(run)) return false;
+      sql.exec("INSERT INTO retired_run(id, run_id) VALUES (1, ?)", run.runId);
+      for (const table of ["facts", "run_contract", "final_receipt_gate", "lifecycle_gate", "lifecycle_gate_events", "enrollment_holds"]) sql.exec(`DELETE FROM ${table}`);
+      return true;
+    });
+    await this.ctx.storage.sync();
+    return result;
+  }
+
+  async testRetirementEvidence(runId: string): Promise<boolean> {
+    this.#assertReleaseOpen();
+    const env = this.env as RecoveryTestEnv;
+    if (!env.CFLAG_TEST_FAULTS || !env.CFLAG_RECOVERY_TEST_GATE || env.CFLAG_ENVIRONMENT !== "local") throw new Error("Recovery test unavailable");
+    return this.ctx.storage.transactionSync(() => {
+      const sql = this.ctx.storage.sql;
+      const marker = sql.exec<{ run_id: string }>("SELECT run_id FROM retired_run WHERE id = 1").toArray()[0];
+      if (!marker || marker.run_id !== runId) return false;
+      return ["facts", "run_contract", "final_receipt_gate", "lifecycle_gate", "lifecycle_gate_events", "enrollment_holds"].every(table => sql.exec(`SELECT 1 FROM ${table} LIMIT 1`).toArray().length === 0);
+    });
   }
 
   async applyLifecycle(run: Run, action: LifecycleAction, revision: number, operationId: string): Promise<LifecycleGateReceipt | null> {
@@ -346,6 +378,7 @@ export class ExperimentFacts extends DurableObject {
     const contract = JSON.stringify(run);
     try {
       const counts = this.ctx.storage.transactionSync(() => {
+        if (this.ctx.storage.sql.exec("SELECT id FROM retired_run WHERE id = 1").toArray().length) throw new Error("unknown_run");
         const receiptTime = testReceiptTime ?? Date.now();
         const stored = this.ctx.storage.sql.exec<{ contract: string }>("SELECT contract FROM run_contract WHERE id = 1").toArray()[0];
         if (stored && stored.contract !== contract) throw new Error("invalid");
@@ -401,6 +434,7 @@ export class ExperimentFacts extends DurableObject {
       this.sampleStorage(run);
       return { ok: true, ...counts };
     } catch (error) {
+      if (error instanceof Error && error.message === "unknown_run") return { ok: false, error: "unknown_run" };
       if (error instanceof Error && (error.message === "outside_outcome_window" || error.message === "delivery_closed" || error.message === "enrollment_held")) {
         return { ok: false, error: "invalid", reason: error.message };
       }

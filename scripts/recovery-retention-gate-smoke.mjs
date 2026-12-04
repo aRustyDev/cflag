@@ -41,11 +41,12 @@ async function stop() {
   if (!server || server.exitCode !== null) return;
   const done = new Promise(resolve => server.once("exit", resolve)); process.kill(-server.pid, "SIGTERM"); await done;
 }
-async function req(path, method = "GET", body, key = "read") {
-  return fetch(base + path, { method, headers: { "Cf-Access-Jwt-Assertion": token, "Idempotency-Key": key, "content-type": "application/json" }, body: body === undefined ? undefined : JSON.stringify(body) });
+async function req(path, method = "GET", body, key = "read", extraHeaders = {}) {
+  return fetch(base + path, { method, headers: { "Cf-Access-Jwt-Assertion": token, "Idempotency-Key": key, "content-type": "application/json", ...extraHeaders }, body: body === undefined ? undefined : JSON.stringify(body) });
 }
 async function checked(response, status = 200) { assert.equal(response.status, status, await response.clone().text()); return response.json(); }
 async function gate(action, args = {}) { return checked(await req("/__poc/recovery-admission", "POST", { action, ...args })); }
+async function inventory(generation) { return checked(await req("/__poc/recovery-inventory", "POST", { generation })); }
 const explorer = `${base}/cdn-cgi/local/explorer/api`;
 async function query(namespace, object, sql) {
   const response = await fetch(`${explorer}/workers/durable_objects/namespaces/${namespace}/query`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ durable_object_name: object, queries: [{ sql }] }) });
@@ -54,6 +55,7 @@ async function query(namespace, object, sql) {
 const catalog = sql => query("cflag-api-ExperimentCatalog", "catalog/cflag/local", sql);
 const facts = (id, sql) => query("cflag-api-ExperimentFacts", `facts/cflag/local/${id}`, sql);
 const ops = sql => query("cflag-fixture-FixtureOperations", "cflag/local", sql);
+const recovery = sql => query("cflag-recovery-test-RecoveryAdmission", "recovery/cflag/local", sql);
 const attest = { externalCleanupComplete: true, ingressQuiesced: true, noOutstandingObligations: true };
 
 try {
@@ -77,6 +79,15 @@ try {
   assert.equal(report?.state, "complete");
   const snapshot = await checked(await req(`/v1/runs/${run.runId}/reports/latest`));
   assert.equal(snapshot.phase, "final");
+  assert.equal(await inventory(0), null, "inventory requires a held gate");
+  assert.deepEqual(await gate("hold"), { state: "held", generation: 1, active: 0 });
+  const activeInventory = await inventory(1);
+  assert.equal(activeInventory.complete, false);
+  assert.equal(activeInventory.catalogName, "catalog/cflag/local");
+  assert.equal(activeInventory.fixtureOperationsName, "cflag/local");
+  assert.deepEqual(activeInventory.runs, [{ runId: run.runId, state: "active", factsName: `facts/cflag/local/${run.runId}` }]);
+  assert.equal(await inventory(0), null, "stale generation must not read the inventory");
+  assert.equal(await gate("open", { generation: 1 }), true);
   await stop(); env.CFLAG_AUTHORITY_ENABLED = "1"; await start();
   assert.equal(await checked(await req("/__poc/recovery-catalog-initialize", "POST", {})), true);
   await checked(await req(`/v1/runs/${run.runId}/retention-verification`, "POST", { snapshotId: snapshot.snapshotId }));
@@ -89,23 +100,87 @@ try {
   assert.equal((await facts(run.runId, "SELECT * FROM facts")).length, 1);
   const pending = await gate("outstanding");
   assert.equal(pending.operations.length, 1); assert.equal(pending.operations[0].kind, "control");
-  assert.deepEqual(await gate("hold"), { state: "draining", generation: 1, active: 1 });
-  assert.equal(await gate("open", { generation: 1 }), false);
+  assert.deepEqual(pending.operations[0].context, { type: "retirement", runId: run.runId });
+  assert.deepEqual(await gate("hold"), { state: "draining", generation: 2, active: 1 });
+  assert.equal(await gate("open", { generation: 2 }), false);
   await stop(); await start();
   assert.deepEqual(await gate("outstanding"), pending);
   assert.equal((await catalog(`SELECT run_id FROM retention_intents WHERE run_id = '${run.runId}'`)).length, 1);
   assert.equal((await facts(run.runId, "SELECT * FROM facts")).length, 1);
   // Local-only simulation: resolve the known unassigned fixture record after inspection.
   await ops("DELETE FROM operations WHERE id = 'unknown-op'");
-  assert.equal(await gate("finish", { id: pending.operations[0].id }), true);
-  assert.deepEqual(await gate("status"), { state: "held", generation: 1, active: 0 });
+  assert.equal(await gate("finish", { id: pending.operations[0].id }), false, "generic lease release must not clear uncertain retirement");
+  assert.equal(await gate("test-complete-retirement", { id: pending.operations[0].id, runId: run.runId }), false, "pending retirement lacks completed evidence");
+  assert.equal(await gate("test-complete-retirement", { id: pending.operations[0].id, runId: "wrong-run" }), false);
+  assert.deepEqual(await gate("status"), { state: "draining", generation: 2, active: 1 });
+  assert.equal(await gate("open", { generation: 2 }), false);
+  assert.equal(await gate("test-checkpoint-start", { generation: 2, actor: "fixture", inventory: ["catalog"] }), null);
+  await stop(); await start();
+  assert.deepEqual(await gate("outstanding"), pending, "uncertain retirement must survive a second restart");
+  assert.equal(await gate("finish", { id: pending.operations[0].id }), false);
+  // Deliberate local database tampering solely to continue the inventory and
+  // successful-retry assertions. This is not a reconciliation procedure.
+  await recovery(`DELETE FROM recovery_operations WHERE id = '${pending.operations[0].id}'`);
+  await recovery(`DELETE FROM recovery_operation_details WHERE id = '${pending.operations[0].id}'`);
+  await recovery("UPDATE recovery_admission SET state = 'held' WHERE id = 1");
+  assert.deepEqual(await gate("status"), { state: "held", generation: 2, active: 0 });
   // The test gate does not itself check the still-pending retirement intent.
   assert.equal((await catalog(`SELECT run_id FROM retention_intents WHERE run_id = '${run.runId}'`)).length, 1);
-  assert.equal(await gate("open", { generation: 1 }), true);
-  assert.deepEqual(await checked(await req(`/v1/runs/${run.runId}/retention`, "POST", attest, "retire")), { status: "retired" });
+  assert.deepEqual((await inventory(2)).runs, [{ runId: run.runId, state: "retirement_pending", factsName: `facts/cflag/local/${run.runId}` }]);
+  assert.equal(await gate("open", { generation: 2 }), true);
+  const lost = await req(`/v1/runs/${run.runId}/retention`, "POST", attest, "retire", { "X-Cflag-Test-Fault": "recovery-lost-admin-result" });
+  assert.equal(lost.status, 500, "lost result must not be treated as successful completion");
   assert.equal((await catalog(`SELECT run_id FROM retention_intents WHERE run_id = '${run.runId}'`)).length, 0);
   assert.equal((await catalog(`SELECT run_id FROM retention_tombstones WHERE run_id = '${run.runId}'`)).length, 1);
   assert.equal((await facts(run.runId, "SELECT * FROM facts")).length, 0);
-  console.log("PASS local interrupted retention remains draining across restart and completes after simulated resolution");
+  const uncertainSuccess = await gate("outstanding");
+  assert.equal(uncertainSuccess.operations.length, 1);
+  assert.deepEqual(uncertainSuccess.operations[0].context, { type: "retirement", runId: run.runId });
+  assert.deepEqual(await gate("hold"), { state: "draining", generation: 3, active: 1 });
+  assert.equal(await gate("finish", { id: uncertainSuccess.operations[0].id }), false);
+  assert.equal(await gate("open", { generation: 3 }), false);
+  const checkCompletion = () => gate("test-complete-retirement", { id: uncertainSuccess.operations[0].id, runId: run.runId });
+  await catalog(`UPDATE retention_tombstones SET run_id = 'other-run' WHERE run_id = '${run.runId}'`);
+  assert.equal(await checkCompletion(), false, "missing catalog tombstone must block completion");
+  await catalog(`UPDATE retention_tombstones SET run_id = '${run.runId}' WHERE run_id = 'other-run'`);
+  await facts(run.runId, "UPDATE retired_run SET run_id = 'other-run' WHERE id = 1");
+  assert.equal(await checkCompletion(), false, "mismatched fact tombstone must block completion");
+  await facts(run.runId, `UPDATE retired_run SET run_id = '${run.runId}' WHERE id = 1`);
+  await facts(run.runId, "INSERT INTO run_contract(id, contract) VALUES (1, '{}')");
+  assert.equal(await checkCompletion(), false, "resurrected fact state must block completion");
+  await facts(run.runId, "DELETE FROM run_contract WHERE id = 1");
+  await ops(`UPDATE retired_runs SET run_id = 'other-run' WHERE run_id = '${run.runId}'`);
+  assert.equal(await checkCompletion(), false, "missing fixture tombstone must block completion");
+  await ops(`UPDATE retired_runs SET run_id = '${run.runId}' WHERE run_id = 'other-run'`);
+  await ops("INSERT INTO operations(id,digest,record,effect) VALUES ('resurrected','x','{}',1)");
+  assert.equal(await checkCompletion(), false, "unassigned fixture state must block completion");
+  await ops("DELETE FROM operations WHERE id = 'resurrected'");
+  // Again, tamper with disposable local state to continue; the implementation
+  // has no authenticated reconciliation path for this uncertain outcome.
+  await recovery(`DELETE FROM recovery_operations WHERE id = '${uncertainSuccess.operations[0].id}'`);
+  await recovery(`DELETE FROM recovery_operation_details WHERE id = '${uncertainSuccess.operations[0].id}'`);
+  await recovery("UPDATE recovery_admission SET state = 'held' WHERE id = 1");
+  assert.deepEqual((await inventory(3)).runs, [{ runId: run.runId, state: "retired", factsName: `facts/cflag/local/${run.runId}` }]);
+  assert.equal(await gate("open", { generation: 3 }), true);
+  assert.deepEqual(await checked(await req(`/v1/runs/${run.runId}/retention`, "POST", attest, "retire")), { status: "retired" });
+  assert.deepEqual((await gate("outstanding")).operations, [], "a confirmed successful retirement releases its own lease");
+  assert.equal((await catalog(`SELECT run_id FROM retention_intents WHERE run_id = '${run.runId}'`)).length, 0);
+  assert.equal((await catalog(`SELECT run_id FROM retention_tombstones WHERE run_id = '${run.runId}'`)).length, 1);
+  assert.equal((await facts(run.runId, "SELECT * FROM facts")).length, 0);
+  assert.deepEqual(await gate("hold"), { state: "held", generation: 4, active: 0 });
+  assert.deepEqual((await inventory(4)).runs, [{ runId: run.runId, state: "retired", factsName: `facts/cflag/local/${run.runId}` }]);
+  const quotedRecord = JSON.stringify(published).replaceAll("'", "''");
+  await catalog(`INSERT INTO runs(id, flag_key, record) VALUES ('${run.runId}', 'duplicate-retired', '${quotedRecord}')`);
+  assert.equal((await req("/__poc/recovery-inventory", "POST", { generation: 4 })).status, 500, "duplicate run states must fail closed");
+  await catalog(`DELETE FROM runs WHERE id = '${run.runId}'`);
+  const wrongScopeRecord = JSON.stringify({ ...published, runId: "scope-mismatch", project: "other" }).replaceAll("'", "''");
+  await catalog(`INSERT INTO runs(id, flag_key, record) VALUES ('scope-mismatch', 'scope-mismatch', '${wrongScopeRecord}')`);
+  assert.equal((await req("/__poc/recovery-inventory", "POST", { generation: 4 })).status, 500, "inconsistent record scope must fail closed");
+  await catalog("DELETE FROM runs WHERE id = 'scope-mismatch'");
+  await catalog("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < 1001) INSERT INTO retention_tombstones(run_id, snapshot_id, verified_at, retired_at, actor) SELECT printf('overflow-%04d', i), 'synthetic', 1, 1, 'synthetic' FROM n");
+  assert.equal((await req("/__poc/recovery-inventory", "POST", { generation: 4 })).status, 500, "bounded scans must never return a truncated inventory");
+  await catalog("DELETE FROM retention_tombstones WHERE run_id LIKE 'overflow-%'");
+  assert.deepEqual((await inventory(4)).runs, [{ runId: run.runId, state: "retired", factsName: `facts/cflag/local/${run.runId}` }]);
+  console.log("PASS local uncertain retirement cannot use generic lease release; successful retry completes after deliberate test-only state tampering");
 } catch (error) { console.error(output); throw error; }
 finally { await stop(); await new Promise(resolve => proxy.close(resolve)); await rm(root, { recursive: true, force: true }); }

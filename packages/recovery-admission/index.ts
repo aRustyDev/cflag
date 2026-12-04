@@ -8,6 +8,7 @@ export type AdmissionContext =
   | { type: "facts-watermark"; objectId: string; final: boolean }
   | { type: "facts-lifecycle"; objectId: string; action: "pause" | "resume" | "stop" | "rollback"; revision: number; operationId: string }
   | { type: "report-schedule"; scheduledAtMs: number; jobId?: string }
+  | { type: "retirement"; runId: string }
   | { type: "catalog-alarm" | "catalog-recovery" };
 
 /** This fingerprint is pseudonymous, not a privacy or authorization boundary. */
