@@ -109,21 +109,25 @@ try {
   assert.equal((await capture("uncertain", "before_commit")).status, 503);
   assert.deepEqual(await rows(), [[1, "first"]]);
   const pending = await gate("outstanding");
-  assert.equal(pending.operations.length, 1);
-  assert.equal(pending.operations[0].kind, "capture");
-  assert.equal(pending.operations[0].generation, 0);
-  assert(Number.isSafeInteger(pending.operations[0].startedAtMs));
-  assert.equal(pending.operations[0].context.type, "capture");
-  assert.equal(pending.operations[0].context.runId, "poc-full");
-  assert.equal(pending.operations[0].context.producerId, "cflag-fixture");
-  assert.equal(pending.operations[0].context.events.length, 1);
+  assert.equal(pending.operations.length, 2);
+  const parent = pending.operations.find(operation => operation.context?.type === "capture");
+  const child = pending.operations.find(operation => operation.context?.type === "facts-append");
+  assert(parent && child, "both the Capture caller and direct facts call remain uncertain");
+  for (const operation of [parent, child]) {
+    assert.equal(operation.kind, "capture"); assert.equal(operation.generation, 0);
+    assert(Number.isSafeInteger(operation.startedAtMs));
+    assert.equal(operation.context.runId, "poc-full");
+    assert.equal(operation.context.producerId, "cflag-fixture");
+    assert.equal(operation.context.events.length, 1);
+  }
+  assert.deepEqual(child.context.events, parent.context.events);
   await factQuery("DROP INDEX facts_attribution");
-  assert.deepEqual(await gate("hold"), { state: "draining", generation: 1, active: 1 });
+  assert.deepEqual(await gate("hold"), { state: "draining", generation: 1, active: 2 });
   assert.equal((await capture("blocked-draining")).status, 503);
   assert.equal(await gate("open", { generation: 1 }), false);
   await stop();
   await start();
-  assert.deepEqual(await gate("status"), { state: "draining", generation: 1, active: 1 });
+  assert.deepEqual(await gate("status"), { state: "draining", generation: 1, active: 2 });
   assert.deepEqual(await gate("outstanding"), pending);
   assert.deepEqual(await gate("capture-evidence"), firstEvidence);
   assert.deepEqual(await rows(), [[1, "first"]]);
@@ -131,7 +135,7 @@ try {
   assert.deepEqual(await factQuery("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'facts_attribution'"), []);
   // This release is test-only: the rollback was inspected above. A production
   // operator must reconcile the effect before resolving an outstanding lease.
-  assert.equal(await gate("finish", { id: pending.operations[0].id }), true);
+  for (const operation of pending.operations) assert.equal(await gate("finish", { id: operation.id }), true);
   assert.deepEqual(await gate("status"), { state: "held", generation: 1, active: 0 });
   assert.equal((await capture("blocked-held")).status, 503);
   assert.equal(await gate("open", { generation: 0 }), false);

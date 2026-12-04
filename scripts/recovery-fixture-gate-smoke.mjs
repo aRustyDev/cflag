@@ -103,10 +103,11 @@ try {
   const interrupted = await post("/__managed/experience", { operationId: "nested-interruption", userId: "synthetic-enrolled" }, { "X-Cflag-Test-Fault": "before_commit" });
   assert.equal(interrupted.status, 503, await interrupted.clone().text());
   const nested = await gate("outstanding");
-  assert.deepEqual(nested.operations.map(operation => operation.kind).sort(), ["capture", "control"]);
+  assert.deepEqual(nested.operations.map(operation => operation.kind).sort(), ["capture", "capture", "control"]);
+  assert(nested.operations.some(operation => operation.context?.type === "facts-append"));
   assert.deepEqual(await query("cflag-api-ExperimentFacts", "facts/cflag/local/poc-full", "SELECT COUNT(*) FROM facts"), factsBefore);
   assert.deepEqual(await fixtureQuery("SELECT effect FROM operations WHERE id = 'nested-interruption'"), [[0]]);
-  assert.deepEqual(await gate("hold"), { state: "draining", generation: 3, active: 2 });
+  assert.deepEqual(await gate("hold"), { state: "draining", generation: 3, active: 3 });
   await stop(); await start();
   assert.deepEqual(await gate("outstanding"), nested);
   for (const operation of nested.operations) assert.equal(await gate("finish", { id: operation.id }), true);

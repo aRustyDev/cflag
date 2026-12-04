@@ -2,7 +2,7 @@ import { DurableObject } from "cloudflare:workers";
 import { productionReleaseHeld } from "../../packages/release-hold";
 import runs from "../fixture/runs.json";
 import { scopeName } from "../names";
-import { withAdmission } from "../../packages/recovery-admission";
+import { captureEventReference, withAdmission } from "../../packages/recovery-admission";
 import { emitDiagnostic } from "../../packages/diagnostics";
 import type { RecoveryAdmission } from "../recovery/admission";
 
@@ -313,6 +313,36 @@ export class ExperimentFacts extends DurableObject {
   }
   async append(run: Run, events: HashedFact[], interruptBeforeCommit = false, producerId = "cflag-fixture", initializeFixture = false, testReceiptTime?: number): Promise<CaptureResult> {
     this.#assertReleaseOpen();
+    return this.#admittedAppend(run, events, interruptBeforeCommit, producerId, initializeFixture, testReceiptTime);
+  }
+  async testRecoveryAppend(run: Run, events: HashedFact[], producerId: string, fault: "delay-after-admission" | "fail-after-sync"): Promise<CaptureResult> {
+    this.#assertReleaseOpen();
+    const env = this.env as RecoveryTestEnv;
+    if (env.CFLAG_TEST_FAULTS !== true || env.CFLAG_RECOVERY_TEST_GATE !== true || env.CFLAG_ENVIRONMENT !== "local" || !["delay-after-admission", "fail-after-sync"].includes(fault)) throw new Error("Recovery test unavailable");
+    return this.#admittedAppend(run, events, false, producerId, false, undefined, fault);
+  }
+  async #admittedAppend(run: Run, events: HashedFact[], interruptBeforeCommit: boolean, producerId: string, initializeFixture: boolean, testReceiptTime?: number, fault?: "delay-after-admission" | "fail-after-sync"): Promise<CaptureResult> {
+    const env = this.env as RecoveryTestEnv;
+    if (!env.CFLAG_RECOVERY_TEST_GATE) return this.#appendFacts(run, events, interruptBeforeCommit, producerId, initializeFixture, testReceiptTime);
+    if (!env.RECOVERY_GATE) throw new Error("Recovery admission unavailable");
+    if (!run || typeof run.runId !== "string" || !/^[A-Za-z0-9_.:-]{1,128}$/.test(run.runId) || typeof producerId !== "string" || !/^[A-Za-z0-9_.:-]{1,128}$/.test(producerId) || !Array.isArray(events) || events.length < 1 || events.length > 50) throw new Error("Invalid recovery capture context");
+    // Snapshot before awaiting hashing/admission so the context and the
+    // operation use exactly the same events if a caller mutates its arguments.
+    const copiedRun = structuredClone(run), copiedEvents = structuredClone(events);
+    if (copiedEvents.some(event => !event || !event.fact || typeof event.fact.eventId !== "string" || !event.fact.eventId || typeof event.digest !== "string" || !/^[0-9a-f]{64}$/.test(event.digest))) throw new Error("Invalid recovery capture context");
+    const fingerprints = await Promise.all(copiedEvents.map(async ({ fact, digest }) => ({ eventRef: await captureEventReference(producerId, fact.eventId), factDigest: digest })));
+    const gate = env.RECOVERY_GATE.getByName("recovery/" + scopeName(env.CFLAG_PROJECT, env.CFLAG_ENVIRONMENT));
+    // A parent Capture lease does not prove a direct facts RPC has settled.
+    const result = await withAdmission(gate, "capture", async () => {
+      if (fault === "delay-after-admission") await new Promise(resolve => setTimeout(resolve, 2500));
+      const capture = await this.#appendFacts(copiedRun, copiedEvents, interruptBeforeCommit, producerId, initializeFixture, testReceiptTime);
+      if (fault === "fail-after-sync") throw new Error("Injected uncertain facts append result");
+      return capture;
+    }, () => true, { type: "facts-append", objectId: this.ctx.id.toString(), runId: copiedRun.runId, producerId, events: fingerprints });
+    if (!result.admitted) throw new Error("Recovery hold");
+    return result.value;
+  }
+  async #appendFacts(run: Run, events: HashedFact[], interruptBeforeCommit: boolean, producerId: string, initializeFixture: boolean, testReceiptTime?: number): Promise<CaptureResult> {
     const contract = JSON.stringify(run);
     try {
       const counts = this.ctx.storage.transactionSync(() => {

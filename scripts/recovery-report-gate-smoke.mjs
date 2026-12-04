@@ -155,7 +155,9 @@ try {
   assert.deepEqual(await query("SELECT name FROM report_migrations"), []);
   assert.equal(await gate("open", { generation: 4 }), false);
   await stop(); await start();
-  await delay(500); // A restart may schedule another alarm; it must also defer.
+  // Let the already-scheduled alarm reach the gate and its entry marker clear
+  // before exercising the deterministic batch progression below.
+  await delay(2000);
   deferred = await gate("deferred-catalog");
   assert(deferred && deferred.revision >= 1);
   assert.equal(await gate("open", { generation: 4 }), false);
@@ -197,7 +199,11 @@ try {
   assert((await query("SELECT id FROM report_snapshots")).length > 0);
   assert.equal(await gate("deferred-catalog"), null);
   assert.deepEqual(await gate("status"), { state: "held", generation: 4, active: 0 });
+  assert.equal(await (await post("/__poc/recovery-migration", { action: "alarm-frozen", value: 0 })).json(), true);
+  assert.equal(await (await post("/__poc/recovery-migration", { action: "thaw", value: 0 })).json(), false, "held gate cannot thaw");
   assert.equal(await gate("open", { generation: 4 }), true);
+  assert.equal(await (await post("/__poc/recovery-migration", { action: "thaw", value: 0 })).json(), true);
+  await delay(500); // Let the rearmed no-op migration settle before reseeding.
   await query("DELETE FROM report_jobs WHERE id LIKE 'fixture-%'");
   await query("DELETE FROM report_latest");
   await query("DELETE FROM report_snapshots");
