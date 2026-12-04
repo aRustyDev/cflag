@@ -1,4 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
+import { productionReleaseHeld } from "../../packages/release-hold";
 import type { Capture } from "../api";
 import { scopeName } from "../names";
 import { evaluate, eventId, exposure, outcome, type Decision, type RunConfig } from "../../packages/sdk";
@@ -15,26 +16,31 @@ interface RecoveryTestEnv { CFLAG_TEST_FAULTS: boolean; CFLAG_RECOVERY_TEST_GATE
 export class FixtureOperations extends DurableObject {
   constructor(ctx: DurableObjectState, env: Cloudflare.Env) {
     super(ctx, env);
-    if ((env as RecoveryTestEnv).CFLAG_RECOVERY_TEST_GATE) return;
-    this.initializeStorage();
+    if (productionReleaseHeld(env as RecoveryTestEnv) || (env as RecoveryTestEnv).CFLAG_RECOVERY_TEST_GATE) return;
+    this.#initializeStorage();
   }
-  private initializeStorage(): void {
+  #assertReleaseOpen(): void {
+    if (productionReleaseHeld(this.env as RecoveryTestEnv)) throw new Error("Production release hold");
+  }
+  #initializeStorage(): void {
     const ctx = this.ctx;
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS operations (id TEXT PRIMARY KEY, digest TEXT NOT NULL, record TEXT NOT NULL, effect INTEGER NOT NULL DEFAULT 0)");
   }
   async testInitializeRecoveryFixture(): Promise<boolean> {
+    this.#assertReleaseOpen();
     const env = this.env as RecoveryTestEnv;
     if (!env.CFLAG_TEST_FAULTS || !env.CFLAG_RECOVERY_TEST_GATE || env.CFLAG_ENVIRONMENT !== "local" || !env.RECOVERY_GATE) throw new Error("Recovery test unavailable");
     const gate = env.RECOVERY_GATE.getByName("recovery/" + scopeName(env.CFLAG_PROJECT, env.CFLAG_ENVIRONMENT));
     const result = await withAdmission(gate, "control", async () => {
-      this.initializeStorage();
+      this.#initializeStorage();
       await this.ctx.storage.sync();
       return true;
     }, known => known);
     return result.admitted;
   }
-  async get(id: string) { return this.ctx.storage.sql.exec<{ digest: string; record: string; effect: number }>("SELECT digest, record, effect FROM operations WHERE id = ?", id).toArray()[0] ?? null; }
+  async get(id: string) { this.#assertReleaseOpen(); return this.ctx.storage.sql.exec<{ digest: string; record: string; effect: number }>("SELECT digest, record, effect FROM operations WHERE id = ?", id).toArray()[0] ?? null; }
   async reserve(id: string, digest: string, record: string) {
+    this.#assertReleaseOpen();
     return this.ctx.storage.transactionSync(() => {
       const old = this.ctx.storage.sql.exec<{ digest: string; record: string; effect: number }>("SELECT digest, record, effect FROM operations WHERE id = ?", id).toArray()[0];
       if (old) return old.digest === digest ? old : null;
@@ -42,8 +48,9 @@ export class FixtureOperations extends DurableObject {
       return { digest, record, effect: 0 };
     });
   }
-  async complete(id: string) { this.ctx.storage.sql.exec("UPDATE operations SET effect = 1 WHERE id = ? AND effect = 0", id); }
+  async complete(id: string) { this.#assertReleaseOpen(); this.ctx.storage.sql.exec("UPDATE operations SET effect = 1 WHERE id = ? AND effect = 0", id); }
   async skipCapture(id: string, status: CaptureSkip) {
+    this.#assertReleaseOpen();
     return this.ctx.storage.transactionSync(() => {
       const { record } = this.ctx.storage.sql.exec<{ record: string }>("SELECT record FROM operations WHERE id = ?", id).one();
       const saved = JSON.parse(record) as ConversionRecord;

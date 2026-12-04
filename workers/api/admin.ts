@@ -5,7 +5,8 @@ import { publish, definition, digest } from "./publish";
 import { control } from "./control";
 import type { LifecycleAction } from "./facts";
 import type { ReportRunner } from "../report";
-import { scopedCatalogName } from "../names";
+import { scopedCatalogName, scopeName } from "../names";
+import type { RecoveryAdmission } from "../recovery/admission";
 
 export interface AdminEnv {
   CATALOG: DurableObjectNamespace<ExperimentCatalog>;
@@ -24,6 +25,8 @@ export interface AdminEnv {
   REPORT_RUNNER: Service<ReportRunner>;
   CFLAG_TEST_FAULTS: boolean;
   CFLAG_TEST_JWKS: JSONWebKeySet | null;
+  CFLAG_RECOVERY_TEST_GATE?: boolean;
+  RECOVERY_GATE?: DurableObjectNamespace<RecoveryAdmission>;
 }
 
 interface DraftInput {
@@ -231,7 +234,16 @@ export async function handleAdmin(request: Request, env: AdminEnv, ctx: Executio
     const result = await catalog.submitReport(reportMatch[1], actor, key);
     if (!result.job) return reply({ error: result.status === 403 ? "forbidden" : result.status === 404 ? "not_found" : "conflict" }, result.status);
     if (!(env.CFLAG_TEST_FAULTS && request.headers.get("X-Cflag-Test-Fault") === "lost-kickoff")) {
-      ctx.waitUntil(env.REPORT_RUNNER.run(result.job.jobId).catch(() => console.log(JSON.stringify({ event: "report_dispatch_failed" }))));
+      if (env.CFLAG_RECOVERY_TEST_GATE && env.CFLAG_TEST_FAULTS && env.CFLAG_ENVIRONMENT === "local") {
+        if (!env.RECOVERY_GATE) throw new Error("Recovery admission unavailable");
+        const gate = env.RECOVERY_GATE.getByName("recovery/" + scopeName(env.CFLAG_PROJECT, env.CFLAG_ENVIRONMENT));
+        const reservation = await gate.begin("report", { type: "report-job", jobId: result.job.jobId });
+        if (reservation && request.headers.get("X-Cflag-Test-Fault") !== "recovery-lost-report-dispatch") {
+          ctx.waitUntil(env.REPORT_RUNNER.runReserved(result.job.jobId, reservation.id, reservation.generation).catch(() => console.log(JSON.stringify({ event: "report_dispatch_failed" }))));
+        }
+      } else {
+        ctx.waitUntil(env.REPORT_RUNNER.run(result.job.jobId).catch(() => console.log(JSON.stringify({ event: "report_dispatch_failed" }))));
+      }
     }
     return reply({ jobId: result.job.jobId, statusUrl: `/v1/report-jobs/${result.job.jobId}` }, 202);
   }

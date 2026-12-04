@@ -60,6 +60,13 @@ async function admitted(env: Env, work: (lease?: AdmissionLease, gate?: DurableO
 }
 
 export class ReportRunner extends WorkerEntrypoint<Env> {
+  async runReserved(jobId: string, id: string, generation: number): Promise<void> {
+    if (!this.env.CFLAG_TEST_FAULTS || !this.env.CFLAG_RECOVERY_TEST_GATE || this.env.CFLAG_ENVIRONMENT !== "local" || !this.env.RECOVERY_GATE) throw new Error("Recovery test unavailable");
+    const gate = this.env.RECOVERY_GATE.getByName("recovery/" + scopeName(this.env.CFLAG_PROJECT, this.env.CFLAG_ENVIRONMENT));
+    if (!await gate.testClaimReservedReport(id, generation, jobId)) throw new Error("Recovery report reservation unavailable");
+    if (!await runJob(this.env, jobId)) throw new Error("Recovery report result uncertain");
+    if (!await gate.finish(id)) throw new Error("Recovery report reservation was not released");
+  }
   async run(jobId: string): Promise<void> {
     if (productionReleaseHeld(this.env)) throw new Error("Production release hold");
     const context = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(jobId) ? { type: "report-job" as const, jobId } : undefined;

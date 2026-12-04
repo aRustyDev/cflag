@@ -46,6 +46,7 @@ export class RecoveryAdmission extends DurableObject {
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS recovery_hold_start (id INTEGER PRIMARY KEY CHECK(id = 1), generation INTEGER NOT NULL, started_at_ms INTEGER NOT NULL)");
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS recovery_operations (id TEXT PRIMARY KEY, kind TEXT NOT NULL)");
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS recovery_operation_details (id TEXT PRIMARY KEY, generation INTEGER NOT NULL, started_at_ms INTEGER NOT NULL, context TEXT)");
+    ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS recovery_test_report_claims (id TEXT PRIMARY KEY)");
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS recovery_catalog_deferred (id INTEGER PRIMARY KEY CHECK(id = 1), revision INTEGER NOT NULL)");
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS recovery_catalog_alarm_clock (id INTEGER PRIMARY KEY CHECK(id = 1), revision INTEGER NOT NULL)");
     ctx.storage.sql.exec("INSERT OR IGNORE INTO recovery_catalog_alarm_clock(id, revision) SELECT 1, COALESCE(MAX(revision), 0) FROM recovery_catalog_deferred");
@@ -285,11 +286,27 @@ export class RecoveryAdmission extends DurableObject {
     return updated;
   }
 
+  /** Test-only one-use claim of a report reservation made before dispatch. */
+  async testClaimReservedReport(id: string, generation: number, jobId: string): Promise<boolean> {
+    if (!(this.env as { CFLAG_RECOVERY_TEST_CONTROLS?: boolean }).CFLAG_RECOVERY_TEST_CONTROLS || !uuid.test(id) || !uuid.test(jobId) || !Number.isSafeInteger(generation) || generation < 0) return false;
+    const result = this.ctx.storage.transactionSync(() => {
+      const row = this.ctx.storage.sql.exec<{ generation: number; context: string | null }>("SELECT d.generation, d.context FROM recovery_operation_details d JOIN recovery_operations o ON o.id = d.id WHERE o.id = ? AND o.kind = 'report'", id).toArray()[0];
+      if (!row?.context || row.generation !== generation) return false;
+      const context: unknown = JSON.parse(row.context);
+      if (!validContext("report", context) || context.type !== "report-job" || context.jobId !== jobId) return false;
+      const current = this.statusSync();
+      if (!((current.state === "open" && current.generation === generation) || (current.state === "draining" && current.generation === generation + 1))) return false;
+      return !!this.ctx.storage.sql.exec("INSERT OR IGNORE INTO recovery_test_report_claims(id) VALUES (?)", id).rowsWritten;
+    });
+    await this.ctx.storage.sync(); return result;
+  }
+
   async finish(id: string): Promise<boolean> {
     const result = this.ctx.storage.transactionSync(() => {
       const deleted = this.ctx.storage.sql.exec("DELETE FROM recovery_operations WHERE id = ?", id).rowsWritten;
       if (!deleted) return false;
       this.ctx.storage.sql.exec("DELETE FROM recovery_operation_details WHERE id = ?", id);
+      this.ctx.storage.sql.exec("DELETE FROM recovery_test_report_claims WHERE id = ?", id);
       const current = this.statusSync();
       if (current.state === "draining" && current.active === 0) {
         this.ctx.storage.sql.exec("UPDATE recovery_admission SET state = 'held' WHERE id = 1");
