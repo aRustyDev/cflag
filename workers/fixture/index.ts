@@ -75,6 +75,8 @@ export default {
       if (body.action === "open") return Response.json(await gate.open(body.generation ?? -1));
       if (body.action === "begin") return Response.json(await gate.begin("capture", body.context));
       if (body.action === "finish" && typeof body.id === "string") return Response.json(await gate.finish(body.id));
+      if (body.action === "test-claim-report" && typeof body.id === "string" && typeof body.generation === "number" && typeof body.jobId === "string") return Response.json(await gate.testClaimReservedReport(body.id, body.generation, body.jobId));
+      if (body.action === "test-complete-report" && typeof body.id === "string" && typeof body.generation === "number" && typeof body.jobId === "string") return Response.json(await gate.testCompleteReservedReport(body.id, body.generation, body.jobId));
       if (body.action === "select-job" && typeof body.id === "string" && typeof body.jobId === "string") return Response.json(await gate.selectScheduledJob(body.id, body.jobId));
       if (body.action === "outstanding") return Response.json(await gate.outstanding(body.after, body.limit));
       if (body.action === "capture-evidence") return Response.json(await gate.captureEvidence(body.afterEvidence, body.limit));
@@ -105,6 +107,12 @@ export default {
     }
     if (env.CFLAG_TEST_FAULTS && env.CFLAG_RECOVERY_TEST_GATE && env.CFLAG_ENVIRONMENT === "local" && url.pathname === "/__poc/recovery-catalog-initialize" && request.method === "POST") {
       return Response.json(await env.CFLAG_CAPTURE.testInitializeRecoveryCatalog());
+    }
+    if (env.CFLAG_TEST_FAULTS && env.CFLAG_RECOVERY_TEST_GATE && env.CFLAG_ENVIRONMENT === "local" && url.pathname === "/__poc/recovery-facts-watermark" && request.method === "POST") {
+      const body = await request.json() as { runId?: unknown; final?: unknown; fault?: unknown };
+      if (typeof body.runId !== "string" || typeof body.final !== "boolean" || (body.fault !== undefined && body.fault !== "delay-after-admission" && body.fault !== "fail-after-sync")) return new Response("Invalid request", { status: 400 });
+      try { return Response.json(await env.CFLAG_CAPTURE.testRecoveryWatermark(body.runId, body.final, body.fault)); }
+      catch { return new Response("Watermark unavailable", { status: 503 }); }
     }
     if (env.CFLAG_TEST_FAULTS && env.CFLAG_RECOVERY_TEST_GATE && env.CFLAG_ENVIRONMENT === "local" && url.pathname === "/__poc/recovery-facts-initialize" && request.method === "POST") {
       const body = await request.json() as { runId?: unknown };

@@ -68,7 +68,7 @@ export class ReportRunner extends WorkerEntrypoint<Env> {
     const gate = this.env.RECOVERY_GATE.getByName("recovery/" + scopeName(this.env.CFLAG_PROJECT, this.env.CFLAG_ENVIRONMENT));
     if (!await gate.testClaimReservedReport(id, generation, jobId)) throw new Error("Recovery report reservation unavailable");
     if (!await runJob(this.env, jobId, true)) throw new Error("Recovery report result uncertain");
-    if (!await gate.finish(id)) throw new Error("Recovery report reservation was not released");
+    if (!await gate.testCompleteReservedReport(id, generation, jobId)) throw new Error("Recovery report reservation was not released");
   }
   async run(jobId: string): Promise<void> {
     if (productionReleaseHeld(this.env)) throw new Error("Production release hold");

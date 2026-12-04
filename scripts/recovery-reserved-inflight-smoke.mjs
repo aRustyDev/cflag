@@ -21,6 +21,10 @@ function fixture({ claimReport, aggregate, updateReport }) {
       claimed = true; return true;
     },
     async finish(id) { assert.equal(id, leaseId); finishes++; return true; },
+    async testCompleteReservedReport(id, gen, job) {
+      assert.equal(id, leaseId); assert.equal(gen, generation); assert.equal(job, jobId);
+      finishes++; return true;
+    },
   };
   const env = {
     CFLAG_TEST_FAULTS: true, CFLAG_RECOVERY_TEST_GATE: true,
@@ -86,5 +90,17 @@ const job = { runId: "synthetic", leaseToken: "token", watermark: 1, asOfMs: 1, 
   assert.equal(f.finishes(), 0);
   await assert.rejects(f.runner.runReserved(jobId, leaseId, generation), /reservation unavailable/);
   assert.equal(f.finishes(), 0);
+}
+
+// Losing the coordinator's acknowledgement after settlement still propagates
+// uncertainty to the caller. A repeated dispatch cannot claim that lease again.
+{
+  const f = fixture({ claimReport: async () => job, aggregate: async () => ({ schemaVersion: 1 }), updateReport: async () => true });
+  let completionAttempts = 0;
+  f.gate.testCompleteReservedReport = async () => { completionAttempts++; throw new Error("lost coordinator acknowledgement"); };
+  await assert.rejects(f.runner.runReserved(jobId, leaseId, generation), /lost coordinator acknowledgement/);
+  assert.equal(completionAttempts, 1);
+  await assert.rejects(f.runner.runReserved(jobId, leaseId, generation), /reservation unavailable/);
+  assert.equal(completionAttempts, 1);
 }
 console.log("PASS gated report invocations retain ambiguous, in-flight and lost-completion work (Node shim)");
