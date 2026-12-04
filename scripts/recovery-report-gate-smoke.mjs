@@ -81,9 +81,19 @@ try {
   assert.equal((await job(first.jobId)).state, "complete");
   assert.deepEqual(await gate("status"), { state: "open", generation: 1, active: 0 });
 
+  // A declined claim is ambiguous: it may also mean a different runner is
+  // still active. Its admission must survive a restart until resolved.
+  assert.equal((await report(first.jobId)).status, 503);
+  const declined = await gate("outstanding");
+  assert.equal(declined.operations.length, 1);
+  assert.deepEqual(declined.operations[0].context, { type: "report-job", jobId: first.jobId });
+  await stop(); await start();
+  assert.deepEqual(await gate("outstanding"), declined);
+  assert.equal(await gate("finish", { id: declined.operations[0].id }), true);
+
   const second = await submit(run.runId, "uncertain");
   await query("CREATE TRIGGER reject_recovery_snapshot BEFORE UPDATE ON report_jobs WHEN json_extract(NEW.record, '$.state') = 'complete' BEGIN SELECT RAISE(ABORT, 'synthetic failure'); END");
-  assert.equal((await report(second.jobId)).status, 200);
+  assert.equal((await report(second.jobId)).status, 503);
   const failed = await job(second.jobId);
   assert.equal(failed.state, "pending"); assert.equal(failed.error, "report_unavailable");
   const pending = await gate("outstanding");
@@ -113,7 +123,7 @@ try {
   await query("CREATE TRIGGER reject_recovery_snapshot BEFORE UPDATE ON report_jobs WHEN json_extract(NEW.record, '$.state') = 'complete' BEGIN SELECT RAISE(ABORT, 'synthetic scheduler failure'); END");
   const failedTick = await schedule();
   assert.equal(failedTick.status, 200, await failedTick.clone().text());
-  assert.equal((await failedTick.json()).result.outcome, "ok");
+  assert.notEqual((await failedTick.json()).result.outcome, "ok");
   assert.equal((await job(third.jobId)).error, "report_unavailable");
   assert.equal((await job(fourth.jobId)).attempts, 0);
   assert.deepEqual(await gate("hold"), { state: "draining", generation: 3, active: 1 });
@@ -133,6 +143,8 @@ try {
   await query("DELETE FROM report_snapshots");
   await query("DELETE FROM report_migrations");
   await query("UPDATE report_jobs SET record = json_remove(record, '$.snapshotId') WHERE json_extract(record, '$.state') = 'complete'");
+  // More than two batches of inert records force bounded reconciliation.
+  await query(`WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x + 1 FROM n WHERE x < 105) INSERT INTO report_jobs(id, dedupe_key, record) SELECT printf('fixture-%03d', x), NULL, '{"state":"pending"}' FROM n`);
   const armed = await post("/__poc/recovery-migration", { action: "arm", value: 1500 });
   assert.equal(armed.status, 200, await armed.clone().text()); assert.equal(await armed.json(), true);
   assert((await gate("deferred-catalog"))?.revision >= 1, "the alarm intent must exist before the alarm fires");
@@ -153,13 +165,40 @@ try {
   assert.equal(await gate("complete-catalog-recovery", { id: recovery.id, revision: recovery.revision }), false);
   assert.equal(await gate("open", { generation: 4 }), false);
   assert.equal(await gate("finish", { id: recovery.id }), true);
-  const resumed = await post("/__poc/recovery-migration", { action: "resume", value: 4 });
-  assert.equal(resumed.status, 200, await resumed.clone().text()); assert.equal(await resumed.json(), true);
+  const resume = async () => {
+    const response = await post("/__poc/recovery-migration", { action: "resume", value: 4 });
+    assert.equal(response.status, 200, await response.clone().text());
+    return response.json();
+  };
+  assert.equal(await resume(), false, "one batch cannot clear a larger migration");
+  assert.deepEqual(await gate("status"), { state: "held", generation: 4, active: 0 });
+  assert(await gate("deferred-catalog"), "the alarm intent must survive partial recovery");
+  assert.equal(await gate("open", { generation: 4 }), false);
+  assert.equal((await query("SELECT last_id FROM report_migration_progress")).length, 1);
+  await stop(); await start();
+  assert(await gate("deferred-catalog"), "the deferred intent must survive restart");
+  assert.equal((await query("SELECT last_id FROM report_migration_progress")).length, 1);
+  assert.equal(await gate("open", { generation: 4 }), false);
+  const interrupted = await post("/__poc/recovery-migration", { action: "resume-fail-after-batch", value: 4 });
+  assert.equal(interrupted.status, 500, "a lost batch result must not release its lease");
+  const interruptedOperations = await gate("outstanding");
+  assert.equal(interruptedOperations.operations.length, 1);
+  assert.deepEqual(interruptedOperations.operations[0].context, { type: "catalog-recovery" });
+  assert.deepEqual(await gate("status"), { state: "draining", generation: 4, active: 1 });
+  assert.equal(await gate("open", { generation: 4 }), false);
+  await stop(); await start();
+  assert.deepEqual(await gate("outstanding"), interruptedOperations);
+  assert(await gate("deferred-catalog"));
+  // Local synthetic resolution only, after the failed process was stopped.
+  assert.equal(await gate("finish", { id: interruptedOperations.operations[0].id }), true);
+  assert.equal(await gate("open", { generation: 4 }), false);
+  assert.equal(await resume(), true);
   assert.equal((await query("SELECT name FROM report_migrations")).length, 1);
   assert((await query("SELECT id FROM report_snapshots")).length > 0);
   assert.equal(await gate("deferred-catalog"), null);
   assert.deepEqual(await gate("status"), { state: "held", generation: 4, active: 0 });
   assert.equal(await gate("open", { generation: 4 }), true);
+  await query("DELETE FROM report_jobs WHERE id LIKE 'fixture-%'");
   await query("DELETE FROM report_latest");
   await query("DELETE FROM report_snapshots");
   await query("DELETE FROM report_migrations");
