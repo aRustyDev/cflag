@@ -120,10 +120,31 @@ try {
   assert.equal((await post("/__poc/recovery-report-reserved", reservedInput)).status, 503, "completed dispatch cannot be claimed twice");
   assert.equal(await gate("open", { generation: 4 }), true);
   assert.equal((await post("/__poc/recovery-report-reserved", reservedInput)).status, 503, "late dispatch cannot execute after reopening");
+  // Simulate a claimed dispatch whose execution has not yet reported a result.
+  const raceResponse = await post(`/v1/runs/${firstRun.runId}/report-jobs`, {}, { "Cf-Access-Jwt-Assertion": token, "Idempotency-Key": "reserved-in-flight", "X-Cflag-Test-Fault": "recovery-lost-report-dispatch" });
+  assert.equal(raceResponse.status, 202, await raceResponse.clone().text());
+  const raceJob = await raceResponse.json();
+  const raceOperations = await gate("outstanding");
+  assert.equal(raceOperations.operations.length, 1);
+  const race = { id: raceOperations.operations[0].id, generation: raceOperations.operations[0].generation, jobId: raceJob.jobId };
+  assert.equal(await gate("test-complete-report", race), false, "unclaimed dispatch cannot report completion");
+  assert.equal(await gate("test-claim-report", race), true);
+  assert.equal(await gate("finish", { id: race.id }), false, "generic resolution cannot erase a claimed dispatch");
+  assert.deepEqual(await gate("hold"), { state: "draining", generation: 5, active: 1 });
+  await stop(); await start();
+  assert.equal(await gate("finish", { id: race.id }), false, "claimed dispatch stays protected across restart");
+  assert.equal(await gate("open", { generation: 5 }), false);
+  assert.equal(await gate("test-complete-report", { ...race, jobId: "00000000-0000-4000-8000-000000000000" }), false);
+  assert.equal(await gate("test-complete-report", { ...race, generation: race.generation + 1 }), false);
+  // Synthetic runner assertion, not independent proof of settlement.
+  assert.equal(await gate("test-complete-report", race), true);
+  assert.equal(await gate("test-complete-report", race), false);
+  assert.deepEqual(await gate("status"), { state: "held", generation: 5, active: 0 });
+  assert.equal(await gate("open", { generation: 5 }), true);
   const invalid = await create({}, "invalid");
   assert.equal(invalid.status, 400);
   const uncertain = await gate("outstanding");
   assert.equal(uncertain.operations.length, 1); assert.equal(uncertain.operations[0].kind, "control");
-  assert.deepEqual(await gate("hold"), { state: "draining", generation: 5, active: 1 });
+  assert.deepEqual(await gate("hold"), { state: "draining", generation: 6, active: 1 });
   console.log("PASS local admin hold blocks requests and preserves uncertain control work across restart");
 } finally { await stop(); await rm(root, { recursive: true, force: true }); }

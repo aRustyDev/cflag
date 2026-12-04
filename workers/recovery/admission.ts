@@ -23,6 +23,7 @@ function validContext(kind: AdmissionKind, context: unknown): context is Admissi
     });
   }
   if (kind === "report" && value.type === "report-job") return keys.length === 2 && typeof value.jobId === "string" && uuid.test(value.jobId);
+  if (kind === "report" && value.type === "facts-watermark") return keys.length === 3 && keys.every(key => ["type", "objectId", "final"].includes(key)) && typeof value.objectId === "string" && /^[0-9a-f]{64}$/.test(value.objectId) && typeof value.final === "boolean";
   if (kind === "report" && value.type === "report-schedule") return (keys.length === 2 || (keys.length === 3 && typeof value.jobId === "string" && uuid.test(value.jobId))) && Number.isSafeInteger(value.scheduledAtMs) && (value.scheduledAtMs as number) >= 0 && keys.every(key => ["type", "scheduledAtMs", "jobId"].includes(key));
   if (kind === "control" && (value.type === "catalog-alarm" || value.type === "catalog-recovery")) return keys.length === 1;
   return false;
@@ -304,9 +305,30 @@ export class RecoveryAdmission extends DurableObject {
     await this.ctx.storage.sync(); return result;
   }
 
+  /** Local-only runner assertion; it does not independently prove settlement. */
+  async testCompleteReservedReport(id: string, generation: number, jobId: string): Promise<boolean> {
+    if ((this.env as { CFLAG_RECOVERY_TEST_CONTROLS?: boolean }).CFLAG_RECOVERY_TEST_CONTROLS !== true || !uuid.test(id) || !uuid.test(jobId) || !Number.isSafeInteger(generation) || generation < 0) return false;
+    const result = this.ctx.storage.transactionSync(() => {
+      const row = this.ctx.storage.sql.exec<{ generation: number; context: string | null }>("SELECT d.generation, d.context FROM recovery_operation_details d JOIN recovery_operations o ON o.id = d.id JOIN recovery_test_report_claims c ON c.id = o.id WHERE o.id = ? AND o.kind = 'report'", id).toArray()[0];
+      if (!row?.context || row.generation !== generation) return false;
+      const context: unknown = JSON.parse(row.context);
+      if (!validContext("report", context) || context.type !== "report-job" || context.jobId !== jobId) return false;
+      this.ctx.storage.sql.exec("DELETE FROM recovery_test_report_claims WHERE id = ?", id);
+      this.ctx.storage.sql.exec("DELETE FROM recovery_operations WHERE id = ?", id);
+      this.ctx.storage.sql.exec("DELETE FROM recovery_operation_details WHERE id = ?", id);
+      const current = this.statusSync();
+      if (current.state === "draining" && current.active === 0) this.ctx.storage.sql.exec("UPDATE recovery_admission SET state = 'held' WHERE id = 1");
+      return true;
+    });
+    await this.ctx.storage.sync(); return result;
+  }
+
   async finish(id: string): Promise<boolean> {
     if ((this.env as { CFLAG_RECOVERY_TEST_CONTROLS?: boolean }).CFLAG_RECOVERY_TEST_CONTROLS !== true) return false;
     const result = this.ctx.storage.transactionSync(() => {
+      // A claimed dispatch may still be executing. A generic resolution must
+      // not race the runner and erase its reservation.
+      if (this.ctx.storage.sql.exec("SELECT id FROM recovery_test_report_claims WHERE id = ?", id).toArray().length) return false;
       const deleted = this.ctx.storage.sql.exec("DELETE FROM recovery_operations WHERE id = ?", id).rowsWritten;
       if (!deleted) return false;
       this.ctx.storage.sql.exec("DELETE FROM recovery_operation_details WHERE id = ?", id);

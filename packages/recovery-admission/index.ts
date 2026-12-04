@@ -4,6 +4,7 @@ export type CaptureFingerprint = { eventRef: string; factDigest: string };
 export type AdmissionContext =
   | { type: "capture"; runId: string; producerId: string; events?: CaptureFingerprint[] }
   | { type: "report-job"; jobId: string }
+  | { type: "facts-watermark"; objectId: string; final: boolean }
   | { type: "report-schedule"; scheduledAtMs: number; jobId?: string }
   | { type: "catalog-alarm" | "catalog-recovery" };
 

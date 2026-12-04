@@ -13,5 +13,6 @@ for (const value of [undefined, false, null, "true", 1]) {
   assert.equal(await gate.completeCatalogRecovery(id, 1), false);
   assert.equal(await gate.testRecordCatalogAlarmIntent(id), null);
   assert.equal(await gate.testClaimReservedReport(id, 0, id), false);
+  assert.equal(await gate.testCompleteReservedReport(id, 0, id), false);
 }
 console.log("PASS missing, false and malformed controls cannot reopen or release recovery work (Node shim)");
