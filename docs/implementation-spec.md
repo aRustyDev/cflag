@@ -41,7 +41,7 @@ Flag and experiment authoring UI, arbitrary targeting, manual approvals and roll
 
 The regular application Worker has access to the capture entrypoint only. Capture derives project, environment, and producer from deployment configuration and scopes every write to an initialized run. Use deterministic DO names such as `catalog/<project>/<environment>` and `facts/<project>/<environment>/<runId>`. Keep the report Worker without public routes, Workers.dev, or preview URLs. Protect admin HTTPS with Cloudflare Access and validate the JWT signature, issuer, audience, and expiry in the Worker. The Access identity is the audit actor. Return `Cache-Control: no-store` on admin responses. [Named RPC entrypoints](https://developers.cloudflare.com/workers/runtime-apis/bindings/service-bindings/rpc/) · [Access JWT validation](https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/authorization-cookie/validating-json/)
 
-Use TypeScript and the `cf` CLI with programmatic configuration. Declare the two DO classes with `exports.durableObject({ storage: "sqlite" })`. Reserve stable deployed Worker and DO class names. Suggested ownership is `workers/api/`, `workers/report/`, and `packages/sdk/`. Implement the Experiment Operator and Flag Operator as modules inside `cflag-api`. The report Worker owns the query runner and uses a pure TypeScript statistics module. Keep shared wire schemas and the numerical input contract independent of Worker bindings. [Cloudflare programmatic configuration](https://developers.cloudflare.com/cf/projects/cloudflare-config/)
+Use TypeScript and the `cf` CLI with programmatic configuration. Declare the two DO classes with `exports.durableObject({ storage: "sqlite" })`. Reserve stable deployed Worker and DO class names. Suggested ownership is `workers/api/`, `workers/report/`, and `packages/sdk/`. Implement the Experiment Operator and Flag Operator as modules inside `cflag-api`. The report Worker orchestrates the query; Catalog calls the pure TypeScript statistics module during snapshot settlement. A future transfer of computation requires an owned compatibility and migration decision. Keep shared wire schemas and the numerical input contract independent of Worker bindings. [Cloudflare programmatic configuration](https://developers.cloudflare.com/cf/projects/cloudflare-config/)
 
 ~~~mermaid
 sequenceDiagram
@@ -56,13 +56,16 @@ sequenceDiagram
     Admin->>API: Publish immutable run
     API->>Cat: Persist publish intent and audit
     API->>Facts: Initialize run contract
+    API->>Cat: Mark ledger initialized with lease token
     API->>FS: Publish rules and verify definition
     API->>Cat: Confirm observed digest
     App->>FS: Evaluate with stable targetingKey
     App->>API: Append exposure via Capture RPC
+    API->>Cat: Check confirmed and initialized managed run
     API->>Facts: Commit exposure
     API-->>App: Acknowledge durable acceptance
     App->>API: Append conversion via Capture RPC
+    API->>Cat: Check confirmed and initialized managed run
     API->>Facts: Commit conversion
     alt On demand
         Admin->>API: Request report refresh
@@ -71,9 +74,18 @@ sequenceDiagram
     else Cron
         Job->>Cat: Submit due jobs and pick up retries
     end
-    Job->>Cat: Claim job and pin inputs
-    Job->>Facts: Read aggregates at frozen watermark
-    Job->>Cat: Persist snapshot and complete job
+    Job->>Cat: Claim job (phase and cutoff fixed at submission)
+    alt Watermark already pinned
+        Job->>Job: Reuse pinned watermark
+    else Watermark missing
+        Job->>Facts: Obtain watermark
+        Job->>Cat: Persist watermark with lease token
+        Cat-->>Job: Accepted or rejected
+        Note over Job: Stop before aggregate if rejected
+    end
+    Job->>Facts: Read aggregate at pinned cutoff and watermark
+    Job->>Cat: Submit aggregate with token
+    Cat->>Cat: Compute statistics and atomically settle snapshot, job and latest
 ~~~
 
 ## Admin API and run contract
@@ -95,7 +107,7 @@ Validate positive windows and ordered boundaries. Derive `outcomesEndAtMs = ends
 
 1. Reserve a unique managed `flagKey` per run in the configured Flagship app. Store an immutable publish intent with the expected draft revision, the target flag, and a digest of the compiled definition. Initialize `ExperimentFacts` idempotently with the same run contract before any flag write.
 2. Publish a JSON object flag with variants `control`, `treatment`, and `excluded`. Each value carries `{ schemaVersion, runId, policyRevision, arm, startsAtMs, endsAtMs }`. Set `excluded` as the default and map it to the baseline behavior. Use priority 1 for `control` at `coveragePct / 2`, priority 2 for `treatment` at `coveragePct`, and the same `targetingKey` rollout attribute on both rules. Keep policy revision and permitted arms immutable after publication.
-3. Use the Flagship management API to create the flag. Check existing state before a create or retry. On a create conflict or lost response, read the Flagship definition and compare a digest of its key, enablement, default, variants, and ordered rules. Reuse a same-digest definition and report a conflict for a divergent one. Keep desired and confirmed digests in the catalog. A keyed publish lease serializes concurrent retries. Only its current fencing token can confirm or record a conflict in the catalog. A later retry repeats the live read-back if the first attempt lost its lease after the external write. Require confirmed publication at least 60 seconds before the configured start for the normal launch path. If confirmation arrives after that boundary, mark a launch warning for operator review and keep the original timing in all reports.
+3. Use the Flagship management API to create the flag. Check existing state before a create or retry. On a create conflict or lost response, read the Flagship definition and compare a digest of its key, enablement, default, variants, and ordered rules. Reuse a same-digest definition and report a conflict for a divergent one. Keep desired and confirmed digests in the catalog. A keyed publish lease serializes concurrent retries. Only its current fencing token can confirm or record a conflict in the catalog. A later retry repeats the live read-back if the first attempt lost its lease after the external write. Require confirmed publication at least 60 seconds before the configured start for the normal launch path. Mark a launch warning exactly when `confirmedAtMs > startsAtMs - 60000`; equality does not warn. Keep the original timing in all reports.
 4. Configure the application with the draft's expected flag key, run ID, policy revision, and enrollment boundaries before publication. The SDK calls `FLAGS.getObjectDetails(flagKey, excludedFallback, { targetingKey })` at the experimental action. Enroll only on a successful `SPLIT` result, or `TARGETING_MATCH` for the treatment rule when coverage is 100%, whose schema version, run ID, policy revision, enrollment boundaries, returned variant, and embedded arm match that contract during `[startsAtMs, endsAtMs)`. Missing identity, evaluation errors, default or excluded values, stale or mismatched policies, and expired results follow the baseline path and increment operational counters by reason.
 5. For each enrolled action, build a stable exposure event ID from the application operation ID, run ID, and the exposure kind. Await durable capture at the shared entry point, immediately before variant-specific behavior. The reference integration returns a retryable `503` if it cannot acknowledge either arm's exposure. For a retry of the same application operation, reuse the original decision, event ID, and occurrence time. The application records a conversion from its actual successful server action using the original run and subject reference. Derive a separate outcome event ID from the conversion operation ID, run ID, and outcome kind, then reuse it on capture retries. A capture retry must leave the successful business operation idempotent. This exposure definition measures acknowledged enrollment immediately before entering the experimental experience. A lost acknowledgement may leave a stored enrollment, so log capture failures even when their commit status is unknown.
 
@@ -121,9 +133,9 @@ Record flag evaluation results and timings, exposure and outcome acknowledgement
 Cron and HTTP use the **same job runner and query implementation**. Configure `*/15 * * * *` and derive the UTC slot from `controller.scheduledTime`. From each confirmed run's enrollment start until finalization, Cron enqueues one interim refresh per run and slot. At or after finalization, Cron submits one job under the run's canonical final job key. An on-demand job derives its analysis time from the time the API records its request, and may produce either phase under the same timing rules. Dispatch its kickoff via `ctx.waitUntil()` after durable submission. Cron also picks up pending or expired jobs, including a manual refresh whose first dispatch was lost.
 
 1. Atomically claim the catalog job with an attempt number, an expiring lease, and a fencing token. Concurrent kicks can share a job record, and only the current token can advance it. Start with a two-minute lease. Retry transient failures at most three attempts total with backoff and leave a terminal failure visible. A fresh explicit request can run the report after an exhausted job.
-2. At submission, set `asOfMs = min(requestOrSlotTime, outcomesEndAtMs)` and choose final phase only when the request or slot time reaches `finalizeAtMs`. Before calculating, read the fact DO's largest committed sequence (zero for an empty run) and pin it with the current lease token. Retries reuse the recorded phase, cutoff, and watermark. Later facts become visible to a subsequent snapshot. For final analysis, the fact DO verifies its receipt gate is closed when answering the watermark request. Check that gate inside the capture transaction for new events so no later write can cross the final watermark.
-3. Invoke `ExperimentFacts.aggregate(asOfMs, maxSequence)`. A synchronous SQLite query selects facts with `seq <= maxSequence`, derives the first eligible exposure per subject ordered by `occurredAtMs, seq`, and joins outcomes. Return `BinaryAggregateV1` with assigned, mature, and converted counts for each arm and a count of distinct crossover subjects. Pass those aggregates and run thresholds to the pure TypeScript statistics module in the report Worker. Keep subject rows in the facts DO.
-4. Save a complete immutable snapshot, set the job to complete, and update the latest pointer in one catalog transaction. Prioritize final over interim, then higher cutoff, then higher watermark. A stale attempt or older result cannot advance the pointer. Bind `engineVersion` and the run policy revision into snapshot identity. Deduplicate snapshots with identical policy revision, engine version, phase, cutoff, and watermark. Interim and final snapshots can share a cutoff and watermark during the grace period.
+2. At submission, set `asOfMs = min(requestOrSlotTime, outcomesEndAtMs)` and choose final phase only when the request or slot time reaches `finalizeAtMs`. Before calculating, read the fact DO's largest committed sequence (zero for an empty run) and pin it with the current lease token; the Runner stops before querying the aggregate if the Catalog rejects that update. Retries reuse the recorded phase, cutoff, and watermark. Later facts become visible to a subsequent snapshot. For final analysis, the fact DO refuses a final watermark before `endsAtMs + attributionMs + deliveryGraceMs`; at or after that boundary it closes the receipt gate. New facts are rejected at equality while retained exact duplicates remain acknowledgeable. Check that gate inside the capture transaction for new events so no later write can cross the final watermark.
+3. Invoke `ExperimentFacts.aggregate(asOfMs, maxSequence)`. A synchronous SQLite query selects facts with `seq <= maxSequence`, derives the first eligible exposure per subject ordered by `occurredAtMs, seq`, and joins outcomes. Return `BinaryAggregateV1` with assigned, mature, and converted counts for each arm and a count of distinct crossover subjects. Runner submits that aggregate to Catalog with the current lease token. Catalog invokes the pure TypeScript statistics module using the run thresholds as part of snapshot settlement. Keep subject rows in the facts DO.
+4. Save a complete immutable snapshot, set the job to complete, and update the latest pointer in one catalog transaction. Prioritize final over interim, then higher cutoff, then higher watermark, then higher ordered engine version. A stale attempt or older result cannot advance the pointer. Bind `engineVersion` and the run policy revision into snapshot identity. Deduplicate snapshots with identical policy revision, engine version, phase, cutoff, and watermark. An interim snapshot during grace and a final snapshot after the gate closes can share a cutoff and watermark.
 
 Run a bounded number of jobs per Cron invocation and keep a short, tested budget for the immediate HTTP kickoff. A time-budget failure stays visible and follows the same retry policy. Benchmark the acceptance workload before increasing the experiment size. [Cron Triggers](https://developers.cloudflare.com/workers/configuration/cron-triggers/) · [Worker execution context](https://developers.cloudflare.com/workers/runtime-apis/context/#waituntil)
 

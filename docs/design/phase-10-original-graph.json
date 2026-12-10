@@ -1,0 +1,172 @@
+{
+  "baseline": "a2b4c7b967d00bb9de92119791387d4272e865f96416660c9b1f293a7316d696",
+  "tasks": [
+    {
+      "id": "W-001",
+      "prerequisites": []
+    },
+    {
+      "id": "W-002",
+      "prerequisites": [
+        "W-001"
+      ]
+    },
+    {
+      "id": "W-003",
+      "prerequisites": [
+        "W-001"
+      ]
+    },
+    {
+      "id": "W-004",
+      "prerequisites": [
+        "W-001"
+      ]
+    },
+    {
+      "id": "W-005",
+      "prerequisites": [
+        "W-002",
+        "W-004",
+        "W-006"
+      ]
+    },
+    {
+      "id": "W-006",
+      "prerequisites": [
+        "W-003",
+        "W-004"
+      ]
+    },
+    {
+      "id": "W-007",
+      "prerequisites": [
+        "W-002",
+        "W-005",
+        "W-006"
+      ]
+    },
+    {
+      "id": "W-008",
+      "prerequisites": [
+        "W-004",
+        "W-005"
+      ]
+    },
+    {
+      "id": "W-009",
+      "prerequisites": [
+        "W-006"
+      ]
+    },
+    {
+      "id": "W-010",
+      "prerequisites": [
+        "W-008",
+        "W-009"
+      ]
+    },
+    {
+      "id": "W-011",
+      "prerequisites": [
+        "W-007",
+        "W-010"
+      ]
+    },
+    {
+      "id": "W-012",
+      "prerequisites": [
+        "W-004",
+        "W-006",
+        "W-010"
+      ]
+    },
+    {
+      "id": "W-013",
+      "prerequisites": [
+        "W-009"
+      ]
+    },
+    {
+      "id": "W-014",
+      "prerequisites": [
+        "W-006",
+        "W-010",
+        "W-013"
+      ]
+    },
+    {
+      "id": "W-015",
+      "prerequisites": [
+        "W-011",
+        "W-012",
+        "W-013",
+        "W-014"
+      ]
+    },
+    {
+      "id": "W-016",
+      "prerequisites": [
+        "W-015"
+      ]
+    },
+    {
+      "id": "W-017",
+      "prerequisites": [
+        "W-015",
+        "W-016"
+      ]
+    },
+    {
+      "id": "W-018",
+      "prerequisites": [
+        "W-017"
+      ]
+    },
+    {
+      "id": "W-019",
+      "prerequisites": [
+        "W-005",
+        "W-018"
+      ]
+    },
+    {
+      "id": "W-020",
+      "prerequisites": [
+        "W-017",
+        "W-019"
+      ]
+    },
+    {
+      "id": "W-021",
+      "prerequisites": [
+        "W-017",
+        "W-019"
+      ]
+    },
+    {
+      "id": "W-022",
+      "prerequisites": [
+        "W-017",
+        "W-021"
+      ]
+    },
+    {
+      "id": "W-023",
+      "prerequisites": [
+        "W-018",
+        "W-019",
+        "W-020",
+        "W-021",
+        "W-022"
+      ]
+    },
+    {
+      "id": "W-024",
+      "prerequisites": [
+        "W-016",
+        "W-023"
+      ]
+    }
+  ]
+}

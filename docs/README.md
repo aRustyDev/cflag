@@ -4,32 +4,35 @@ Design notes for a Flagship-compatible, local-first experiment system on Workers
 
 ## Decisions
 
-- **Delivery** uses Flagship's native binding for fixed A/B/n. A private controller owns experiment revisions, approval, rollout state, and publication through Flagship's management API.
+- **Delivery** uses Flagship's native binding for the fixed two-arm slice. The API orchestrates publication through Flagship's management API; Catalog owns intent and fenced confirmation. Broader A/B/n and lifecycle controls are future design.
 - **Application data** lives in SQLite in one Durable Object per project and environment. It holds the experiment catalog and publishes, including the desired revision of each run. Authentication comes from the HTTP entry point's identity provider.
 - **Experiment facts** live in one SQLite Durable Object per experiment run initially. Raw exposures and outcomes remain available for diagnostics and reanalysis. First exposure and metric inputs are derived views or tables.
-- **Analytics and inference** run in a separate job Worker. A single job contract accepts scheduled and on-demand runs. Read APIs serve completed snapshots. The statistics implementation receives typed aggregates from the runner.
+- **Analytics and inference:** Facts computes SQLite aggregates, the private job Worker orchestrates scheduled and on-demand jobs, and Catalog computes statistics and atomically settles the snapshot, job and latest pointer. Read APIs serve completed snapshots.
 - **Shared SQL** is an optional adapter. Start with run-local SQLite. Add a shared store when the product needs recurring joins across experiments, reusable customer history, or scans that exceed the ingestion budget.
 - **Operations telemetry** can use Workers logs, traces, and Analytics Engine. Keep experiment records on an acknowledged, deduplicated path.
 
 ~~~mermaid
 flowchart LR
     U[Admin client] --> HTTP[Public HTTPS API]
-    HTTP --> OP[Private control RPC]
-    OP --> CAT[Project catalog DO]
-    OP -->|Publish| FS[Flagship management API]
+    HTTP --> CAT[Project catalog DO]
+    HTTP -->|Publish and read back| FS[Flagship management API]
     FS -->|Propagated rules| FW[Application Worker]
-    FW -->|Batched events| ED[Experiment DO]
+    FW -->|Private producer binding| CAP[Capture entrypoint]
+    CAP -->|Confirmed managed run| CAT
+    CAP -->|Atomic append| ED[Experiment Facts DO]
     HTTP -->|Request refresh| JOB[Private analysis Worker]
     CRON[Cron] --> JOB
-    JOB -->|Read facts| ED
+    JOB -->|Read aggregate| ED
     ED -. Optional export .-> WH[Shared SQL store]
     JOB -. Optional queries .-> WH
-    JOB --> ST[Statistics engine]
-    ST --> SNAP[Versioned result snapshot]
-    HTTP -->|Read completed results| SNAP
+    JOB -->|Aggregate and lease token| CAT
+    CAT -->|Compute and settle| SNAP[Versioned result snapshot]
+    HTTP -->|Read latest| CAT
 ~~~
 
 ## Design notes
+
+The [initial architecture and seam inventory](design/initial-seams.md) records current authority, evidence scope, the independent slice, and open integration gates. The [decision register](design/phase-12-adr-register.md) records scoped dispositions and unresolved approvals.
 
 | Note | Scope |
 |---|---|

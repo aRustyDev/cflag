@@ -10,9 +10,9 @@ See the [publication flow](../../workers/experiment-controller.md#publication-an
 
 ## Reporting and reads
 
-1. Cron and on-demand requests submit durable jobs into the catalog. The runner claims a job and pins the input cutoff and fact watermark.
-2. The fact DO resolves attribution at that watermark and returns typed aggregates. The statistics engine computes results and checks from those inputs.
-3. The catalog stores the completed snapshot and advances the latest pointer if the result is still current. The authenticated API reads completed snapshots. Optional caches use the versioned keys described in the [schema contract](schemas.md).
+1. Cron and on-demand requests submit durable jobs into the catalog. Catalog fixes phase and cutoff at submission. Runner claims a lease and reuses a pinned watermark or obtains and persists a missing Facts watermark under the token; a rejected update stops the attempt.
+2. The fact DO resolves attribution at that watermark and returns typed aggregates. Runner submits the aggregate under its lease token; Catalog computes results and checks.
+3. The catalog atomically settles the snapshot, job and latest pointer if the lease and result remain valid. The authenticated API reads completed snapshots. Optional caches use the versioned keys described in the [schema contract](schemas.md).
 
 See the [report runner](../../workers/query-runner.md#scheduled-and-on-demand-jobs) and the [v1 report contract](../../../implementation-spec.md#report-job).
 
