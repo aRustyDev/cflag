@@ -4,11 +4,17 @@ digraph report {
   edge [fontname="Helvetica", fontsize=9];
   submit [label="API / Cron\nsubmit job"];
   catalog [label="Catalog\nfix phase and cutoff\nclaim lease"];
-  runner [label="Runner\nobtain watermark"];
-  pin [label="Catalog\npersist watermark\nunder lease token"];
+  choice [label="Watermark pinned?", shape=diamond, fillcolor="#fff9e8"];
+  obtain [label="Runner obtains\nFacts watermark"];
+  pin [label="Catalog persists watermark\nunder lease token"];
   facts [label="Facts\ncompute aggregate"];
   settle [label="Catalog\ncompute statistics; settle\nsnapshot, job, latest"];
   stop [label="Stop stale attempt", fillcolor="#fff0e8"];
-  submit -> catalog; catalog -> runner; runner -> pin; pin -> facts [label="accepted"];
-  pin -> stop [label="rejected"]; facts -> settle [label="Runner submits aggregate + token"];
+  submit -> catalog -> choice;
+  choice -> facts [label="yes: reuse"];
+  choice -> obtain [label="no"];
+  obtain -> pin;
+  pin -> facts [label="accepted"];
+  pin -> stop [label="rejected"];
+  facts -> settle [label="Runner submits aggregate + token"];
 }

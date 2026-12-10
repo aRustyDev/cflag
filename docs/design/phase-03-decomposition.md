@@ -15,11 +15,11 @@ flowchart LR
   API --> Cat[Catalog DO: intent, jobs, snapshots]
   Cap -->|managed run: confirmed lookup| Cat
   Cap -->|atomic append / receipt| Facts[Facts DO per run]
-  API -->|claimed fixed intent| Pub[Private Publisher: conditional split]
+  API -->|claim| Pub[Private Publisher: conditional split]
   API -->|initialize claimed run| Facts
   API -->|fenced ledger marker| Cat
   Pub -->|manage and read back| Flag[Flagship management API]
-  Pub -->|observation| API
+  Pub -.-> API
   API -->|fenced settlement| Cat
   API -->|private kick| Run[Private ReportRunner]
   Cron[Cron] --> Run

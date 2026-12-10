@@ -4,7 +4,7 @@ Design notes for a Flagship-compatible, local-first experiment system on Workers
 
 ## Decisions
 
-- **Delivery** uses Flagship's native binding for fixed A/B/n. A private controller owns experiment revisions, approval, rollout state, and publication through Flagship's management API.
+- **Delivery** uses Flagship's native binding for the fixed two-arm slice. The API orchestrates publication through Flagship's management API; Catalog owns intent and fenced confirmation. Broader A/B/n and lifecycle controls are future design.
 - **Application data** lives in SQLite in one Durable Object per project and environment. It holds the experiment catalog and publishes, including the desired revision of each run. Authentication comes from the HTTP entry point's identity provider.
 - **Experiment facts** live in one SQLite Durable Object per experiment run initially. Raw exposures and outcomes remain available for diagnostics and reanalysis. First exposure and metric inputs are derived views or tables.
 - **Analytics and inference:** Facts computes SQLite aggregates, the private job Worker orchestrates scheduled and on-demand jobs, and Catalog computes statistics and atomically settles the snapshot, job and latest pointer. Read APIs serve completed snapshots.
@@ -14,11 +14,12 @@ Design notes for a Flagship-compatible, local-first experiment system on Workers
 ~~~mermaid
 flowchart LR
     U[Admin client] --> HTTP[Public HTTPS API]
-    HTTP --> OP[Private control RPC]
-    OP --> CAT[Project catalog DO]
-    OP -->|Publish| FS[Flagship management API]
+    HTTP --> CAT[Project catalog DO]
+    HTTP -->|Publish and read back| FS[Flagship management API]
     FS -->|Propagated rules| FW[Application Worker]
-    FW -->|Batched events| ED[Experiment DO]
+    FW -->|Private producer binding| CAP[Capture entrypoint]
+    CAP -->|Confirmed managed run| CAT
+    CAP -->|Atomic append| ED[Experiment Facts DO]
     HTTP -->|Request refresh| JOB[Private analysis Worker]
     CRON[Cron] --> JOB
     JOB -->|Read aggregate| ED

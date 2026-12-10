@@ -25,8 +25,8 @@ Bindings can reach exported methods; a shared account, a service binding or a DO
 
 | Stage / references | Actions and access to qualify | Evidence boundary |
 |---|---|---|
-| PoC: W-001–W-003, W-007 | Local operator configures isolated synthetic fixture, native flag binding and private capture; producer exercises replay and effects. | Local checks do not establish hosted role scopes or deployment entitlement. |
-| Prototype: W-004–W-011 | Provision scoped API/DO/Runner, operator actor and flag-management capability; execute claims, receipts, manual/Cron jobs and latest snapshot reads. | Validate actual binding capabilities and failure reconciliation; draft identifiers do not prove completion. |
+| PoC: W-001–W-003 | Local operator configures isolated synthetic fixture, native flag binding and private capture; producer exercises replay and effects. | Local checks do not establish hosted role scopes or deployment entitlement. |
+| Prototype: W-004–W-011 (including SDK integration W-007) | Provision scoped API/DO/Runner, operator actor and flag-management capability; execute claims, receipts, manual/Cron jobs and latest snapshot reads. | Validate actual binding capabilities and failure reconciliation; draft identifiers do not prove completion. |
 | MVP: W-012–W-017 | Qualify Access, producer scope, inference and final gate, staged pilot, measured workload and documented retention. | Historical candidate `7bb39af` evidence is limited to its stated staging configuration/workload. Proposed seven-day pilot retention and cleanup are not executed proof. |
 | Production: W-018–W-023 | Harden delegated roles and lifecycle, alerting, coordinated restore, privacy/retention and release gates; test revocation and neighboring-scope isolation. | RPO/RTO, owner, deletion and provider guarantees remain open. |
 | Deferred: W-024 | Evaluate generalized query capability only if justified; review new data recipients, resource grants and equivalence before adoption. | No Queue, Workflow, K2, Basin or external query Worker is implied by this inventory. |

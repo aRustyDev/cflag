@@ -56,13 +56,16 @@ sequenceDiagram
     Admin->>API: Publish immutable run
     API->>Cat: Persist publish intent and audit
     API->>Facts: Initialize run contract
+    API->>Cat: Mark ledger initialized with lease token
     API->>FS: Publish rules and verify definition
     API->>Cat: Confirm observed digest
     App->>FS: Evaluate with stable targetingKey
     App->>API: Append exposure via Capture RPC
+    API->>Cat: Check confirmed and initialized managed run
     API->>Facts: Commit exposure
     API-->>App: Acknowledge durable acceptance
     App->>API: Append conversion via Capture RPC
+    API->>Cat: Check confirmed and initialized managed run
     API->>Facts: Commit conversion
     alt On demand
         Admin->>API: Request report refresh
@@ -72,9 +75,14 @@ sequenceDiagram
         Job->>Cat: Submit due jobs and pick up retries
     end
     Job->>Cat: Claim job (phase and cutoff fixed at submission)
-    Job->>Facts: Obtain missing watermark
-    Job->>Cat: Persist watermark with lease token
-    Cat-->>Job: Accepted or rejected (stop if rejected)
+    alt Watermark already pinned
+        Job->>Job: Reuse pinned watermark
+    else Watermark missing
+        Job->>Facts: Obtain watermark
+        Job->>Cat: Persist watermark with lease token
+        Cat-->>Job: Accepted or rejected
+        Note over Job: Stop before aggregate if rejected
+    end
     Job->>Facts: Read aggregate at pinned cutoff and watermark
     Job->>Cat: Submit aggregate with token
     Cat->>Cat: Compute statistics and atomically settle snapshot, job and latest

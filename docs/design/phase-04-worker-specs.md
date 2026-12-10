@@ -111,11 +111,11 @@ sequenceDiagram
   A->>F: initialize run contract
   A->>C: mark ledger initialized with token
   A->>P: execute fixed claimed intent
-  P->>S: read; create if absent; read back
+  P->>S: read, create if absent, read back
   S-->>P: observed definition
   P-->>A: observation or ambiguity
   A->>C: finish with token and outcome
-  Note over P,S: Provider effect may outlive lease; read back on retry
+  Note over P,S: Provider effect may outlive lease, read back on retry
 ```
 
 ```mermaid
@@ -130,7 +130,7 @@ sequenceDiagram
   Cap->>Facts: append normalized hashed batch
   Facts-->>Cap: committed receipts or conflict
   Cap-->>App: receipts
-  Note over App,Facts: On lost response replay identical facts; PoC fixture can resolve locally when enabled
+  Note over App,Facts: On lost response replay identical facts, PoC fixture can resolve locally when enabled
 ```
 
 ```mermaid
@@ -142,10 +142,14 @@ sequenceDiagram
   API->>Cat: submit durable job
   API->>R: private kick (Cron also recovers)
   R->>Cat: claim lease
-  R->>F: obtain missing watermark
-  R->>Cat: persist watermark with token
-  Cat-->>R: accepted or rejected
-  Note over R: Stop on rejection; only then aggregate
+  alt Watermark already pinned
+    R->>R: reuse pinned watermark
+  else Watermark missing
+    R->>F: obtain watermark
+    R->>Cat: persist watermark with token
+    Cat-->>R: accepted or rejected
+    Note over R: Stop before aggregation if rejected
+  end
   R->>F: aggregate at fixed cutoff and watermark
   R->>Cat: complete with aggregate/token
   Cat->>Cat: compute and atomically settle snapshot/job/latest
@@ -156,9 +160,9 @@ sequenceDiagram
 stateDiagram-v2
   [*] --> Draft
   Draft --> Publishing: claim immutable intent
-  Publishing --> Confirmed: initialized and observed digest / live token
-  Publishing --> Conflict: mismatched contract or provider definition
-  Publishing --> Publishing: retry after ambiguity or expired lease
+  Publishing --> Confirmed: confirmed
+  Publishing --> Conflict: conflict
+  Publishing --> Publishing
   Confirmed --> [*]
 ```
 
