@@ -2,6 +2,8 @@
 
 Status: phase-four draft, independent review pending. Source and accepted phase-three candidate: `70e280d607fd43806354e6ef0033a5791d1f60d5bbacadc0ace2971072485355`; current source is the implementation at that revision, and proposed production interfaces are identified below. [Seams](initial-seams.md), [decomposition](phase-03-decomposition.md), [implementation contract](../implementation-spec.md), and [configuration](../../cloudflare.config.ts) govern this design. Historical [hosted evidence](../staging-evidence.md) covers synthetic staging candidate `7bb39af` and its stated workload and configuration only. It is not qualification for this revision, production, a split Publisher, or Deja. F-001–F-008 and C-001–C-010 refer to the preserved uncommitted phase-one draft inventory, not a new acceptance claim. W-work references below retain identifiers from the preserved draft; they do not assert completion.
 
+[Phase-five data flows](phase-05-data-inventory.md) and [permissions](phase-05-permissions.md) extend these specifications.
+
 ## Topology and capability map
 
 ```mermaid
