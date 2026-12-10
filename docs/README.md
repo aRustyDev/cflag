@@ -31,6 +31,8 @@ flowchart LR
 
 ## Design notes
 
+The [initial architecture and seam inventory](design/initial-seams.md) records current authority, evidence scope, the independent slice, and open integration gates.
+
 | Note | Scope |
 |---|---|
 | [Implementation spec](implementation-spec.md) | First slice for Flagship A/B, SQLite event capture, and on-demand and Cron reporting |
