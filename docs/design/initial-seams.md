@@ -43,7 +43,7 @@ The API Worker hosts the catalog and facts DO classes and private capture entryp
 | Operate, retire and recover (F-006, F-007, C-001, C-008, C-009; P18, P19) | Operator owns admission, diagnostics, reconciliation, retention and scoped teardown across app, Catalog, Facts and Flagship. Receipt counts are authoritative; sampled logs are diagnostics. | Stop enrollment, drain jobs and reconcile unresolved capture and publication before deletion. Application readback is not proof of point-in-time recovery or provider-side disposal. Coordinated restore, deletion guarantees, and owners remain qualification gates. |
 | Extend analysis (F-008, C-010; D08, D10, D11, D16) | Future query adapter consumes equivalent versioned aggregates and preserves identity grain, lineage and cutoffs. | Shared history, multiple metrics, migration and broader parity remain deferred, with no present equivalence claim. |
 
-See the [revised decomposition and alternatives](phase-03-decomposition.md) for proposed boundaries, bindings, roles, migration and qualifications.
+See the [revised decomposition and alternatives](phase-03-decomposition.md) for proposed boundaries, bindings, roles, migration and qualifications, and the [runtime analysis](phase-06-runtime-analysis.md) for the conditional Rust/Wasm comparison.
 
 ## Minimum independent slice
 
