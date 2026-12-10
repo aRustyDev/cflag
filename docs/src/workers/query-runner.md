@@ -6,7 +6,7 @@ The private `cflag-report` Worker orchestrates scheduled and on-demand jobs. Fac
 
 | Step | Current first-slice contract |
 |---|---|
-| **Submit** | API or Cron submits to Catalog; submission fixes phase and cutoff, and the API returns a durable job ID before kicking Runner. |
+| **Submit** | API or Cron submits to Catalog; submission fixes phase and cutoff. After persistence, API schedules the asynchronous Runner kick with `waitUntil` and returns `202` with the job ID without waiting for execution; the response does not prove the job started. |
 | **Claim** | Runner claims the Catalog job and current lease token. |
 | **Watermark** | If absent, Runner obtains the Facts watermark and persists it in Catalog under token; rejection stops the attempt before aggregation. If already pinned, reuse it. |
 | **Aggregate** | Runner requests Facts aggregate at the fixed cutoff and watermark and submits it under the token. |
