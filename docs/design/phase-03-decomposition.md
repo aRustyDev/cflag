@@ -2,6 +2,8 @@
 
 Status: working design, 2026-12-09; independent review pending. Scope: production target for the cflag repository at `20765ed86ebf2c72b89fa086860d0d5512cea8404f6e44754178d6f89fa22293`. The [initial seam inventory](initial-seams.md) and [implementation specification](../implementation-spec.md) retain requirements and feature IDs. Phase-two analysis recommends these boundaries; this is not an implemented split, deployment authorization, or production qualification. Historical [staging evidence](../staging-evidence.md) is limited to its synthetic candidate `7bb39af`, environment, workload and dates, not this revision or production.
 
+[Phase-four Worker and component specifications](phase-04-worker-specs.md) expand these boundaries.
+
 ## Current and proposed composition
 
 Today the API Worker exports `ExperimentCatalog`, `ExperimentFacts` and private Capture; the separate ReportRunner Worker is bound to both DO namespaces. The API performs Flagship publication. For managed runs, Capture synchronously checks Catalog's confirmed and ledger-initialized run before appending to Facts. When explicitly enabled, a matching PoC fixture resolves its run locally instead of that lookup. Facts produces the aggregate, Runner fetches and submits it, and Catalog computes and atomically settles the snapshot, job and latest pointer. [Configuration](../../cloudflare.config.ts), [capture and Catalog](../../workers/api/index.ts), [facts](../../workers/api/facts.ts), [runner](../../workers/report/index.ts), and [settlement](../../workers/api/jobs.ts) are baseline evidence.
@@ -17,7 +19,8 @@ flowchart LR
   API -->|initialize claimed run| Facts
   API -->|fenced ledger marker| Cat
   Pub -->|manage and read back| Flag[Flagship management API]
-  Pub -->|fenced result| Cat
+  Pub -->|observation| API
+  API -->|fenced settlement| Cat
   API -->|private kick| Run[Private ReportRunner]
   Cron[Cron] --> Run
   Run -->|pinned aggregate| Facts
