@@ -71,3 +71,8 @@ The table maps every serving or proposed role at every stage to the shared task 
 | R-RETIRE | Owner open. Apply per-stage replacement conditions and retirement receipts described above; W-011 fresh managed witness must pass with fixture-confirmation/raw shortcuts disabled before retiring PoC serving hooks. W-016 evidence gates benchmark cleanup; these handoffs do not add issue blockers. | Retain gated tests, live lineage, approved evidence and last recovery copy; verify route denial and adjacent-run snapshots. |
 
 No conditional record expands the 24 original issues or their 48 direct edges. If one is selected, its decision owner must separately approve its contract and sequencing. The working → observed → refined → assured → secured → fine-tuned → extended progression is evidence-driven: W-001–003 establish and observe the local slice; W-004–011 refine it; W-012–015 assure and secure hosted behavior; W-016–023 tune and release it; W-024 is optional extension. Security and data controls apply to the earliest stage that needs them, not only the named production increment.
+
+<!-- OBS-v1 -->
+## Worker observability acceptance
+
+For each applicable task, add the matching role check after working behavior and before refinement. Include independent evidence of success, fault, recovery, signal safety and cleanup. A failed observation holds the affected path. See [Fulcrum OBS-v1](observability.md#task-observe).

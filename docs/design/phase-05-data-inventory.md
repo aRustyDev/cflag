@@ -36,3 +36,8 @@ The source does not establish geographic residency, physical erasure, or retenti
 ## Failure and verification cases
 
 Exercise wrong actor, producer and adjacent run denial; changed request and event replays; lost publish/create response with same and divergent provider readback; lost fact acknowledgement and crash before/after commit; fixture reservation/effect recovery; stale lease and watermark rejection; revoked bindings or credentials; final-gate duplicate replay; Catalog outage during managed capture; cross-object bookmark restoration and post-bookmark receipts; adjacent-run preservation and client-copy cleanup. Test Deja board availability independently. Record workload, revision, account scope, time and cleanup evidence for each result; no synthetic historical result proves current production capacity or provider disposal.
+
+<!-- OBS-v1 -->
+## Worker observability acceptance
+
+Carry opaque correlation across the listed boundaries. Inspect automatic capture, exports and retry links with synthetic markers. Treat diagnostic copies as restricted, with sampled records separate from durable audit. See [Fulcrum OBS-v1](observability.md#task-observe).
