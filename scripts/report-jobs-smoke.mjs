@@ -162,6 +162,7 @@ try {
   assert.equal((await (await req(latestPath)).json()).snapshotId, "future-engine");
   await stop();
   env.CFLAG_ENVIRONMENT = "foreign";
+  env.CFLAG_AUTHORITY_BOOTSTRAP = "fixture-operator";
   await start();
   assert.equal((await req(latestPath)).status, 404);
   assert.equal((await req(firstJob.statusUrl)).status, 404);

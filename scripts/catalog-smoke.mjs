@@ -163,7 +163,9 @@ try {
   assert.equal((await req(`/v1/runs/${run.runId}`, "GET", undefined, "x", expired)).status, 401);
   await stop();
   env.CFLAG_ENVIRONMENT = "foreign";
+  env.CFLAG_AUTHORITY_BOOTSTRAP = "fixture-operator";
   await start();
+  assert.equal((await req("/v1/authority/grants", "PUT", { actor: "fixture-operator", roles: ["admin", "operator"] }, "foreign-grant")).status, 200);
   assert.equal((await req(`/v1/runs/${run.runId}`)).status, 404);
   const foreign = await req("/v1/runs", "POST", input);
   assert.equal(foreign.status, 201);

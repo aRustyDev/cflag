@@ -179,6 +179,7 @@ try {
   assert.equal((await (await req(`/v1/runs/${race.runId}`)).json()).publicationState, "confirmed");
   await stop();
   env.CFLAG_ENVIRONMENT = "foreign";
+  env.CFLAG_AUTHORITY_BOOTSTRAP = "fixture-operator";
   await start();
   assert.equal((await publish(run)).status, 404);
   console.log("PASS publication intent, ledger, reconciliation, conflict, lease fencing and launch warning");
