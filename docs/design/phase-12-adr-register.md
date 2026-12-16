@@ -86,3 +86,8 @@ Status: phase-twelve draft for independent review, 2026-12-09; source candidate 
 
 
 **Source passages:** [Deployment alternatives](phase-03-decomposition.md#deployment-decisions-and-platform-alternatives), [optional extension](phase-11-roadmap.md#optional-extension-and-open-decisions) and [parity inventory](../parity/README.md).
+
+<!-- OBS-v1 -->
+## Worker observability acceptance
+
+OBS-v1 is the portfolio development requirement. Retain stronger service-specific restrictions. Any prohibited signal needs a reviewed alternative with an owner, test receipt and review trigger. Existing proposed sink and release decisions keep their status. See [Fulcrum OBS-v1](observability.md#dec-obs-v1).

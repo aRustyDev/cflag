@@ -40,3 +40,8 @@ Bindings can reach exported methods; a shared account, a service binding or a DO
 5. For rollback or retirement, stop admission and Cron, drain requests/jobs, reconcile in-flight Flagship writes, pending receipts and fixture effects, preserve required redacted evidence, and verify snapshots. Remove run data, managed flags, bindings and credentials in dependency order; read back intended and neighboring scopes and revoke tokens. Reconcile later acknowledgements and snapshots after any shared-object restore before resuming. Expiry of provider PITR, backup copies, client copies and physical disposal need separate evidence and owners.
 
 Credential owners, issuance method, exact role groups and scopes, expiry/rotation schedule, deletion proof, geographic residency and recovery objectives remain open; do not silently substitute administrator privileges or vendor intervention for these decisions.
+
+<!-- OBS-v1 -->
+## Worker observability acceptance
+
+Inventory the deployer, scoped observer, independent reviewer and sink custodian. Test intended query access and foreign denial, record sampling and retention, then restore grants and verify disposal. See [Fulcrum OBS-v1](observability.md#task-observe).

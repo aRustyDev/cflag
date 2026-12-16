@@ -51,3 +51,8 @@ Trust, scope and data controls begin with the first applicable slice; the progre
 W-024 is a timeboxed post-release study using W-016 workload evidence and W-023 release. Compare typed identity grain, lineage, equivalent results, cost, privacy and contention before any shared-history/query decision. Conditional tasks [P-PUB, P-DEJA, P-WASM and R-MIGRATE](phase-10-task-register.md#conditional-and-cross-cutting-tasks) require named owners, versioned contracts and independent evidence. Deja board availability must not depend on Fulcrum; intent, receipt and actual render are distinct. Publisher extraction needs app-scoped credential and fenced reconciliation. Any Rust/Wasm kernel needs the [runtime gates](phase-06-runtime-analysis.md#paired-measurement-and-decision); GrowthBook exact SDK/wire/assignment parity remains separately qualified. These decisions do not block the fixed slice merely because they remain open.
 
 Each milestone records revision, deployment environment, actor, inputs, output, test method, limits, observed result, cleanup receipt and unresolved owner or provider gate. Failure or missing evidence holds its affected stage rather than being filled by another environment's historical evidence. No Cloudflare Support interaction is assumed for bootstrap, operation, recovery or cleanup.
+
+<!-- OBS-v1 -->
+## Worker observability acceptance
+
+Require the Observed checkpoint for each working slice before refinement and at each stage exit. Schedule isolated hosted observation at first deployment and by Prototype exit for serving Workers. Keep pilot and release gates separate. See [Fulcrum OBS-v1](observability.md#task-observe).
