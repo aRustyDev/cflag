@@ -1,3 +1,4 @@
+import { observePublication } from "./telemetry";
 import { createRemoteJWKSet, createLocalJWKSet, customFetch, errors, jwtVerify, type JSONWebKeySet } from "jose";
 import { factContract, type ExperimentCatalog } from "./index";
 import type { ExperimentFacts } from "./facts";
@@ -184,7 +185,7 @@ export async function handleAdmin(request: Request, env: AdminEnv, ctx: Executio
     const testTimeHeader = env.CFLAG_TEST_FAULTS ? request.headers.get("X-Cflag-Test-Confirmed-At") : null;
     const testTime = testTimeHeader === null ? undefined : Number(testTimeHeader);
     if (testTime !== undefined && !Number.isSafeInteger(testTime)) return reply({ error: "invalid_request" }, 400);
-    const result = await publish(env, catalog, run, actor, key, body.expectedRevision as number, factContract, testTime);
+    const result = await observePublication(() => publish(env, catalog, run, actor, key, body.expectedRevision as number, factContract, testTime));
     return "run" in result && result.run ? reply(result.run, result.status) : reply({ error: result.status === 409 ? "conflict" : "publish_unavailable" }, result.status);
   }
   const match = /^\/v1\/runs\/([^/]+)$/.exec(path);
