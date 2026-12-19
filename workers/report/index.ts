@@ -16,29 +16,35 @@ interface Env {
 }
 
 async function runJob(env: Env, jobId: string): Promise<void> {
+  const startedAt = Date.now();
+  let outcome: "unclaimed" | "completed" | "stale" | "failed" = "failed";
+  try {
   const catalog = env.CATALOG.getByName(scopedCatalogName(env.CFLAG_PROJECT, env.CFLAG_ENVIRONMENT));
   const job = await catalog.claimReport(jobId);
-  if (!job || !job.leaseToken) return;
+  if (!job || !job.leaseToken) { outcome = "unclaimed"; return; }
   const token = job.leaseToken;
-  const startedAt = Date.now();
   try {
     const execute = async () => {
       let watermark = job.watermark;
       if (watermark === null) {
         watermark = await env.FACTS.getByName(scopedFactsName(env.CFLAG_PROJECT, env.CFLAG_ENVIRONMENT, job.runId)).watermark(job.phase === "final");
-        if (!await catalog.updateReport(jobId, token, "watermark", watermark)) return;
+        if (!await catalog.updateReport(jobId, token, "watermark", watermark)) { outcome = "stale"; return; }
       }
       const aggregate = await env.FACTS.getByName(scopedFactsName(env.CFLAG_PROJECT, env.CFLAG_ENVIRONMENT, job.runId)).aggregate(job.asOfMs, watermark);
       const completed = await catalog.updateReport(jobId, token, "complete", aggregate);
-      if (completed) console.log(JSON.stringify({ event: "report_completed", runId: job.runId, jobId, trigger: job.trigger, phase: job.phase, durationMs: Date.now() - startedAt, watermark }));
+      outcome = completed ? "completed" : "stale";
     };
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       await Promise.race([execute(), new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("Report budget exceeded")), 10000); })]);
     } finally { if (timer !== undefined) clearTimeout(timer); }
   } catch {
-    console.log(JSON.stringify({ event: "report_failed", runId: job.runId, jobId, trigger: job.trigger, attempt: job.attempts, durationMs: Date.now() - startedAt }));
+    outcome = "failed";
     await catalog.updateReport(jobId, token, "failure", null);
+  }
+  } finally {
+    try { console.log(JSON.stringify({ event: "report_attempt", role: "runner", operation: "run", outcome, duration_ms: Math.max(0, Date.now() - startedAt) })); }
+    catch { /* Telemetry must not alter job behavior. */ }
   }
 }
 

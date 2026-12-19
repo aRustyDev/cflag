@@ -1,3 +1,4 @@
+import { observeFacts } from "./telemetry";
 import { DurableObject } from "cloudflare:workers";
 import runs from "../fixture/runs.json";
 
@@ -152,6 +153,7 @@ export class ExperimentFacts extends DurableObject {
     return result;
   }
   async append(run: Run, events: HashedFact[], interruptBeforeCommit = false, producerId = "cflag-fixture", initializeFixture = false, testReceiptTime?: number): Promise<CaptureResult> {
+    return observeFacts(async () => {
     const contract = JSON.stringify(run);
     try {
       const counts = this.ctx.storage.transactionSync(() => {
@@ -198,5 +200,6 @@ export class ExperimentFacts extends DurableObject {
       if (error instanceof Error && (error.message === "conflict" || error.message === "invalid")) return { ok: false, error: error.message };
       throw error;
     }
+    });
   }
 }

@@ -85,6 +85,23 @@ try {
   await capture("unknown", [exposure], 404);
   assert.deepEqual(await objects(), before);
   console.log("PASS run isolation and unknown-run rejection");
+  await delay(100);
+  const observations = output.split("\n").filter((line) => line.includes('"event":"capture_completed"')).map((line) => JSON.parse(line.slice(line.indexOf('{'))));
+  assert.ok(observations.some((entry) => entry.outcome === "accepted" && entry.inserted === 1));
+  assert.ok(observations.some((entry) => entry.outcome === "accepted" && entry.duplicates === 1));
+  assert.ok(observations.some((entry) => entry.outcome === "conflict"));
+  assert.ok(observations.some((entry) => entry.outcome === "unknown_run"));
+  assert.ok(observations.some((entry) => entry.outcome === "error"));
+  const observedText = JSON.stringify(observations);
+  for (const sentinel of ["synthetic-subject", "exposure-1", "poc-full", "cflag-fixture"]) assert.ok(!observedText.includes(sentinel));
+  console.log("PASS capture telemetry outcomes, retry counts and identifier redaction");
+  const factsEvents = output.split("\n").filter((line) => line.includes('"event":"facts_append"')).map((line) => JSON.parse(line.slice(line.indexOf('{'))));
+  assert.ok(factsEvents.some((entry) => entry.outcome === "committed" && entry.inserted === 1));
+  assert.ok(factsEvents.some((entry) => entry.outcome === "committed" && entry.duplicates === 1));
+  assert.ok(factsEvents.some((entry) => entry.outcome === "conflict"));
+  assert.ok(factsEvents.some((entry) => entry.outcome === "error"));
+  for (const sentinel of ["synthetic-subject", "exposure-1", "poc-full", "cflag-fixture"]) assert.ok(!JSON.stringify(factsEvents).includes(sentinel));
+  console.log("PASS facts commit, rollback, replay and identifier redaction");
 } catch (error) {
   console.error(output);
   throw error;

@@ -388,7 +388,20 @@ try {
     assert.equal(blocked.status, 404, path);
   }
   assert.deepEqual(await json(await action("conversion", latePurchase)), late);
-  console.log("PASS alternate Flagship app, run rollover, baseline and late purchases, fixture isolation, manual cutoff, and published reports");
+  await delay(100);
+  const fixtureEvents = output.split("\n").filter(line => line.includes('"event":"fixture_operation"')).map(line => JSON.parse(line.slice(line.indexOf('{'))));
+  assert.ok(fixtureEvents.some(event => event.operation === "reserve" && event.outcome === "accepted"));
+  assert.ok(fixtureEvents.some(event => event.operation === "complete" && event.outcome === "applied"));
+  assert.ok(fixtureEvents.every(event => Object.keys(event).sort().join(',') === 'duration_ms,event,operation,outcome,role'));
+  const appEvents = output.split("\n").filter(line => line.includes('"event":"application_action"')).map(line => JSON.parse(line.slice(line.indexOf('{'))));
+  assert.ok(appEvents.some(event => event.outcome === "success"));
+  assert.ok(appEvents.some(event => event.outcome === "unavailable"));
+  assert.ok(appEvents.some(event => event.outcome === "baseline_missing_identity"));
+  assert.ok(appEvents.some(event => event.outcome === "skipped_not_enrolled"));
+  assert.ok(appEvents.some(event => event.outcome === "skipped_outside_outcome_window"));
+  assert.ok(appEvents.every(event => Object.keys(event).sort().join(',') === 'duration_ms,event,operation,outcome,role'));
+  assert.doesNotMatch(JSON.stringify(appEvents), new RegExp(partial.runId));
+  console.log("PASS alternate Flagship app, run rollover, baseline and late purchases, fixture isolation, manual cutoff, published reports, and bounded fixture events");
 } catch (error) {
   console.error(output);
   throw error;
