@@ -328,6 +328,12 @@ try {
   assert.equal(closedJob.state, "complete");
   assert.equal(closedJob.watermark, 0);
   assert.equal(closedJob.phase, "final");
-  console.log("PASS durable jobs, per-run Cron deduplication, engine precedence, resumable migration, pinned inputs, and retry limits");
+  await delay(100);
+  const events = output.split("\n").filter(line => line.includes('"event":"catalog_report"')).map(line => JSON.parse(line.slice(line.indexOf('{'))));
+  assert.ok(events.some(event => event.operation === "claim" && event.outcome === "accepted"));
+  assert.ok(events.some(event => event.operation === "complete" && event.outcome === "accepted"));
+  assert.ok(events.some(event => event.outcome === "rejected"));
+  assert.doesNotMatch(JSON.stringify(events), new RegExp(`${run.runId}|${firstJob.jobId}|${firstClaim.leaseToken}`));
+  console.log("PASS durable jobs, per-run Cron deduplication, engine precedence, resumable migration, pinned inputs, retry limits, and redacted catalog events");
 } catch (error) { console.error(output); throw error; }
 finally { await stop(); await rm(root, { recursive: true, force: true }); }

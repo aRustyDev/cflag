@@ -1,3 +1,4 @@
+import { observeCapture, observeCatalog } from "./telemetry";
 import { Jobs } from "./jobs";
 import type { BinaryAggregateV1 } from "./facts";
 import { handleAdmin, type AdminEnv, type DraftRun } from "./admin";
@@ -75,8 +76,8 @@ export class ExperimentCatalog extends SmokeStore {
   }
   async enqueueReports(time: number) { new Jobs(this.ctx.storage).enqueueCron(time); await this.ctx.storage.sync(); }
   async eligibleReports(limit: number) { return new Jobs(this.ctx.storage).eligible(limit); }
-  async claimReport(id: string) { const job = new Jobs(this.ctx.storage).claim(id); await this.ctx.storage.sync(); return job; }
-  async updateReport(id: string, token: string, action: "watermark" | "complete" | "failure", value: number | BinaryAggregateV1 | null) { const result = new Jobs(this.ctx.storage).update(id, token, action, value); await this.ctx.storage.sync(); return result; }
+  async claimReport(id: string) { return observeCatalog("claim", async () => { const job = new Jobs(this.ctx.storage).claim(id); await this.ctx.storage.sync(); return job; }); }
+  async updateReport(id: string, token: string, action: "watermark" | "complete" | "failure", value: number | BinaryAggregateV1 | null) { return observeCatalog(action === "watermark" || action === "complete" || action === "failure" ? action : "invalid", async () => { const result = new Jobs(this.ctx.storage).update(id, token, action, value); await this.ctx.storage.sync(); return result; }); }
   async createDraft(actor: string, key: string, digest: string, run: DraftRun): Promise<{ status: number; run?: DraftRun }> {
     const result = this.ctx.storage.transactionSync(() => {
       const sql = this.ctx.storage.sql;
@@ -228,6 +229,7 @@ export class Capture extends WorkerEntrypoint<Env, { producerId: string }> {
   }
 
   async append(runId: string, input: unknown, interruptBeforeCommit = false, testReceiptTime?: number): Promise<CaptureResult> {
+    return observeCapture(async () => {
     const producerId = this.ctx.props?.producerId;
     if (!producerId || !this.#allowsRun(producerId, runId)) return { ok: false, error: "unknown_run" };
     const fixture = this.env.CFLAG_POC_FIXTURES ? fixtureRuns.find((candidate) => candidate.runId === runId && candidate.project === this.env.CFLAG_PROJECT && candidate.environment === this.env.CFLAG_ENVIRONMENT) : undefined;
@@ -238,7 +240,7 @@ export class Capture extends WorkerEntrypoint<Env, { producerId: string }> {
     if (!facts) return { ok: false, error: "invalid" };
     const events = await hashFacts(facts);
     return await this.env.FACTS.getByName(scopedFactsName(run.project, run.environment, run.runId)).append(run, events, this.env.CFLAG_TEST_FAULTS && interruptBeforeCommit, producerId, !!fixture, this.env.CFLAG_TEST_FAULTS ? testReceiptTime : undefined);
-
+    });
   }
 
   async benchmarkStats(runId: string) {
