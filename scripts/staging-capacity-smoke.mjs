@@ -7,6 +7,7 @@ let reports = 0;
 let capturesWhileReporting = 0;
 let reportRunning = false;
 let failReports = false;
+let corruptReports = false;
 let observedRun;
 const server = createServer(async (req, res) => {
   const chunks = [];
@@ -26,8 +27,21 @@ const server = createServer(async (req, res) => {
   }
   if (req.url === "/__pilot/stats" && observedRun) res.setHeader("X-Cflag-Benchmark-Run", observedRun);
   if (req.url === "/__pilot/stats") return reply(200, { total: facts.size, exposures: facts.size / 2, outcomes: facts.size / 2, watermark: facts.size, databaseBytes: facts.size * 128, rowsRead: facts.size });
-  if (req.url === "/v1/runs/pilot-run/report-jobs") { reports++; reportRunning = true; return reply(202, { jobId: String(reports), statusUrl: `/v1/report-jobs/${reports}` }); }
-  if (req.url.startsWith("/v1/report-jobs/")) { await new Promise(resolve => setTimeout(resolve, 10)); reportRunning = false; return reply(200, { state: failReports ? "failed" : "complete", attempts: 1 }); }
+  if (req.url === "/v1/runs/pilot-run/report-jobs") {
+    reports++;
+    reportRunning = true;
+    const jobId = String(corruptReports && reports === 5 ? 1 : reports);
+    return reply(202, { jobId, statusUrl: corruptReports && reports === 4 ? "/v1/report-jobs/other" : `/v1/report-jobs/${jobId}` });
+  }
+  if (req.url.startsWith("/v1/report-jobs/")) {
+    const id = req.url.split("/").at(-1);
+    await new Promise(resolve => setTimeout(resolve, 10));
+    reportRunning = false;
+    return reply(200, { state: failReports ? "failed" : "complete", attempts: 1,
+      jobId: corruptReports && id === "1" ? "other" : id,
+      runId: corruptReports && id === "2" ? "retained-pilot" : "pilot-run",
+      snapshotId: corruptReports && id === "3" ? undefined : "snapshot-" + id });
+  }
   return reply(404, { error: "not_found" });
 });
 await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
@@ -64,7 +78,20 @@ try {
   assert.equal(failure.exit, 1);
   assert.match(failure.errors, /A concurrent report did not complete/);
   assert(failure.result.reports.every(report => report.state === "failed"));
-  console.log("PASS workload accounting, replay, and successful and failed concurrent reports");
+  failReports = false;
+  corruptReports = true;
+  reports = 0;
+  facts.clear();
+  const crossed = await runHarness();
+  assert.equal(crossed.exit, 1);
+  assert.match(crossed.errors, /A concurrent report did not complete/);
+  assert.deepEqual(crossed.result.reports.map(r => r.state), Array(5).fill("error"));
+  assert.deepEqual(crossed.result.reports.map(r => r.error), [
+    "Error: Benchmark report identity mismatch", "Error: Benchmark report identity mismatch",
+    "Error: Incomplete benchmark receipt", "Error: Missing, crossed or repeated benchmark job",
+    "Error: Missing, crossed or repeated benchmark job",
+  ]);
+  console.log("PASS workload accounting, replay, and successful, failed and crossed concurrent reports");
 } finally {
   await new Promise(resolve => server.close(resolve));
 }

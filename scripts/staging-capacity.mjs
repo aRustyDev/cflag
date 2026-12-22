@@ -29,12 +29,23 @@ async function request(origin, path, method = "GET", body, key) {
   return data;
 }
 const percentile = (values, p) => [...values].sort((a, b) => a - b)[Math.min(values.length - 1, Math.floor(values.length * p))];
+const seenJobs = new Set();
 async function report(label) {
   const started = performance.now();
   const job = await request(api, `/v1/runs/${runId}/report-jobs`, "POST", {}, `capacity-${label}-${randomUUID()}`);
+  if (typeof job.jobId !== "string" || !/^[a-zA-Z0-9_-]+$/.test(job.jobId) ||
+      job.statusUrl !== `/v1/report-jobs/${job.jobId}` || seenJobs.has(job.jobId)) {
+    throw new Error("Missing, crossed or repeated benchmark job");
+  }
+  seenJobs.add(job.jobId);
   for (let i = 0; i < 120; i++) {
     const status = await request(api, job.statusUrl);
-    if (status.state === "complete") return { state: status.state, attempts: status.attempts, durationMs: performance.now() - started };
+    if (status.jobId !== job.jobId || status.runId !== runId) throw new Error("Benchmark report identity mismatch");
+    if (status.state === "complete") {
+      if (!Number.isSafeInteger(status.attempts) || status.attempts < 1 ||
+          typeof status.snapshotId !== "string" || !status.snapshotId) throw new Error("Incomplete benchmark receipt");
+      return { state: status.state, attempts: status.attempts, durationMs: performance.now() - started };
+    }
     if (status.state === "failed") return { state: status.state, error: status.error, attempts: status.attempts, durationMs: performance.now() - started };
     await delay(500);
   }
