@@ -52,8 +52,16 @@ export async function pilotRequest(request: Request, env: PilotEnv): Promise<Res
     return new Response("Forbidden", { status: 403, headers });
   }
   const path = new URL(request.url).pathname;
-  if (path === "/__pilot/stats" && request.method === "GET") return Response.json(await env.CFLAG_BENCHMARK.benchmarkStats(env.CFLAG_BENCHMARK_RUN_ID), { headers });
+  if (path === "/__pilot/stats" && request.method === "GET") {
+    const runId = env.CFLAG_BENCHMARK_RUN_ID;
+    return Response.json(await env.CFLAG_BENCHMARK.benchmarkStats(runId),
+      { headers: { ...headers, "X-Cflag-Benchmark-Run": runId } });
+  }
   if (path === "/__pilot/capture" && request.method === "POST") {
+    const expectedRun = request.headers.get("X-Cflag-Benchmark-Run");
+    if (expectedRun !== null && expectedRun !== env.CFLAG_BENCHMARK_RUN_ID) {
+      return new Response("Benchmark run changed", { status: 409, headers });
+    }
     let events: unknown;
     try { events = await readCaptureBody(request); } catch { return new Response("Invalid JSON", { status: 400, headers }); }
     const result = await env.CFLAG_BENCHMARK.append(env.CFLAG_BENCHMARK_RUN_ID, events);
