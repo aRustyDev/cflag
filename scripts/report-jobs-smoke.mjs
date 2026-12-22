@@ -286,7 +286,8 @@ try {
   assert.equal(factResponse.status, 200, await factResponse.clone().text());
   const recoveryTrace = crypto.randomUUID();
   const recoveryStart = performance.now();
-  await patch(recoveryJob.jobId, { leaseUntilMs: 0 });
+  const recoveryMarker = crypto.randomUUID();
+  await patch(recoveryJob.jobId, { leaseUntilMs: 0, testCorrelationMarker: recoveryMarker });
   await schedule(Math.floor(now / 900000) * 900000);
   const recovered = await record(recoveryJob.jobId);
   assert.equal(recovered.state, "complete");
@@ -294,6 +295,19 @@ try {
   assert.equal(recovered.watermark, 0);
   assert.equal(recovered.asOfMs, recoveryClaim.asOfMs);
   assert.equal(recovered.aggregate.control.assigned, 0);
+  // Bind this specific persisted job to actual owner events, not any other
+  // successful job that the same Cron tick may have processed.
+  const recoveryEvents = output.split("\n").filter(line => /"event":"(?:report_fixture_binding|catalog_report|aggregate_completed|report_attempt)"/.test(line)).map(line => JSON.parse(line.slice(line.indexOf("{"))));
+  const bindings = recoveryEvents.filter(event => event.event === "report_fixture_binding" && event.marker === recoveryMarker);
+  assert.equal(bindings.length, 1);
+  const correlation = bindings[0].correlation;
+  assert.equal(recoveryEvents.filter(event => event.event === "report_fixture_binding" && event.marker === crypto.randomUUID()).length, 0);
+  assert.ok(recoveryEvents.some(event => event.event === "catalog_report" && event.operation === "claim" && event.outcome === "accepted" && event.correlation === correlation && event.claim_attempt === 2 && event.claim_watermark === recovered.watermark));
+  assert.ok(recoveryEvents.some(event => event.event === "aggregate_completed" && event.correlation === correlation && event.watermark === recovered.watermark));
+  assert.ok(recoveryEvents.some(event => event.event === "catalog_report" && event.operation === "complete" && event.outcome === "accepted" && event.correlation === correlation));
+  assert.ok(recoveryEvents.some(event => event.event === "report_attempt" && event.outcome === "completed" && event.correlation === correlation));
+  assert.doesNotMatch(JSON.stringify(recoveryEvents), new RegExp(`${run.runId}|${recoveryJob.jobId}|${recoveryClaim.leaseToken}`));
+
   // Lose the original caller's view of settlement. Its stale token must
   // not rewrite the recovered result, even across another scheduled tick.
   const afterSchedule = performance.now();

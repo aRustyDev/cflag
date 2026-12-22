@@ -113,7 +113,7 @@ export class ExperimentFacts extends DurableObject {
       COALESCE(SUM((arm = 'treatment') * mature * converted), 0) AS treatment_converted,
       COALESCE(SUM(crossover), 0) AS crossovers FROM subjects`, maxSequence, asOfMs, attributionMs, conversionEvent);
     const row = cursor.one();
-    console.log(JSON.stringify({ event: "aggregate_completed", role: "facts", operation: "aggregate", correlation: safeCorrelation(correlation), rowsRead: cursor.rowsRead, rowsWritten: cursor.rowsWritten }));
+    console.log(JSON.stringify({ event: "aggregate_completed", role: "facts", operation: "aggregate", correlation: safeCorrelation(correlation), watermark: maxSequence, rowsRead: cursor.rowsRead, rowsWritten: cursor.rowsWritten }));
     return { schemaVersion: 1,
       control: { assigned: row.control_assigned, mature: row.control_mature, converted: row.control_converted },
       treatment: { assigned: row.treatment_assigned, mature: row.treatment_mature, converted: row.treatment_converted },

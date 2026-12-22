@@ -51,9 +51,18 @@ export async function observeFacts<T extends { ok: true; inserted: number; dupli
 export async function observeCatalog<T>(operation: "claim" | "watermark" | "complete" | "failure" | "invalid", run: () => Promise<T>, correlation?: string): Promise<T> {
   const started = Date.now();
   let outcome: "accepted" | "rejected" | "error" = "error";
-  try { const result = await run(); outcome = result ? "accepted" : "rejected"; return result; }
+  let claimWatermark: number | null | undefined;
+  let claimAttempt: number | undefined;
+  try { const result = await run(); outcome = result ? "accepted" : "rejected";
+    if (operation === "claim" && result && typeof result === "object" && "watermark" in result && "attempts" in result) {
+      const claim = result as { watermark: unknown; attempts: unknown };
+      if (typeof claim.watermark === "number" && Number.isSafeInteger(claim.watermark) && claim.watermark >= 0) claimWatermark = claim.watermark;
+      else if (claim.watermark === null) claimWatermark = null;
+      if (typeof claim.attempts === "number" && Number.isSafeInteger(claim.attempts) && claim.attempts >= 0) claimAttempt = claim.attempts;
+    }
+    return result; }
   finally {
-    try { console.log(JSON.stringify({ event: "catalog_report", role: "catalog", operation, outcome, correlation: safeCorrelation(correlation), duration_ms: Math.max(0, Date.now() - started) })); }
+    try { console.log(JSON.stringify({ event: "catalog_report", role: "catalog", operation, outcome, correlation: safeCorrelation(correlation), claim_watermark: claimWatermark, claim_attempt: claimAttempt, duration_ms: Math.max(0, Date.now() - started) })); }
     catch { /* Telemetry must not affect catalog state. */ }
   }
 }

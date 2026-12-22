@@ -2,6 +2,7 @@ import { WorkerEntrypoint } from "cloudflare:workers";
 import type { ExperimentCatalog, ExperimentFacts } from "../api";
 import { catalogName, factsName, scopedCatalogName, scopedFactsName } from "../names";
 import { fixtureRuns } from "../api/facts";
+import { safeCorrelation } from "../api/telemetry";
 import type { BinaryAggregateV1 } from "../api/facts";
 
 export type AggregateResult = { ok: true; aggregate: BinaryAggregateV1 } | { ok: false; error: "unknown_run" | "invalid" };
@@ -24,6 +25,11 @@ async function runJob(env: Env, jobId: string): Promise<void> {
   const job = await catalog.claimReport(jobId, correlation);
   if (!job || !job.leaseToken) { outcome = "unclaimed"; return; }
   const token = job.leaseToken;
+  // This marker is synthetic fixture input, never emitted in normal operation.
+  if (env.CFLAG_TEST_FAULTS && safeCorrelation(job.testCorrelationMarker)) {
+    try { console.log(JSON.stringify({ event: "report_fixture_binding", role: "runner", correlation, marker: safeCorrelation(job.testCorrelationMarker) })); }
+    catch { /* Observation must not affect processing. */ }
+  }
   try {
     const execute = async () => {
       let watermark = job.watermark;

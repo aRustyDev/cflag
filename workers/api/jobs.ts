@@ -3,6 +3,7 @@ import type { BinaryAggregateV1 } from "./facts";
 import { ENGINE_VERSION, LEGACY_ENGINE_VERSION, engineVersionOrder, makeSnapshot, type ReportSnapshot } from "../report/results";
 
 export interface ReportJob {
+  testCorrelationMarker?: string;
   jobId: string;
   runId: string;
   revision: number;
