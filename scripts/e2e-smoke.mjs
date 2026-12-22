@@ -45,10 +45,20 @@ async function rows(runId) {
   assert.equal(response.status, 200, await response.clone().text());
   return (await response.json()).result[0].rows;
 }
+// Local caller spans share an opaque scenario ID. Never export operation
+// keys, experiment IDs, subjects, request bodies or response text.
+const trace = crypto.randomUUID();
+let sequence = 0;
 async function post(path, body, status = 200) {
+  assert.ok(["assignment", "experience", "conversion", "aggregate"].includes(path));
+  const start = performance.now();
   const response = await fetch(`${origin}/__poc/${path}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
   assert.equal(response.status, status, await response.clone().text());
-  return status === 200 ? response.json() : null;
+  const result = status === 200 ? await response.json() : null;
+  console.log(JSON.stringify({ event: "fulcrum.local.experience", trace, sequence: ++sequence,
+    step: path, status: response.status, elapsedMs: performance.now() - start,
+    receipt: result?.receipt?.duplicates === 1 ? "duplicate" : result?.receipt?.inserted === 1 ? "insert" : "none" }));
+  return result;
 }
 async function report(cutoff, watermark) {
   return post("aggregate", { runId: "poc-partial", asOfMs: cutoff, maxSequence: watermark });
@@ -110,6 +120,14 @@ try {
   await capture("poc-full", [{ schemaVersion: 1, eventId, occurredAtMs: Date.now() - 1000, kind: "exposure", subjectKey: "different-subject", policyRevision: 1, arm: "control" }]);
   await post("experience", { operationId: "conflict-op", userId: "conflict-user", coveragePct: 100 }, 503);
   console.log("PASS capture failure blocks experience");
+  // A rejected capture must not poison a separate admitted operation.
+  const recovered = await post("experience", { operationId: "recovered-op", userId: "conflict-user", coveragePct: 100 });
+  assert.equal(recovered.receipt.inserted, 1);
+  const duplicate = await post("experience", { operationId: "recovered-op", userId: "conflict-user", coveragePct: 100 });
+  assert.equal(duplicate.receipt.duplicates, 1);
+  assert.deepEqual(duplicate.receipt.receipts, recovered.receipt.receipts);
+  assert.equal((await rows("poc-full")).length, 2);
+  assert.deepEqual(await report(cutoff, 3), pinned);
 } catch (error) {
   console.error(output);
   throw error;
