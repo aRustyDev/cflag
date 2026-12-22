@@ -232,6 +232,21 @@ try {
   assert.deepEqual(await submitReport(run.runId, "workflow-report"), manual);
   const manualDone = await waitComplete(manual.jobId);
   assert.equal(manualDone.attempts, 2);
+  // Exercise the authenticated public status route on this same two-arm run.
+  // The catalog read above alone cannot prove the operator can retrieve it.
+  assert.equal(manual.statusUrl, `/v1/report-jobs/${manual.jobId}`);
+  const denied = await req(manual.statusUrl, "GET", undefined, "status", "invalid");
+  assert.equal(denied.status, 401);
+  assert.equal((await denied.text()).includes(manualDone.snapshotId), false);
+  const response = await req(manual.statusUrl);
+  assert.equal(response.status, 200);
+  const status = await response.json();
+  assert.equal(status.runId, run.runId);
+  assert.equal(status.jobId, manual.jobId);
+  assert.equal(status.state, "complete");
+  assert.equal(status.attempts, manualDone.attempts);
+  assert.equal(status.snapshotId, manualDone.snapshotId);
+  assert.ok(!Object.hasOwn(status, "leaseToken"));
   await schedule(slot);
   const cronRows = await catalogQuery(`SELECT record FROM report_jobs WHERE dedupe_key = 'slot/${run.runId}/${run.revision}/${slot}'`);
   assert.equal(cronRows.length, 1);
