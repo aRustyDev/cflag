@@ -76,8 +76,8 @@ export class ExperimentCatalog extends SmokeStore {
   }
   async enqueueReports(time: number) { new Jobs(this.ctx.storage).enqueueCron(time); await this.ctx.storage.sync(); }
   async eligibleReports(limit: number) { return new Jobs(this.ctx.storage).eligible(limit); }
-  async claimReport(id: string) { return observeCatalog("claim", async () => { const job = new Jobs(this.ctx.storage).claim(id); await this.ctx.storage.sync(); return job; }); }
-  async updateReport(id: string, token: string, action: "watermark" | "complete" | "failure", value: number | BinaryAggregateV1 | null) { return observeCatalog(action === "watermark" || action === "complete" || action === "failure" ? action : "invalid", async () => { const result = new Jobs(this.ctx.storage).update(id, token, action, value); await this.ctx.storage.sync(); return result; }); }
+  async claimReport(id: string, correlation?: string) { return observeCatalog("claim", async () => { const job = new Jobs(this.ctx.storage).claim(id); await this.ctx.storage.sync(); return job; }, correlation); }
+  async updateReport(id: string, token: string, action: "watermark" | "complete" | "failure", value: number | BinaryAggregateV1 | null, correlation?: string) { return observeCatalog(action === "watermark" || action === "complete" || action === "failure" ? action : "invalid", async () => { const result = new Jobs(this.ctx.storage).update(id, token, action, value); await this.ctx.storage.sync(); return result; }, correlation); }
   async createDraft(actor: string, key: string, digest: string, run: DraftRun): Promise<{ status: number; run?: DraftRun }> {
     const result = this.ctx.storage.transactionSync(() => {
       const sql = this.ctx.storage.sql;

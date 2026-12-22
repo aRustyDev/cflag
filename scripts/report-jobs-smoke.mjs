@@ -350,6 +350,14 @@ try {
   assert.ok(events.some(event => event.operation === "complete" && event.outcome === "accepted"));
   assert.ok(events.some(event => event.outcome === "rejected"));
   assert.doesNotMatch(JSON.stringify(events), new RegExp(`${run.runId}|${firstJob.jobId}|${firstClaim.leaseToken}`));
+  const correlated = output.split("\n").filter(line => /"event":"(?:catalog_report|aggregate_completed|report_attempt)"/.test(line)).map(line => JSON.parse(line.slice(line.indexOf("{"))));
+  const completed = correlated.find(event => event.event === "report_attempt" && event.outcome === "completed" &&
+    correlated.some(other => other.event === "catalog_report" && other.operation === "claim" && other.outcome === "accepted" && other.correlation === event.correlation) &&
+    correlated.some(other => other.event === "aggregate_completed" && other.correlation === event.correlation) &&
+    correlated.some(other => other.event === "catalog_report" && other.operation === "complete" && other.outcome === "accepted" && other.correlation === event.correlation));
+  assert.ok(completed, "runner, Catalog and Facts must share an actual completed-attempt correlation");
+  assert.match(completed.correlation, /^[0-9a-f-]{36}$/);
+  assert.doesNotMatch(JSON.stringify(correlated), new RegExp(`${run.runId}|${firstJob.jobId}|${firstClaim.leaseToken}`));
   console.log("PASS durable jobs, per-run Cron deduplication, engine precedence, resumable migration, pinned inputs, retry limits, and redacted catalog events");
 } catch (error) { console.error(output); throw error; }
 finally { await stop(); await rm(root, { recursive: true, force: true }); }

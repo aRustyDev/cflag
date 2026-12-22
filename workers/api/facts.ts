@@ -1,3 +1,4 @@
+import { safeCorrelation } from "./telemetry";
 import { observeFacts } from "./telemetry";
 import { DurableObject } from "cloudflare:workers";
 import runs from "../fixture/runs.json";
@@ -80,7 +81,7 @@ export class ExperimentFacts extends DurableObject {
   async readMarker(): Promise<string | null> {
     return this.ctx.storage.sql.exec<{ marker: string }>("SELECT marker FROM topology_smoke WHERE id = 1").toArray()[0]?.marker ?? null;
   }
-  async aggregate(asOfMs: number, maxSequence: number): Promise<BinaryAggregateV1> {
+  async aggregate(asOfMs: number, maxSequence: number, correlation?: string): Promise<BinaryAggregateV1> {
     if (!Number.isSafeInteger(asOfMs) || asOfMs < 0 || !Number.isSafeInteger(maxSequence) || maxSequence < 0) throw new Error("Invalid aggregate inputs");
     const stored = this.ctx.storage.sql.exec<{ contract: string }>("SELECT contract FROM run_contract WHERE id = 1").toArray()[0];
     const contract = stored ? JSON.parse(stored.contract) as Run : null;
@@ -112,7 +113,7 @@ export class ExperimentFacts extends DurableObject {
       COALESCE(SUM((arm = 'treatment') * mature * converted), 0) AS treatment_converted,
       COALESCE(SUM(crossover), 0) AS crossovers FROM subjects`, maxSequence, asOfMs, attributionMs, conversionEvent);
     const row = cursor.one();
-    console.log(JSON.stringify({ event: "aggregate_completed", runId: contract?.runId, rowsRead: cursor.rowsRead, rowsWritten: cursor.rowsWritten }));
+    console.log(JSON.stringify({ event: "aggregate_completed", role: "facts", operation: "aggregate", correlation: safeCorrelation(correlation), rowsRead: cursor.rowsRead, rowsWritten: cursor.rowsWritten }));
     return { schemaVersion: 1,
       control: { assigned: row.control_assigned, mature: row.control_mature, converted: row.control_converted },
       treatment: { assigned: row.treatment_assigned, mature: row.treatment_mature, converted: row.treatment_converted },
