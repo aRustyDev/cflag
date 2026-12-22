@@ -284,6 +284,8 @@ try {
   assert.equal(await test("watermark", recoveryJob.jobId, { token: recoveryClaim.leaseToken, value: 0 }), true);
   const factResponse = await fetch(`${base}/__poc/capture`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ runId: run.runId, events: [{ schemaVersion: 1, eventId: "later", occurredAtMs: now, kind: "exposure", subjectKey: "subject", policyRevision: 1, arm: "control" }] }) });
   assert.equal(factResponse.status, 200, await factResponse.clone().text());
+  const recoveryTrace = crypto.randomUUID();
+  const recoveryStart = performance.now();
   await patch(recoveryJob.jobId, { leaseUntilMs: 0 });
   await schedule(Math.floor(now / 900000) * 900000);
   const recovered = await record(recoveryJob.jobId);
@@ -292,6 +294,20 @@ try {
   assert.equal(recovered.watermark, 0);
   assert.equal(recovered.asOfMs, recoveryClaim.asOfMs);
   assert.equal(recovered.aggregate.control.assigned, 0);
+  // Lose the original caller's view of settlement. Its stale token must
+  // not rewrite the recovered result, even across another scheduled tick.
+  const afterSchedule = performance.now();
+  let fenced = 0;
+  for (const action of ["watermark", "failure", "complete"]) {
+    const accepted = await test(action, recoveryJob.jobId, {token:recoveryClaim.leaseToken, value:0});
+    assert.equal(accepted, false);
+    fenced++;
+  }
+  await schedule(Math.floor(now / 900000) * 900000);
+  assert.deepEqual(await record(recoveryJob.jobId), recovered);
+  console.log(JSON.stringify({ event:"fulcrum.local.report.recovery", trace:recoveryTrace,
+    attempts:recovered.attempts, staleRejected:fenced, watermarkPreserved:recovered.watermark === 0,
+    recoveryMs:afterSchedule-recoveryStart, duplicateMs:performance.now()-afterSchedule }));
   const fresh = await submit(run.runId, "fresh");
   const freshJob = await fresh.json();
   const slot = Math.floor(now / 900000) * 900000;
