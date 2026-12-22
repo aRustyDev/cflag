@@ -37,7 +37,12 @@ try {
   assert.equal((await pilotRequest(oversized, env)).status, 400);
   assert.equal(calls.length, 0);
   assert.equal((await pilotRequest(makeRequest("/__pilot/capture", token, [{ eventId: "synthetic" }]), env)).status, 200);
-  assert.equal((await pilotRequest(makeRequest("/__pilot/stats", token), env)).status, 200);
+  const crossed = makeRequest("/__pilot/capture", token, [{ eventId: "crossed" }]);
+  crossed.headers.set("X-Cflag-Benchmark-Run", "previous-run");
+  assert.equal((await pilotRequest(crossed, env)).status, 409);
+  const stats = await pilotRequest(makeRequest("/__pilot/stats", token), env);
+  assert.equal(stats.status, 200);
+  assert.equal(stats.headers.get("X-Cflag-Benchmark-Run"), "pilot-run");
   assert.deepEqual(calls, [["pilot-run", [{ eventId: "synthetic" }]], ["pilot-run"]]);
   console.log("PASS staging benchmark authentication, isolation and run binding");
 } finally { globalThis.fetch = originalFetch; }

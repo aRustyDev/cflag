@@ -14,7 +14,15 @@ if (!runId || !clientId || !clientSecret || !metric || !Number.isSafeInteger(occ
 const headers = { "CF-Access-Client-Id": clientId, "CF-Access-Client-Secret": clientSecret, "User-Agent": "Mozilla/5.0 (compatible; cflag-staging-qualification/1.0)", "content-type": "application/json" };
 const errors = {};
 async function request(origin, path, method = "GET", body, key) {
-  const response = await fetch(origin + path, { method, headers: { ...headers, ...(key ? { "Idempotency-Key": key } : {}) }, body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(30000), redirect: "error" });
+  const requestHeaders = { ...headers };
+  if (path === "/__pilot/capture") requestHeaders["X-Cflag-Benchmark-Run"] = runId;
+  if (key) requestHeaders["Idempotency-Key"] = key;
+  const response = await fetch(origin + path, { method, headers: requestHeaders,
+    body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(30000), redirect: "error" });
+  if (response.ok && path === "/__pilot/stats" && response.headers.get("X-Cflag-Benchmark-Run") !== runId) {
+    await response.body?.cancel();
+    throw new Error("Benchmark run identity unavailable or changed");
+  }
   let data;
   try { data = await response.json(); } catch { throw new Error(`Unexpected response ${response.status}`); }
   if (!response.ok) { errors[String(response.status)] = (errors[String(response.status)] ?? 0) + 1; throw new Error(`HTTP ${response.status}: ${data.error ?? "request_failed"}`); }

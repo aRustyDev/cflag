@@ -7,12 +7,14 @@ let reports = 0;
 let capturesWhileReporting = 0;
 let reportRunning = false;
 let failReports = false;
+let observedRun;
 const server = createServer(async (req, res) => {
   const chunks = [];
   for await (const chunk of req) chunks.push(chunk);
   const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString()) : null;
   const reply = (status, value) => { res.writeHead(status, { "Content-Type": "application/json" }); res.end(JSON.stringify(value)); };
   if (req.url === "/__pilot/capture" && req.method === "POST") {
+    assert.equal(req.headers["x-cflag-benchmark-run"], "pilot-run");
     if (reportRunning) capturesWhileReporting++;
     let inserted = 0;
     const receipts = body.map(event => {
@@ -22,6 +24,7 @@ const server = createServer(async (req, res) => {
     });
     return reply(200, { ok: true, inserted, duplicates: body.length - inserted, receipts, accounting: { rowsRead: body.length - inserted, rowsWritten: inserted } });
   }
+  if (req.url === "/__pilot/stats" && observedRun) res.setHeader("X-Cflag-Benchmark-Run", observedRun);
   if (req.url === "/__pilot/stats") return reply(200, { total: facts.size, exposures: facts.size / 2, outcomes: facts.size / 2, watermark: facts.size, databaseBytes: facts.size * 128, rowsRead: facts.size });
   if (req.url === "/v1/runs/pilot-run/report-jobs") { reports++; reportRunning = true; return reply(202, { jobId: String(reports), statusUrl: `/v1/report-jobs/${reports}` }); }
   if (req.url.startsWith("/v1/report-jobs/")) { await new Promise(resolve => setTimeout(resolve, 10)); reportRunning = false; return reply(200, { state: failReports ? "failed" : "complete", attempts: 1 }); }
@@ -35,9 +38,17 @@ async function runHarness() {
   child.stdout.on("data", chunk => output += chunk);
   child.stderr.on("data", chunk => errors += chunk);
   const exit = await new Promise(resolve => child.once("exit", resolve));
-  return { exit, errors, result: JSON.parse(output) };
+  return { exit, errors, result: output ? JSON.parse(output) : null };
 }
 try {
+  for (observedRun of [undefined, "retained-pilot"]) {
+    const rejected = await runHarness();
+    assert.equal(rejected.exit, 1);
+    assert.match(rejected.errors, /Benchmark run identity unavailable or changed/);
+    assert.equal(facts.size, 0);
+    assert.equal(reports, 0);
+  }
+  observedRun = "pilot-run";
   const { exit, errors, result } = await runHarness();
   assert.equal(exit, 0, errors);
   assert.equal(result.events, 100000);
