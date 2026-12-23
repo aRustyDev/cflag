@@ -284,7 +284,6 @@ try {
   assert.equal(await test("watermark", recoveryJob.jobId, { token: recoveryClaim.leaseToken, value: 0 }), true);
   const factResponse = await fetch(`${base}/__poc/capture`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ runId: run.runId, events: [{ schemaVersion: 1, eventId: "later", occurredAtMs: now, kind: "exposure", subjectKey: "subject", policyRevision: 1, arm: "control" }] }) });
   assert.equal(factResponse.status, 200, await factResponse.clone().text());
-  const recoveryTrace = crypto.randomUUID();
   const recoveryStart = performance.now();
   const recoveryMarker = crypto.randomUUID();
   await patch(recoveryJob.jobId, { leaseUntilMs: 0, testCorrelationMarker: recoveryMarker });
@@ -298,14 +297,36 @@ try {
   // Bind this specific persisted job to actual owner events, not any other
   // successful job that the same Cron tick may have processed.
   const recoveryEvents = output.split("\n").filter(line => /"event":"(?:report_fixture_binding|catalog_report|aggregate_completed|report_attempt)"/.test(line)).map(line => JSON.parse(line.slice(line.indexOf("{"))));
-  const bindings = recoveryEvents.filter(event => event.event === "report_fixture_binding" && event.marker === recoveryMarker);
-  assert.equal(bindings.length, 1);
-  const correlation = bindings[0].correlation;
-  assert.equal(recoveryEvents.filter(event => event.event === "report_fixture_binding" && event.marker === crypto.randomUUID()).length, 0);
-  assert.ok(recoveryEvents.some(event => event.event === "catalog_report" && event.operation === "claim" && event.outcome === "accepted" && event.correlation === correlation && event.claim_attempt === 2 && event.claim_watermark === recovered.watermark));
-  assert.ok(recoveryEvents.some(event => event.event === "aggregate_completed" && event.correlation === correlation && event.watermark === recovered.watermark));
-  assert.ok(recoveryEvents.some(event => event.event === "catalog_report" && event.operation === "complete" && event.outcome === "accepted" && event.correlation === correlation));
-  assert.ok(recoveryEvents.some(event => event.event === "report_attempt" && event.outcome === "completed" && event.correlation === correlation));
+  function recoveredAttempt(events) {
+    const unique = predicate => {
+      const matches = events.filter(predicate);
+      assert.equal(matches.length, 1, "expected one matching recovery record");
+      return matches[0];
+    };
+    const binding = unique(e => e.event === "report_fixture_binding" && e.marker === recoveryMarker);
+    const id = binding.correlation;
+    assert.match(id, /^[0-9a-f-]{36}$/);
+    unique(e => e.event === "catalog_report" && e.operation === "claim" && e.outcome === "accepted" &&
+      e.correlation === id && e.claim_attempt === 2 && e.claim_watermark === recovered.watermark);
+    unique(e => e.event === "aggregate_completed" && e.correlation === id && e.watermark === recovered.watermark);
+    unique(e => e.event === "catalog_report" && e.operation === "complete" && e.outcome === "accepted" && e.correlation === id);
+    unique(e => e.event === "report_attempt" && e.outcome === "completed" && e.correlation === id);
+    return id;
+  }
+  const correlation = recoveredAttempt(recoveryEvents);
+  const chain = recoveryEvents.filter(e => e.correlation === correlation);
+  // Demand failure if a real record is lost or crossed with a different attempt.
+  for (const step of chain.filter(e => e.event !== "catalog_report" || ["claim","complete"].includes(e.operation))) {
+    const lost = recoveryEvents.filter(e => e !== step);
+    assert.throws(() => recoveredAttempt(lost), /matching recovery record/);
+    const crossed = lost.concat({...step, correlation:crypto.randomUUID()});
+    assert.throws(() => recoveredAttempt(crossed), /matching recovery record/);
+  }
+  assert.throws(() => recoveredAttempt(recoveryEvents.concat(chain)), /matching recovery record/);
+  assert.throws(() => recoveredAttempt(recoveryEvents.map(e =>
+    e.correlation === correlation && e.operation === "claim" ? {...e, claim_attempt:1} : e)), /matching recovery record/);
+  assert.throws(() => recoveredAttempt(recoveryEvents.map(e =>
+    e.correlation === correlation && e.event === "aggregate_completed" ? {...e, watermark:1} : e)), /matching recovery record/);
   assert.doesNotMatch(JSON.stringify(recoveryEvents), new RegExp(`${run.runId}|${recoveryJob.jobId}|${recoveryClaim.leaseToken}`));
 
   // Lose the original caller's view of settlement. Its stale token must
@@ -319,9 +340,30 @@ try {
   }
   await schedule(Math.floor(now / 900000) * 900000);
   assert.deepEqual(await record(recoveryJob.jobId), recovered);
-  console.log(JSON.stringify({ event:"fulcrum.local.report.recovery", trace:recoveryTrace,
+  const duplicateMs = performance.now()-afterSchedule;
+  await stop();
+  await start();
+  assert.deepEqual(await record(recoveryJob.jobId), recovered);
+  // Local trigger admission only. Exercise a paused driver while the Worker
+  // still answers its health route. No production scheduler control is implied.
+  const heartbeat = async () => assert.equal((await fetch(base + "/__poc/smoke")).status, 200);
+  const pausedJob = await (await submit(run.runId, "paused-driver")).json();
+  const pending = await record(pausedJob.jobId);
+  assert.equal(pending.state, "pending");
+  async function pulse(ready) {
+    await heartbeat();
+    if (!ready) return "paused";
+    await schedule(Math.floor(now / 900000) * 900000);
+    return "admitted";
+  }
+  assert.equal(await pulse(false), "paused");
+  assert.deepEqual(await record(pausedJob.jobId), pending);
+  assert.equal(await pulse(true), "admitted");
+  assert.equal((await record(pausedJob.jobId)).state, "complete");
+  assert.deepEqual(await record(recoveryJob.jobId), recovered);
+  console.log(JSON.stringify({ event:"fulcrum.local.report.recovery", trace:correlation, heartbeatWhilePaused:true, coldRead:true,
     attempts:recovered.attempts, staleRejected:fenced, watermarkPreserved:recovered.watermark === 0,
-    recoveryMs:afterSchedule-recoveryStart, duplicateMs:performance.now()-afterSchedule }));
+    recoveryMs:afterSchedule-recoveryStart, duplicateMs }));
   const fresh = await submit(run.runId, "fresh");
   const freshJob = await fresh.json();
   const slot = Math.floor(now / 900000) * 900000;
